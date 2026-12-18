@@ -16,6 +16,8 @@
 #include <components/debug/debuglog.hpp>
 #include <components/misc/strings/algorithm.hpp>
 #include <components/resource/scenemanager.hpp>
+#include <components/settings/values.hpp>
+#include <osg/BoundingBox>
 
 #include "skeleton.hpp"
 #include "util.hpp"
@@ -728,6 +730,9 @@ namespace SceneUtil
             }
         }
 
+        if (Settings::game().mSelfContactDeform)
+            applySelfContact(*positionDst, transform);
+
         positionDst->dirty();
         if (normalDst)
             normalDst->dirty();
@@ -741,6 +746,160 @@ namespace SceneUtil
         nv->popFromNodePath();
         if (mSurfaceDecals)
             mSurfaceDecals->cull(geom, *static_cast<osgUtil::CullVisitor*>(nv));
+    }
+
+    // Self contact ("pillow"). After skinning, push this mesh's vertices out of soft capsules around the actor's
+    // own arms: upper arm (its shoulder third left out, it starts inside the torso), forearm, and hand + fingers.
+    // Push magnitude for a vertex at distance d from a capsule axis of radius R, softness s (C1, Huber-like):
+    //   d >= R + s : 0;   R - s < d < R + s : (R + s - d)^2 / 4s;   d <= R - s : R - d
+    // so the surface eases in around the limb (a cushioned dent, not a hard cut) and is capped at "max push".
+    // Influence groups weighted to an arm (clavicle .. fingers of one side, share > 0.15) are never pushed by that
+    // side's capsules, so an arm never pushes its own skin.
+    void RigGeometry::applySelfContact(osg::Vec3Array& positions, const osg::Matrixf& transform)
+    {
+        const auto& cfg = Settings::game();
+        if (mContactEligible < 0)
+        {
+            const std::string lower = Misc::StringUtils::lowerCase(getName());
+            mContactEligible = lower.find("pillow") != std::string::npos ? 1 : 0;
+        }
+        if (!mContactEligible && !cfg.mSelfContactAllMeshes)
+            return;
+
+        if (mContactSkeleton != mSkeleton)
+        {
+            static const std::array<const char*, 8> names = { "Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand",
+                "Bip01 L Finger2", "Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand", "Bip01 R Finger2" };
+            for (std::size_t i = 0; i < names.size(); ++i)
+                mContactBones[i] = mSkeleton->getBone(names[i]);
+            mContactSkeleton = mSkeleton;
+        }
+
+        if (mContactMaskData != mData.get())
+        {
+            mContactMask.assign(mData->mInfluences.size(), 0);
+            const auto armSide = [](const std::string& name) -> int {
+                const std::string n = Misc::StringUtils::lowerCase(name);
+                const bool arm = n.find("clavicle") != std::string::npos || n.find("upperarm") != std::string::npos
+                    || n.find("forearm") != std::string::npos || n.find("hand") != std::string::npos
+                    || n.find("finger") != std::string::npos;
+                if (!arm)
+                    return -1;
+                if (n.find(" l ") != std::string::npos)
+                    return 0;
+                if (n.find(" r ") != std::string::npos)
+                    return 1;
+                return -1;
+            };
+            for (std::size_t g = 0; g < mData->mInfluences.size(); ++g)
+            {
+                float share[2] = { 0.f, 0.f };
+                for (const auto& [index, weight] : mData->mInfluences[g].first)
+                {
+                    if (index >= mData->mBones.size())
+                        continue;
+                    const int side = armSide(mData->mBones[index].mName);
+                    if (side >= 0)
+                        share[side] += weight;
+                }
+                mContactMask[g] = (share[0] > 0.15f ? 1u : 0u) | (share[1] > 0.15f ? 2u : 0u);
+            }
+            mContactMaskData = mData.get();
+        }
+
+        struct Capsule
+        {
+            osg::Vec3f a, b;
+            float r;
+            int side;
+        };
+        std::array<Capsule, 6> caps;
+        std::size_t numCaps = 0;
+        const float soft = cfg.mSelfContactSoftness;
+        const float maxPush = cfg.mSelfContactMaxPush;
+        const auto pos = [&](std::size_t i) -> osg::Vec3f {
+            return transform.preMult(osg::Vec3f(mContactBones[i]->mMatrixInSkeletonSpace.getTrans()));
+        };
+        for (int side = 0; side < 2; ++side)
+        {
+            const std::size_t o = side * 4;
+            if (!mContactBones[o] || !mContactBones[o + 1] || !mContactBones[o + 2])
+                continue;
+            const osg::Vec3f upper = pos(o), fore = pos(o + 1), hand = pos(o + 2);
+            const osg::Vec3f handDir = mContactBones[o + 3] ? (pos(o + 3) - hand) * 1.6f : (hand - fore) * 0.4f;
+            const float ru = cfg.mSelfContactUpperArmRadius, rf = cfg.mSelfContactForearmRadius,
+                        rh = cfg.mSelfContactHandRadius;
+            if (ru > 0.f)
+                caps[numCaps++] = { upper + (fore - upper) * 0.35f, fore, ru, side };
+            if (rf > 0.f)
+                caps[numCaps++] = { fore, hand, rf, side };
+            if (rh > 0.f)
+                caps[numCaps++] = { hand, hand + handDir, rh, side };
+        }
+        if (numCaps == 0)
+            return;
+
+        osg::BoundingBoxf reach;
+        for (std::size_t c = 0; c < numCaps; ++c)
+        {
+            const float e = caps[c].r + soft;
+            reach.expandBy(caps[c].a - osg::Vec3f(e, e, e));
+            reach.expandBy(caps[c].a + osg::Vec3f(e, e, e));
+            reach.expandBy(caps[c].b - osg::Vec3f(e, e, e));
+            reach.expandBy(caps[c].b + osg::Vec3f(e, e, e));
+        }
+
+        std::size_t pushed = 0;
+        float worst = 0.f;
+        for (std::size_t g = 0; g < mData->mInfluences.size(); ++g)
+        {
+            const std::uint8_t mask = mContactMask[g];
+            if (mask == 3u)
+                continue;
+            for (unsigned short vertex : mData->mInfluences[g].second)
+            {
+                if (vertex >= positions.size())
+                    continue;
+                osg::Vec3f& v = positions[vertex];
+                if (!reach.contains(v))
+                    continue;
+                osg::Vec3f push;
+                for (std::size_t c = 0; c < numCaps; ++c)
+                {
+                    const Capsule& cap = caps[c];
+                    if (mask & (1u << cap.side))
+                        continue;
+                    const osg::Vec3f ab = cap.b - cap.a;
+                    const float len2 = ab.length2();
+                    const float t = len2 > 0.f ? std::clamp(((v - cap.a) * ab) / len2, 0.f, 1.f) : 0.f;
+                    const osg::Vec3f closest = cap.a + ab * t;
+                    osg::Vec3f away = v - closest;
+                    const float d = away.length();
+                    if (d >= cap.r + soft || d < 1e-4f)
+                        continue;
+                    float m = d <= cap.r - soft ? cap.r - d : (cap.r + soft - d) * (cap.r + soft - d) / (4.f * soft);
+                    m = std::min(m, maxPush);
+                    push += away * (m / d);
+                }
+                const float pl = push.length();
+                if (pl > maxPush)
+                    push *= maxPush / pl;
+                v += push;
+                if (pl > 0.f)
+                {
+                    ++pushed;
+                    worst = std::max(worst, std::min(pl, maxPush));
+                }
+            }
+        }
+        if (cfg.mSelfContactDebug)
+        {
+            static std::unordered_map<const RigGeometry*, unsigned int> lastLog;
+            unsigned int& n = lastLog[this];
+            if (++n % 120 == 1)
+                Log(Debug::Warning) << "Self contact: " << getName() << " pushed " << pushed << " vertices, max "
+                                    << worst << " units";
+        }
     }
 
     void RigGeometry::updateBounds(osg::NodeVisitor* nv)

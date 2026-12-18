@@ -7,7 +7,9 @@
 #include <osg/Matrixf>
 #include <osg/Vec3d>
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -186,6 +188,16 @@ namespace SceneUtil
         bool initFromParentSkeleton(osg::NodeVisitor* nv);
 
         void updateSkinToSkelMatrix(const osg::NodePath& nodePath);
+
+        // Self contact ("pillow"): see applySelfContact(). Per influence group: bit 0 = weighted to the left
+        // arm (never pushed by it), bit 1 = right arm. Rebuilt when mData changes.
+        void applySelfContact(osg::Vec3Array& positions, const osg::Matrixf& transform);
+        std::vector<std::uint8_t> mContactMask;
+        const InfluenceData* mContactMaskData{ nullptr };
+        Skeleton* mContactSkeleton{ nullptr };
+        // L/R x UpperArm, Forearm, Hand, Finger2
+        std::array<Bone*, 8> mContactBones{};
+        int mContactEligible{ -1 }; // -1 unknown, 0 no, 1 yes (shape name contains "pillow")
     };
 
 }
