@@ -1,6 +1,7 @@
 #include "riggeometry.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -851,6 +852,7 @@ namespace SceneUtil
 
         std::size_t pushed = 0;
         float worst = 0.f;
+        const auto timeStart = std::chrono::steady_clock::now();
         for (std::size_t g = 0; g < mData->mInfluences.size(); ++g)
         {
             const std::uint8_t mask = mContactMask[g];
@@ -898,7 +900,9 @@ namespace SceneUtil
             unsigned int& n = lastLog[this];
             if (++n % 120 == 1)
                 Log(Debug::Warning) << "Self contact: " << getName() << " pushed " << pushed << " vertices, max "
-                                    << worst << " units";
+                                    << worst << " units, "
+                                    << std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - timeStart).count()
+                                    << " us";
         }
     }
 
