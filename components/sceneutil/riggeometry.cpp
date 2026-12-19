@@ -831,7 +831,7 @@ namespace SceneUtil
             mContactMask.assign(mData->mInfluences.size(), 0);
             const auto armSide = [](const std::string& name) -> int {
                 const std::string n = Misc::StringUtils::lowerCase(name);
-                const bool arm = n.find("clavicle") != std::string::npos || n.find("upperarm") != std::string::npos
+                const bool arm = n.find("upperarm") != std::string::npos
                     || n.find("forearm") != std::string::npos || n.find("hand") != std::string::npos
                     || n.find("finger") != std::string::npos;
                 if (!arm)
@@ -849,7 +849,9 @@ namespace SceneUtil
                     if (index < mData->mBones.size())
                         if (const int side = armSide(mData->mBones[index].mName); side >= 0)
                             share[side] += weight;
-                mContactMask[g] = (share[0] > 0.15f ? 1u : 0u) | (share[1] > 0.15f ? 2u : 0u);
+                // only skin that mostly follows an arm is skipped for that arm; the shoulder, armpit and side of
+                // the chest stay receivers (the facing test keeps the arm's own seam from pushing itself)
+                mContactMask[g] = (share[0] > 0.5f ? 1u : 0u) | (share[1] > 0.5f ? 2u : 0u);
             }
             mContactMaskData = mData.get();
             const osg::Vec3Array* src = static_cast<const osg::Vec3Array*>(mSourceGeometry->getVertexArray());
@@ -946,6 +948,10 @@ namespace SceneUtil
         std::vector<std::uint8_t> weldMask; // arm-side mask per weld id
         std::vector<unsigned int> weldRep; // one union vertex per weld id
         std::vector<std::uint8_t> weldBoundary; // on an open edge of the union (seam to an untagged part): held at 0
+        std::vector<osg::Vec3f> prevD; // last frame's membrane solution (warm start)
+        std::vector<osg::Vec3f> solveArm, solvePos, lastFinalD; // inputs and result of the last full solve
+        std::vector<unsigned int> lastRegion;
+        unsigned int prevFrame = 0;
         int cellOf(float f, int axis) const
         {
             const int c = static_cast<int>(std::floor((f - origin[axis]) / cell));
@@ -1098,12 +1104,15 @@ namespace SceneUtil
             rigs.push_back(r);
             geoms.push_back(g);
         }
+        const double tSkin = now() - timeStart; // skinning the other receivers: engine work, not the pillow's
         // union topology (welded by bind position) when the receiver set changed
         bool same = U.unionRigs.size() == rigs.size();
         for (std::size_t i = 0; same && i < rigs.size(); ++i)
             same = U.unionRigs[i] == rigs[i];
         if (!same)
         {
+            U.prevD.clear();
+            U.lastFinalD.clear();
             U.unionRigs.assign(rigs.begin(), rigs.end());
             U.unionBase.assign(rigs.size() + 1, 0);
             for (std::size_t i = 0; i < rigs.size(); ++i)
@@ -1274,6 +1283,142 @@ namespace SceneUtil
             }
             return found;
         };
+
+        // 4 (used by the reuse path too). apply to every copy of every moved weld; normals follow the welded surface
+        const auto applyD = [&](const std::vector<unsigned int>& region, const std::vector<osg::Vec3f>& d) -> float {
+        float worst = 0.f;
+        // 4. apply to every copy of every moved weld; normals follow the welded surface's change
+        std::vector<std::uint8_t> rigTouched(rigs.size(), 0);
+        if (apply)
+        {
+            for (unsigned int w : region)
+            {
+                if (d[w].length2() < 1e-10f)
+                    continue;
+                worst = std::max(worst, d[w].length());
+                for (unsigned int u : U.weldVerts[w])
+                {
+                    const std::uint16_t r = U.rigOf[u];
+                    const unsigned int lv = local(u);
+                    if (lv < pos[r]->size())
+                    {
+                        (*pos[r])[lv] += osg::Matrixf::transform3x3(d[w], toOut[r]);
+                        rigTouched[r] = 1;
+                    }
+                }
+            }
+            if (cfg.mSelfContactNormals)
+            {
+                // welded copies share one skinned position: transform each weld once
+                std::vector<osg::Vec3f> afterW(nw);
+                std::vector<std::uint8_t> haveW(nw, 0);
+                const auto after = [&](unsigned int u) -> const osg::Vec3f& {
+                    const unsigned int w = U.weldOf[u];
+                    if (!haveW[w])
+                    {
+                        afterW[w] = skelPos(U.weldRep[w]);
+                        haveW[w] = 1;
+                    }
+                    return afterW[w];
+                };
+                const auto before = [&](unsigned int u) { return after(u) - d[U.weldOf[u]]; };
+                for (unsigned int w : region)
+                {
+                    if (d[w].length2() < 1e-10f)
+                        continue;
+                    osg::Vec3f nb, na;
+                    for (unsigned int t : U.weldTris[w])
+                    {
+                        const unsigned int a = U.unionTris[t * 3], b = U.unionTris[t * 3 + 1], c = U.unionTris[t * 3 + 2];
+                        na += (after(b) - after(a)) ^ (after(c) - after(a));
+                        nb += (before(b) - before(a)) ^ (before(c) - before(a));
+                    }
+                    if (na.length2() < 1e-12f || nb.length2() < 1e-12f)
+                        continue;
+                    na.normalize();
+                    nb.normalize();
+                    for (unsigned int u : U.weldVerts[w])
+                    {
+                        const std::uint16_t r = U.rigOf[u];
+                        const unsigned int lv = local(u);
+                        if (!nor[r] || lv >= nor[r]->size())
+                            continue;
+                        osg::Vec3f n = (*nor[r])[lv];
+                        const float len = n.length();
+                        if (len <= 0.f)
+                            continue;
+                        // skeleton-space change of the surface normal, taken into this rig's output space
+                        const osg::Vec3f delta = osg::Matrixf::transform3x3(na - nb, toOut[r]);
+                        n = n / len + delta;
+                        n.normalize();
+                        (*nor[r])[lv] = n * len;
+                    }
+                }
+            }
+            for (std::size_t r = 0; r < rigs.size(); ++r)
+                if (rigTouched[r])
+                {
+                    pos[r]->dirty();
+                    if (nor[r])
+                        nor[r]->dirty();
+                    geoms[r]->osg::Drawable::dirtyGLObjects();
+                }
+        }
+        return worst;
+        };
+
+        // near-still pose: when no arm vertex, no solved vertex and no sampled body vertex moved more than 0.2 units
+        // (relative to the solved area) since the last full solve, the last result is applied again
+        if (apply && U.lastFinalD.size() == nw && U.solveArm.size() == cache->v.size() && U.solvePos.size() == nw
+            && traversalNumber - U.prevFrame <= 2)
+        {
+            // movement relative to the solved area: arm and body moving together (breathing, a swaying idle)
+            // leave the dent valid, since it is a displacement
+            constexpr float tol2 = 0.2f * 0.2f;
+            osg::Vec3f shift;
+            for (unsigned int w : U.lastRegion)
+                shift += skelPos(U.weldRep[w]) - U.solvePos[w];
+            if (!U.lastRegion.empty())
+                shift /= static_cast<float>(U.lastRegion.size());
+            bool still = true;
+            for (std::size_t i = 0; still && i < cache->v.size(); ++i)
+                still = (cache->v[i] - U.solveArm[i] - shift).length2() < tol2;
+            for (unsigned int w = 0; still && w < nw; w += 4)
+                still = (skelPos(U.weldRep[w]) - U.solvePos[w] - shift).length2() < tol2;
+            for (std::size_t k = 0; still && k < U.lastRegion.size(); ++k)
+            {
+                const unsigned int w = U.lastRegion[k];
+                still = (skelPos(U.weldRep[w]) - U.solvePos[w] - shift).length2() < tol2;
+            }
+            if (!still && debug)
+            {
+                static unsigned int why = 0;
+                if (++why % 60 == 1)
+                {
+                    float arm = 0.f, body = 0.f;
+                    for (std::size_t i = 0; i < cache->v.size(); ++i)
+                        arm = std::max(arm, (cache->v[i] - U.solveArm[i] - shift).length());
+                    for (unsigned int w : U.lastRegion)
+                        body = std::max(body, (skelPos(U.weldRep[w]) - U.solvePos[w] - shift).length());
+                    Log(Debug::Warning) << "Self contact: re-solve, moved since the last solve: arm " << arm
+                                        << ", contact area " << body << ", frames " << traversalNumber - U.prevFrame;
+                }
+            }
+            if (still)
+            {
+                applyD(U.lastRegion, U.lastFinalD);
+                U.prevFrame = traversalNumber;
+                U.solving = false;
+                if (debug)
+                {
+                    static unsigned int reused = 0;
+                    if (++reused % 60 == 1)
+                        Log(Debug::Warning) << "Self contact: reused the last solve (pose still), " << now() - timeStart - tSkin
+                                            << " us cpu (+ receiver skinning " << tSkin << ")";
+                }
+                return;
+            }
+        }
 
         // 2. candidates (weld ids) inside the colliders' reach box, skeleton space
         struct Cand
@@ -1492,6 +1637,7 @@ namespace SceneUtil
                 if (++quiet % 240 == 1)
                     Log(Debug::Warning) << "Self contact: " << rigs.size() << " receivers, no contact";
             }
+            U.lastFinalD.clear(); // nothing to reuse
             U.solving = false;
             return;
         }
@@ -1529,8 +1675,17 @@ namespace SceneUtil
             }
         }
         std::vector<osg::Vec3f> d(nw);
+        // warm start from the previous frame's solution: an animated pose changes little per frame, so the sweeps
+        // settle in a few iterations instead of the full count
+        if (U.prevD.size() == nw && traversalNumber - U.prevFrame <= 2)
+            for (unsigned int w : region)
+                d[w] = U.prevD[w];
         for (unsigned int w : contacts)
-            d[w] = needDir[w] * needT[w];
+        {
+            const float along = d[w] * needDir[w];
+            if (along < needT[w])
+                d[w] += needDir[w] * (needT[w] - along);
+        }
         const int iters = cfg.mSelfContactIterations;
         // Gauss-Seidel sweeps (in place): free vertices take the mean of their neighbours (outside the region = 0),
         // contact vertices too, then re-impose their constraint
@@ -1576,6 +1731,10 @@ namespace SceneUtil
             if (l > maxPush)
                 d[w] *= maxPush / l;
         }
+        U.prevD.assign(nw, osg::Vec3f());
+        for (unsigned int w : region)
+            U.prevD[w] = d[w];
+        U.prevFrame = traversalNumber;
         // pillow bulge: pressed flesh rises a little around the press (peak a couple of rings out, zero at the edge)
         if (const float bulge = cfg.mSelfContactBulge; bulge > 0.f && rings > 1)
             for (unsigned int w : region)
@@ -1616,84 +1775,19 @@ namespace SceneUtil
         tCheck = now() - tCheck;
         tMark = now();
 
-        // 4. apply to every copy of every moved weld; normals follow the welded surface's change
-        float worst = 0.f;
-        std::vector<std::uint8_t> rigTouched(rigs.size(), 0);
+        // 4. apply; remember what was solved so a near-still pose can reuse it
         if (apply)
         {
+            U.solveArm = cache->v;
+            U.solvePos.resize(nw);
+            for (unsigned int w = 0; w < nw; w += 4)
+                U.solvePos[w] = skelPos(U.weldRep[w]);
             for (unsigned int w : region)
-            {
-                if (d[w].length2() < 1e-10f)
-                    continue;
-                worst = std::max(worst, d[w].length());
-                for (unsigned int u : U.weldVerts[w])
-                {
-                    const std::uint16_t r = U.rigOf[u];
-                    const unsigned int lv = local(u);
-                    if (lv < pos[r]->size())
-                    {
-                        (*pos[r])[lv] += osg::Matrixf::transform3x3(d[w], toOut[r]);
-                        rigTouched[r] = 1;
-                    }
-                }
-            }
-            if (cfg.mSelfContactNormals)
-            {
-                // welded copies share one skinned position: transform each weld once
-                std::vector<osg::Vec3f> afterW(nw);
-                std::vector<std::uint8_t> haveW(nw, 0);
-                const auto after = [&](unsigned int u) -> const osg::Vec3f& {
-                    const unsigned int w = U.weldOf[u];
-                    if (!haveW[w])
-                    {
-                        afterW[w] = skelPos(U.weldRep[w]);
-                        haveW[w] = 1;
-                    }
-                    return afterW[w];
-                };
-                const auto before = [&](unsigned int u) { return after(u) - d[U.weldOf[u]]; };
-                for (unsigned int w : region)
-                {
-                    if (d[w].length2() < 1e-10f)
-                        continue;
-                    osg::Vec3f nb, na;
-                    for (unsigned int t : U.weldTris[w])
-                    {
-                        const unsigned int a = U.unionTris[t * 3], b = U.unionTris[t * 3 + 1], c = U.unionTris[t * 3 + 2];
-                        na += (after(b) - after(a)) ^ (after(c) - after(a));
-                        nb += (before(b) - before(a)) ^ (before(c) - before(a));
-                    }
-                    if (na.length2() < 1e-12f || nb.length2() < 1e-12f)
-                        continue;
-                    na.normalize();
-                    nb.normalize();
-                    for (unsigned int u : U.weldVerts[w])
-                    {
-                        const std::uint16_t r = U.rigOf[u];
-                        const unsigned int lv = local(u);
-                        if (!nor[r] || lv >= nor[r]->size())
-                            continue;
-                        osg::Vec3f n = (*nor[r])[lv];
-                        const float len = n.length();
-                        if (len <= 0.f)
-                            continue;
-                        // skeleton-space change of the surface normal, taken into this rig's output space
-                        const osg::Vec3f delta = osg::Matrixf::transform3x3(na - nb, toOut[r]);
-                        n = n / len + delta;
-                        n.normalize();
-                        (*nor[r])[lv] = n * len;
-                    }
-                }
-            }
-            for (std::size_t r = 0; r < rigs.size(); ++r)
-                if (rigTouched[r])
-                {
-                    pos[r]->dirty();
-                    if (nor[r])
-                        nor[r]->dirty();
-                    geoms[r]->osg::Drawable::dirtyGLObjects();
-                }
+                U.solvePos[w] = skelPos(U.weldRep[w]);
+            U.lastRegion = region;
+            U.lastFinalD = d;
         }
+        const float worst = applyD(region, d);
         tApply = now() - tMark;
         U.solving = false;
 
@@ -1706,7 +1800,7 @@ namespace SceneUtil
                                     << " arm tris; inside arm before " << insideBefore << " after " << insideAfter
                                     << "; contacts " << contacts.size() << ", moved " << region.size() << ", max "
                                     << worst << " units (need max " << maxNeed << ", solved contact max " << maxD << "); " << now() - timeStart << " us cpu [cand " << cand.size() << " "
-                                    << tCand << ", A " << tA << ", B " << tB << ", fix " << tFix << ", solve " << tSolve
+                                    << tCand - tSkin << ", skin " << tSkin << ", A " << tA << ", B " << tB << ", fix " << tFix << ", solve " << tSolve
                                     << ", apply " << tApply << ", debug check " << tCheck << "] + collider build " << cache->buildUs << " us";
         }
     }
