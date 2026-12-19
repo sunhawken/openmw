@@ -34,8 +34,11 @@ namespace MWRender
     {
     public:
         /// `waterLevel` returns the water height of the actor's cell, or nothing when it has no water.
+        /// `stiffness` (0..1, from the chain root's verlet_stiffness): every free particle is pulled toward its
+        /// animated position each step by this share, so a chain keeps its modelled shape and only lags, swings
+        /// and bounces around it (0: the usual root blend only, the chain hangs).
         VerletClothController(std::vector<std::vector<osg::ref_ptr<osg::MatrixTransform>>> chains, int pinCount,
-            bool debug = false, std::function<std::optional<float>()> waterLevel = {});
+            bool debug = false, std::function<std::optional<float>()> waterLevel = {}, float stiffness = 0.f);
 
         void operator()(osg::MatrixTransform* node, osg::NodeVisitor* nv);
 
@@ -75,6 +78,7 @@ namespace MWRender
         std::vector<Capsule> mCapsules;
         osg::ref_ptr<osg::Node> mGroundNode;
         int mPinCount;
+        float mStiffness = 0.f;
         bool mInitialized = false;
         bool mDebug;
         double mLastTime = -1.0;

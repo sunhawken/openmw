@@ -68,9 +68,10 @@ namespace MWRender
     }
 
     VerletClothController::VerletClothController(std::vector<std::vector<osg::ref_ptr<osg::MatrixTransform>>> chains,
-        int pinCount, bool debug, std::function<std::optional<float>()> waterLevel)
+        int pinCount, bool debug, std::function<std::optional<float>()> waterLevel, float stiffness)
         : mWaterLevel(std::move(waterLevel))
         , mPinCount(std::max(1, pinCount))
+        , mStiffness(std::clamp(stiffness, 0.f, 1.f))
         , mDebug(debug)
     {
         for (auto& bones : chains)
@@ -329,6 +330,22 @@ namespace MWRender
                     chain.mOld[pin + k] += delta;
                 }
             }
+
+        // Stiffness: a damped spring pulls the whole free length toward the animated (modelled) shape, so a stiff
+        // chain keeps its shape and lags, swings and bounces around it. Part of each correction must become velocity
+        // toward the shape: moving the previous position by the full correction too (as the root blend does) would
+        // keep every bit of velocity gravity adds, and the chain would still sag to its full length.
+        constexpr float sStiffnessCarry = 0.6f; // share of the correction kept out of the velocity (damping)
+        if (mStiffness > 0.f)
+            for (Chain& chain : mChains)
+                for (std::size_t i = pin; i < chain.mPos.size(); ++i)
+                {
+                    const bool submerged = mHasWater && chain.mPos[i].z() < mWaterZ;
+                    const osg::Vec3f delta
+                        = (chain.mRest[i] - chain.mPos[i]) * (mStiffness * (submerged ? sWaterRootBlend : 1.f));
+                    chain.mPos[i] += delta;
+                    chain.mOld[i] += delta * sStiffnessCarry;
+                }
     }
 
     void VerletClothController::writeBones()

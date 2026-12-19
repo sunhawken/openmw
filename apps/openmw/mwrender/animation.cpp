@@ -3,6 +3,7 @@
 #include <cctype>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cctype>
 #include <iomanip>
 #include <limits>
@@ -179,6 +180,7 @@ namespace
         bool mEnabled = false;
         int mCount = 0;
         int mPin = 3;
+        float mStiffness = 0.f;
     };
 
     VerletRootInfo verletRootInfo(const osg::Node& node)
@@ -192,6 +194,9 @@ namespace
             info.mCount = value;
         if (node.getUserValue("verlet_pin_count", value))
             info.mPin = std::max(1, value);
+        float stiffness = 0.f;
+        if (node.getUserValue("verlet_stiffness", stiffness))
+            info.mStiffness = stiffness;
 
         for (const std::string& description : node.getDescriptions())
         {
@@ -212,6 +217,14 @@ namespace
                         info.mCount = number;
                     else if (key == "verlet_pin_count" && parseVerletInt(token.substr(sep + 1), number))
                         info.mPin = std::max(1, number);
+                    else if (key == "verlet_stiffness")
+                    {
+                        const std::string text = token.substr(sep + 1);
+                        char* parsedEnd = nullptr;
+                        const float parsed = std::strtof(text.c_str(), &parsedEnd);
+                        if (parsedEnd != text.c_str() && std::isfinite(parsed))
+                            info.mStiffness = std::clamp(parsed, 0.f, 1.f);
+                    }
                     else if ((key == "verlet_cloth" || key == "verlet_active") && parseBool(token.substr(sep + 1), b))
                         info.mEnabled = b;
                 }
@@ -3726,6 +3739,7 @@ namespace MWRender
             std::vector<std::vector<osg::ref_ptr<osg::MatrixTransform>>> mChains;
             osg::MatrixTransform* mFirstRoot = nullptr;
             int mPin = 3;
+            float mStiffness = 0.f;
         };
         std::map<const osg::Node*, VerletGroup> verletGroups;
         for (const auto& [name, nodeRef] : getNodeMap())
@@ -3767,6 +3781,7 @@ namespace MWRender
             {
                 group.mFirstRoot = root;
                 group.mPin = info.mPin;
+                group.mStiffness = info.mStiffness;
             }
             group.mChains.push_back(std::move(chain));
         }
@@ -3782,7 +3797,8 @@ namespace MWRender
                 return mPtr.getCell()->getWaterLevel();
             };
             group.mFirstRoot->addUpdateCallback(
-                new VerletClothController(std::move(group.mChains), group.mPin, debug, std::move(waterLevel)));
+                new VerletClothController(
+                    std::move(group.mChains), group.mPin, debug, std::move(waterLevel), group.mStiffness));
         }
 
         // Zero-setup behavior for traditional breast/butt bone names.
