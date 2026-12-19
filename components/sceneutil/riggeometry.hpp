@@ -7,7 +7,10 @@
 #include <osg/Matrixf>
 #include <osg/Vec3d>
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +25,7 @@ namespace SceneUtil
 {
     class Skeleton;
     class Bone;
+    struct ContactFrameCache;
 
     // Evaluates Transform nodes along path regardless of NodeMask, so hidden
     // original body-part roots (such as Better Bodies' offset Chest/Groin/Neck
@@ -219,6 +223,27 @@ namespace SceneUtil
         bool initFromParentSkeleton(osg::NodeVisitor* nv);
 
         void updateSkinToSkelMatrix(const osg::NodePath& nodePath);
+
+        // Skin into the next buffer when this frame has not been skinned yet; returns the geometry holding this
+        // frame's result (nullptr without skeleton/data). nv may be null (a collider skinned on demand).
+        osg::Geometry* skinIfNeeded(unsigned int traversalNumber, osg::NodeVisitor* nv);
+
+        // Self contact ("pillow"): see applySelfContact() in riggeometry.cpp.
+        void applySelfContact(osg::Geometry& geom, unsigned int traversalNumber);
+        // the arm colliders of a skeleton, skinned for this frame, in skeleton space, with a triangle grid
+        static const ContactFrameCache* contactCacheFor(Skeleton& skel, unsigned int traversalNumber);
+        void registerContactRole();
+        const std::vector<unsigned int>& contactTriangles();
+        osg::Matrixf mLastTransform; // skeleton space -> output space of the last skinning
+        int mContactRole{ -1 }; // -1 unknown, 0 none, 1 receiver ("pillow" in the shape name), 2 arm collider
+        int mContactSide{ -1 }; // collider side: 0 left, 1 right
+        Skeleton* mContactRegisteredOn{ nullptr };
+        std::vector<std::uint8_t> mContactMask; // per influence group: bit0 left-arm skin, bit1 right-arm skin
+        const InfluenceData* mContactMaskData{ nullptr };
+        std::vector<unsigned int> mContactTris; // triangle vertex indices of the source geometry
+        bool mContactTrisBuilt{ false };
+        std::vector<std::uint8_t> mContactVertexMask; // per vertex, from mContactMask
+        const std::vector<std::uint8_t>& contactVertexMask();
     };
 
 }
