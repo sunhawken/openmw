@@ -138,7 +138,8 @@ namespace MWMechanics
         return rateEffects(potion->mEffects, actor, MWWorld::Ptr());
     }
 
-    float rateSpell(const ESM::Spell* spell, const MWWorld::Ptr& actor, const MWWorld::Ptr& enemy, bool checkMagicka)
+    float rateSpell(const ESM::Spell* spell, const MWWorld::Ptr& actor, const MWWorld::Ptr& enemy, bool checkMagicka,
+        bool checkActiveEffects)
     {
         float successChance = MWMechanics::getSpellSuccessChance(spell, actor, nullptr, true, checkMagicka);
         if (successChance == 0.f)
@@ -158,9 +159,10 @@ namespace MWMechanics
 
         // Spells don't stack, so early out if the spell is still active on the target
         int types = getRangeTypes(spell->mEffects);
-        if ((types & Self) && isSpellActive(actor, actor, spell->mId))
+        if (checkActiveEffects && (types & Self) && isSpellActive(actor, actor, spell->mId))
             return 0.f;
-        if (((types & Touch) || (types & Target)) && !enemy.isEmpty() && isSpellActive(actor, enemy, spell->mId))
+        if (checkActiveEffects && ((types & Touch) || (types & Target)) && !enemy.isEmpty()
+            && isSpellActive(actor, enemy, spell->mId))
             return 0.f;
 
         return rateEffects(spell->mEffects, actor, enemy) * (successChance / 100.f);

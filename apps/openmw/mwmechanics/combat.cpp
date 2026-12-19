@@ -1,13 +1,22 @@
 #include "../mwphysics/collisiontype.hpp"
 
 #include "combat.hpp"
+#include "weapontype.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <limits>
+#include <set>
+#include <sstream>
 #include <vector>
 
+#include <components/debug/debuglog.hpp>
+#include <components/misc/constants.hpp>
 #include <components/misc/rng.hpp>
+#include <components/misc/strings/lower.hpp>
 #include <components/settings/values.hpp>
 
 #include <components/sceneutil/positionattitudetransform.hpp>
@@ -21,18 +30,22 @@
 #include "../mwbase/environment.hpp"
 #include "../mwbase/luamanager.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
+#include "../mwbase/scriptmanager.hpp"
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
+#include "../mwphysics/creaturerig.hpp"
 #include "../mwphysics/raycasting.hpp"
 #include "../mwrender/animation.hpp"
 #include "../mwrender/npcanimation.hpp"
 
+#include "../mwworld/cellstore.hpp"
 #include "../mwworld/class.hpp"
 #include "../mwworld/datetimemanager.hpp"
 #include "../mwworld/esmstore.hpp"
 #include "../mwworld/globals.hpp"
 #include "../mwworld/inventorystore.hpp"
+#include "../mwworld/worldmodel.hpp"
 
 #include "actorutil.hpp"
 #include "difficultyscaling.hpp"
@@ -41,6 +54,7 @@
 #include "pathfinding.hpp"
 #include "spellcasting.hpp"
 #include "spellresistance.hpp"
+#include "spellutil.hpp"
 
 namespace
 {
@@ -52,9 +66,735 @@ namespace
 
 namespace MWMechanics
 {
+    namespace
+    {
+        bool isBelowWoundedThreshold(const MWWorld::Ptr& actor)
+        {
+            if (actor.isEmpty() || !actor.getClass().isActor())
+                return false;
+            const CreatureStats& stats = actor.getClass().getCreatureStats(actor);
+            if (stats.isDead())
+                return false;
+            const float health = stats.getHealth().getCurrent();
+            const float maximum = stats.getHealth().getModified();
+            return maximum > 0.f && health > 0.f
+                && health < Settings::game().mBrutalNpcWoundedHealthFraction * maximum;
+        }
+    }
+
+    bool isBrutalWoundedNpc(const MWWorld::Ptr& actor)
+    {
+        if (!Settings::game().mBrutalWoundedNpcs || actor.isEmpty() || !actor.getClass().isNpc()
+            || actor == getPlayer())
+            return false;
+        return isBelowWoundedThreshold(actor);
+    }
+
+    bool isBrutalClinchProtected(const MWWorld::Ptr& actor)
+    {
+        return !actor.isEmpty() && actor.getClass().isNpc()
+            && !actor.getClass().getCreatureStats(actor).mBrutalClinchOpponent.ptrOrEmpty().isEmpty();
+    }
+
+    void recordBrutalNpcHealthLoss(const MWWorld::Ptr& actor, float previousHealth)
+    {
+        const auto& game = Settings::game();
+        if (!game.mBrutalNpcFlee || actor == getPlayer() || !actor.getClass().isNpc())
+            return;
+        auto& stats = actor.getClass().getCreatureStats(actor);
+        const auto& health = stats.getHealth();
+        const float current = health.getCurrent();
+        if (stats.isDead() || !stats.getAiSequence().isInCombat() || current <= 0.f || current >= previousHealth
+            || current >= game.mBrutalNpcFleeHealthFraction * health.getModified())
+            return;
+        const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+        if (now >= stats.mBrutalFleeUntil)
+            stats.mBrutalFleeUntil = now + game.mBrutalNpcFleeTime;
+    }
+
+    bool canCompressLethalMagic(const MWWorld::Ptr& target)
+    {
+        if (!Settings::game().mBrutalRagdoll || target.isEmpty() || !target.isInCell() || !target.getClass().isActor())
+            return false;
+        if (target == getPlayer())
+            return false;
+        if (target.getType() != ESM::REC_NPC_ && !MWPhysics::findCreatureRig(target))
+            return false;
+        const auto& stats = target.getClass().getCreatureStats(target);
+        if (stats.isDead() || stats.mBrutalBackstabVictim || isBrutalClinchProtected(target))
+            return false;
+        const ESM::RefId& script = target.getClass().getScript(target);
+        if (!script.empty()
+            && MWBase::Environment::get().getScriptManager()->protectsHealthThresholds(
+                script, target.getCellRef().getRefId()))
+            return false;
+        return true;
+    }
+
+    bool isHealthDamageMagicEffect(ESM::RefId effectId)
+    {
+        return effectId == ESM::MagicEffect::FireDamage
+            || effectId == ESM::MagicEffect::ShockDamage
+            || effectId == ESM::MagicEffect::FrostDamage
+            || effectId == ESM::MagicEffect::DamageHealth
+            || effectId == ESM::MagicEffect::Poison
+            || effectId == ESM::MagicEffect::AbsorbHealth
+            || effectId == ESM::MagicEffect::DrainHealth
+            || effectId == ESM::MagicEffect::SunDamage;
+    }
+
+    void attributeLethalMagicKill(
+        const MWWorld::Ptr& victim, const MWWorld::Ptr& fallbackAttacker, bool exactAttacker)
+    {
+        if (victim.isEmpty() || !victim.getClass().isActor())
+            return;
+        if (exactAttacker && !fallbackAttacker.isEmpty() && fallbackAttacker.getClass().isActor())
+        {
+            if (fallbackAttacker.getClass().isNpc() && fallbackAttacker.getClass().getNpcStats(fallbackAttacker).isWerewolf())
+                fallbackAttacker.getClass().getNpcStats(fallbackAttacker).addWerewolfKill();
+            MWBase::Environment::get().getMechanicsManager()->actorKilled(victim, fallbackAttacker);
+            return;
+        }
+        const auto& stats = victim.getClass().getCreatureStats(victim);
+        const MWWorld::Ptr player = getPlayer();
+        std::set<MWWorld::Ptr> playerFollowers;
+        MWBase::Environment::get().getMechanicsManager()->getActorsSidingWith(player, playerFollowers);
+
+        bool credited = false;
+        for (const ActiveSpells::ActiveSpellParams& spell : stats.getActiveSpells())
+        {
+            const MWWorld::Ptr caster = MWBase::Environment::get().getWorldModel()->getPtr(spell.getCaster());
+            if (caster.isEmpty())
+                continue;
+            bool hasDamage = false;
+            for (const auto& effect : spell.getEffects())
+            {
+                if (isHealthDamageMagicEffect(effect.mEffectId))
+                {
+                    hasDamage = true;
+                    break;
+                }
+            }
+            if (!hasDamage)
+                continue;
+            if (caster.getClass().isNpc() && caster.getClass().getNpcStats(caster).isWerewolf())
+                caster.getClass().getNpcStats(caster).addWerewolfKill();
+            if (caster == player || playerFollowers.find(caster) != playerFollowers.end())
+            {
+                MWBase::Environment::get().getMechanicsManager()->actorKilled(victim, player);
+                credited = true;
+                break;
+            }
+        }
+        if (!credited && !fallbackAttacker.isEmpty() && fallbackAttacker.getClass().isActor())
+        {
+            if (fallbackAttacker.getClass().isNpc() && fallbackAttacker.getClass().getNpcStats(fallbackAttacker).isWerewolf())
+                fallbackAttacker.getClass().getNpcStats(fallbackAttacker).addWerewolfKill();
+            MWBase::Environment::get().getMechanicsManager()->actorKilled(victim, fallbackAttacker);
+        }
+    }
+
+    BrutalLethalMagicResult compressLethalMagicDamage(
+        const MWWorld::Ptr& target, float windowSeconds, const MWWorld::Ptr& fallbackAttacker)
+    {
+        BrutalLethalMagicResult result;
+        if (windowSeconds <= 0.f || !canCompressLethalMagic(target))
+            return result;
+
+        auto& stats = target.getClass().getCreatureStats(target);
+        const float healthBefore = stats.getHealth().getCurrent();
+        if (healthBefore <= 0.f)
+            return result;
+        const float maxHealth = std::max(healthBefore, stats.getHealth().getModified());
+
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        const bool inExterior = target.getCell()->isExterior() || target.getCell()->isQuasiExterior();
+        float sunDamageScale = 0.f;
+        if (inExterior)
+        {
+            const float sunRisen = world->getSunPercentage();
+            static const float fMagicSunBlockedMult
+                = world->getStore().get<ESM::GameSetting>().find("fMagicSunBlockedMult")->mValue.getFloat();
+            sunDamageScale = std::clamp(
+                std::max(world->getSunVisibility() * sunRisen, fMagicSunBlockedMult * sunRisen), 0.f, 1.f);
+        }
+
+        struct RateEntry
+        {
+            float mRate = 0.f; // HP/s (negative = damage, positive = restore)
+            float mEnd = 0.f; // seconds remaining clamped to windowSeconds
+            ESM::RefId mEffectId;
+            ESM::RefNum mCaster;
+        };
+        struct StepEntry
+        {
+            float mTime = 0.f;
+            float mDelta = 0.f; // discrete HP restore on DrainHealth expiry
+        };
+
+        std::vector<RateEntry> rates;
+        std::vector<StepEntry> steps;
+        std::vector<float> times{ 0.f, windowSeconds };
+        bool hasDamage = false;
+        bool hasNonPoisonDamage = false;
+        bool hasExplosiveElement = false;
+
+        for (const ActiveSpells::ActiveSpellParams& spell : stats.getActiveSpells())
+        {
+            const bool isTemporary = spell.hasFlag(ESM::ActiveSpells::Flag_Temporary);
+            const bool affectsBase = spell.hasFlag(ESM::ActiveSpells::Flag_AffectsBaseValues);
+            const MWWorld::Ptr spellCaster = spell.getCaster().isSet()
+                ? MWBase::Environment::get().getWorldModel()->getPtr(spell.getCaster())
+                : MWWorld::Ptr();
+            const bool canScaleCaster
+                = !spellCaster.isEmpty() && spellCaster != target && spellCaster.getClass().isActor();
+            for (const ESM::ActiveEffect& effect : spell.getEffects())
+            {
+                if (effect.mFlags & ESM::ActiveEffect::Flag_Invalid)
+                    continue;
+                // Expiring Fortify Health changes both current and maximum health.
+                // Let the native stat lifecycle resolve this boundary before predicting.
+                if (effect.mEffectId == ESM::MagicEffect::FortifyHealth && isTemporary
+                    && (effect.mFlags & ESM::ActiveEffect::Flag_Applied) && effect.mMagnitude > 0.f
+                    && effect.mTimeLeft > 0.f && effect.mTimeLeft < windowSeconds)
+                    return result;
+                if (effect.mEffectId == ESM::MagicEffect::DrainHealth)
+                {
+                    if (isTemporary && (effect.mFlags & ESM::ActiveEffect::Flag_Applied)
+                        && effect.mTimeLeft > 0.f && effect.mTimeLeft < windowSeconds && effect.mMagnitude > 0.f)
+                    {
+                        steps.push_back({ effect.mTimeLeft, effect.mMagnitude });
+                        times.push_back(effect.mTimeLeft);
+                    }
+                    continue;
+                }
+                if (isTemporary && (effect.mDuration == 0.f || effect.mTimeLeft <= 0.f))
+                    continue;
+
+                const float end = isTemporary ? std::min(effect.mTimeLeft, windowSeconds) : windowSeconds;
+                if (end <= 0.f)
+                    continue;
+
+                // Native periodic effects re-roll each tick. A mean roll is not
+                // proof of a lethal future: use the weakest damage / strongest heal.
+                const float magnitude = effect.mEffectId == ESM::MagicEffect::RestoreHealth
+                    ? effect.mMaxMagnitude : effect.mMinMagnitude;
+                if (magnitude <= 0.f)
+                    continue;
+
+                if (effect.mEffectId == ESM::MagicEffect::RestoreHealth)
+                {
+                    rates.push_back({ magnitude, end, effect.mEffectId, spell.getCaster() });
+                    if (end < windowSeconds)
+                        times.push_back(end);
+                    continue;
+                }
+
+                float dmgRate = 0.f;
+                if (effect.mEffectId == ESM::MagicEffect::FireDamage
+                    || effect.mEffectId == ESM::MagicEffect::ShockDamage
+                    || effect.mEffectId == ESM::MagicEffect::FrostDamage
+                    || effect.mEffectId == ESM::MagicEffect::DamageHealth
+                    || effect.mEffectId == ESM::MagicEffect::Poison
+                    || effect.mEffectId == ESM::MagicEffect::AbsorbHealth)
+                {
+                    const bool scale = canScaleCaster
+                        && (!affectsBase || effect.mEffectId == ESM::MagicEffect::AbsorbHealth);
+                    dmgRate = scale ? scaleDamage(magnitude, spellCaster, target) : magnitude;
+                }
+                else if (effect.mEffectId == ESM::MagicEffect::SunDamage)
+                {
+                    dmgRate = magnitude * sunDamageScale;
+                }
+                if (dmgRate <= 0.f)
+                    continue;
+
+                hasDamage = true;
+                if (effect.mEffectId == ESM::MagicEffect::FireDamage
+                    || effect.mEffectId == ESM::MagicEffect::ShockDamage)
+                    hasExplosiveElement = true;
+                if (effect.mEffectId != ESM::MagicEffect::Poison)
+                    hasNonPoisonDamage = true;
+
+                rates.push_back({ -dmgRate, end, effect.mEffectId, spell.getCaster() });
+                if (end < windowSeconds)
+                    times.push_back(end);
+            }
+        }
+
+        if (!hasDamage)
+            return result;
+
+        std::sort(times.begin(), times.end());
+        times.erase(std::unique(times.begin(), times.end(), [](float a, float b) { return std::abs(a - b) < 1e-4f; }),
+            times.end());
+
+        float hp = healthBefore;
+        float deathTime = -1.f;
+        for (std::size_t i = 0; i + 1 < times.size(); ++i)
+        {
+            const float t0 = times[i];
+            const float t1 = times[i + 1];
+            const float dt = t1 - t0;
+            if (dt <= 0.f)
+                continue;
+
+            // Apply any DrainHealth expirations occurring at t0 before advancing through (t0, t1).
+            for (const StepEntry& step : steps)
+            {
+                if (std::abs(step.mTime - t0) < 1e-4f)
+                    hp = std::min(maxHealth, hp + step.mDelta);
+            }
+
+            const float mid = 0.5f * (t0 + t1);
+            float netRate = 0.f;
+            for (const RateEntry& entry : rates)
+            {
+                if (mid < entry.mEnd)
+                    netRate += entry.mRate;
+            }
+            // OpenMW kills actors as soon as current health drops below 1.0.
+            if (netRate < 0.f && hp + netRate * dt < 1.f)
+            {
+                deathTime = t0 + std::max(0.f, (hp - 1.f) / (-netRate));
+                break;
+            }
+            hp = std::min(maxHealth, hp + netRate * dt);
+        }
+
+        if (deathTime < 0.f)
+            return result;
+
+        // Compressing a later death must not turn an already-expired Soultrap
+        // into a successful trap merely because the visible death happens now.
+        for (const auto& spell : stats.getActiveSpells())
+            if (spell.hasFlag(ESM::ActiveSpells::Flag_Temporary))
+                for (const auto& effect : spell.getEffects())
+                    if (effect.mEffectId == ESM::MagicEffect::Soultrap
+                        && !(effect.mFlags & ESM::ActiveEffect::Flag_Invalid) && effect.mMagnitude > 0.f
+                        && effect.mTimeLeft > 0.f && effect.mTimeLeft <= deathTime)
+                        return result;
+
+        // Credit AbsorbHealth casters for the compressed damage up to deathTime.
+        for (const RateEntry& entry : rates)
+        {
+            if (entry.mEffectId != ESM::MagicEffect::AbsorbHealth || !entry.mCaster.isSet())
+                continue;
+            const float activeDt = std::min(entry.mEnd, deathTime);
+            const float heal = (-entry.mRate) * activeDt;
+            if (heal <= 0.f)
+                continue;
+            const MWWorld::Ptr caster = MWBase::Environment::get().getWorldModel()->getPtr(entry.mCaster);
+            if (!caster.isEmpty() && caster.getClass().isActor()
+                && !caster.getClass().getCreatureStats(caster).isDead())
+            {
+                auto& casterStats = caster.getClass().getCreatureStats(caster);
+                auto casterHealth = casterStats.getHealth();
+                casterHealth.setCurrent(casterHealth.getCurrent() + heal);
+                casterStats.setHealth(casterHealth);
+            }
+        }
+
+        auto health = stats.getHealth();
+        health.setCurrent(0.f);
+        stats.setHealth(health);
+
+        attributeLethalMagicKill(target, fallbackAttacker);
+
+        result.mKilled = true;
+        result.mDamageDealt = healthBefore;
+        result.mExplosiveElement = hasExplosiveElement;
+        result.mPoisonOnly = !hasNonPoisonDamage;
+        return result;
+    }
+
+    bool isChargedMeleeAttackLethal(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim,
+        const MWWorld::Ptr& weapon, int attackType, float magicWindowSeconds)
+    {
+        if (attacker.isEmpty() || victim.isEmpty() || weapon.isEmpty() || !victim.getClass().isActor()
+            || weapon.getType() != ESM::Weapon::sRecordId)
+            return false;
+
+        const auto& victimStats = victim.getClass().getCreatureStats(victim);
+        const float currentHealth = victimStats.getHealth().getCurrent();
+        if (victimStats.isDead() || currentHealth <= 0.f)
+            return false;
+
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (victim == getPlayer() && world->getGodModeState())
+            return false;
+
+        const float maxHealth = std::max(currentHealth, victimStats.getHealth().getModified());
+        const auto& settings = Settings::game();
+        const auto& gmst = world->getStore().get<ESM::GameSetting>();
+
+        // 1. Predict physical damage of the full-strength charged melee attack.
+        const auto& weaponData = weapon.get<ESM::Weapon>()->mBase->mData;
+        const unsigned char* attackRange = nullptr;
+        if (attackType == ESM::Weapon::AT_Chop)
+            attackRange = weaponData.mChop.data();
+        else if (attackType == ESM::Weapon::AT_Slash)
+            attackRange = weaponData.mSlash.data();
+        else if (attackType == ESM::Weapon::AT_Thrust)
+            attackRange = weaponData.mThrust.data();
+
+        float physicalDamage = attackRange ? static_cast<float>(attackRange[1]) : 0.f;
+        adjustWeaponDamage(physicalDamage, weapon, attacker);
+        if (isNormalWeapon(weapon))
+        {
+            const MagicEffects& effects = victimStats.getMagicEffects();
+            const float resistance = effects.getOrDefault(ESM::MagicEffect::ResistNormalWeapons).getMagnitude() / 100.f;
+            const float weakness = effects.getOrDefault(ESM::MagicEffect::WeaknessToNormalWeapons).getMagnitude() / 100.f;
+            physicalDamage *= 1.f - std::min(1.f, resistance - weakness);
+        }
+        applyWerewolfDamageMult(victim, weapon, physicalDamage);
+        if (isBrutalMeleeExhausted(attacker))
+            physicalDamage *= BrutalStamina::ExhaustedDamageMultiplier;
+        if (victimStats.getKnockedDown())
+            physicalDamage *= gmst.find("fCombatKODamageMult")->mValue.getFloat();
+        physicalDamage = std::max(0.f, physicalDamage);
+
+        // Mirror Lua omw/combat/local.lua armor and difficulty adjustments plus Brutal skill scaling.
+        if (physicalDamage > 0.f)
+        {
+            const float armor = std::max(0.f, victim.getClass().getArmorRating(victim, false));
+            const float minMult = gmst.find("fCombatArmorMinMult")->mValue.getFloat();
+            const float armorMult = std::max(physicalDamage / (physicalDamage + armor), minMult);
+            physicalDamage = std::max(physicalDamage * armorMult, 1.f);
+            physicalDamage = scaleDamage(physicalDamage, attacker, victim);
+
+            if (settings.mBrutalEnabled && settings.mMeleeContactAlwaysHits && attacker == getPlayer())
+            {
+                const ESM::RefId skillId = weapon.getClass().getEquipmentSkill(weapon);
+                if (!skillId.empty())
+                {
+                    const float skill = std::clamp(attacker.getClass().getSkill(attacker, skillId), 0.f, 100.f);
+                    float skillMult = 1.f;
+                    if (skill <= 50.f)
+                    {
+                        const float t = skill / 50.f;
+                        skillMult = 0.30f + 0.30f * t + 0.40f * t * t;
+                    }
+                    else
+                    {
+                        const float t = (skill - 50.f) / 50.f;
+                        skillMult = 1.f + 0.20f * (2.f * t - t * t);
+                    }
+                    physicalDamage *= skillMult;
+                }
+            }
+        }
+
+        // OpenMW kills actors as soon as current health drops below 1.0.
+        float hpAtZero = currentHealth - physicalDamage;
+        if (hpAtZero < 1.f)
+            return true;
+
+        if (magicWindowSeconds <= 0.f)
+            return false;
+
+        // 2. Include on-strike weapon enchantment damage (instant + conservative DoT within magicWindowSeconds)
+        //    alongside active health effects on the victim, mirroring compressLethalMagicDamage.
+        const bool inExterior = victim.isInCell()
+            && (victim.getCell()->isExterior() || victim.getCell()->isQuasiExterior());
+        float sunDamageScale = 0.f;
+        if (inExterior)
+        {
+            const float sunRisen = world->getSunPercentage();
+            static const float fMagicSunBlockedMult
+                = world->getStore().get<ESM::GameSetting>().find("fMagicSunBlockedMult")->mValue.getFloat();
+            sunDamageScale = std::clamp(
+                std::max(world->getSunVisibility() * sunRisen, fMagicSunBlockedMult * sunRisen), 0.f, 1.f);
+        }
+
+        const ESM::Enchantment* enchantment = nullptr;
+        const ESM::RefId enchantmentId = weapon.getClass().getEnchantment(weapon);
+        if (!enchantmentId.empty())
+        {
+            if (const ESM::Enchantment* candidate
+                = world->getStore().get<ESM::Enchantment>().search(enchantmentId))
+            {
+                if (candidate->mData.mType == ESM::Enchantment::WhenStrikes)
+                {
+                    const bool godmode = attacker == getPlayer() && world->getGodModeState();
+                    float charge = weapon.getCellRef().getEnchantmentCharge();
+                    if (charge == -1.f)
+                        charge = static_cast<float>(getEnchantmentCharge(*candidate));
+                    const int castCost = getEffectiveEnchantmentCastCost(*candidate, attacker);
+                    if (godmode || charge >= static_cast<float>(castCost))
+                        enchantment = candidate;
+                }
+            }
+        }
+
+        struct RateEntry
+        {
+            float mRate = 0.f; // HP/s (negative = damage, positive = restore)
+            float mEnd = 0.f; // seconds remaining clamped to magicWindowSeconds
+        };
+        struct StepEntry
+        {
+            float mTime = 0.f;
+            float mDelta = 0.f; // discrete HP restore on DrainHealth expiry
+        };
+
+        std::vector<RateEntry> rates;
+        std::vector<StepEntry> steps;
+        std::vector<float> times{ 0.f, magicWindowSeconds };
+        bool hasDamage = false;
+
+        if (enchantment)
+        {
+            const auto& mgefStore = world->getStore().get<ESM::MagicEffect>();
+            const MagicEffects& victimEffects = victimStats.getMagicEffects();
+            const bool victimHasReflect = victimEffects.getOrDefault(ESM::MagicEffect::Reflect).getMagnitude() > 0.f;
+            const bool victimHasAbsorb
+                = victimEffects.getOrDefault(ESM::MagicEffect::SpellAbsorption).getMagnitude() > 0.f;
+            const float willpower = victimStats.getAttribute(ESM::Attribute::Willpower).getModified();
+            const float luck = victimStats.getAttribute(ESM::Attribute::Luck).getModified();
+            const float resistRollCap = (willpower + 0.1f * luck) * victimStats.getFatigueTerm() * 0.5f;
+
+            auto conservativeMultiplier = [&](ESM::RefId effectId, const ESM::MagicEffect* magicEffect) -> float {
+                if (!magicEffect)
+                    return 0.f;
+                if (victimHasAbsorb)
+                    return 0.f;
+                if (victimHasReflect && !(magicEffect->mData.mFlags & ESM::MagicEffect::Unreflectable))
+                    return 0.f;
+                if (ESM::MagicEffect::getResistanceEffect(effectId).empty())
+                    return 1.f;
+                const float baseResist = getEffectResistanceAttribute(effectId, &victimEffects);
+                const float worstExtraResist = resistRollCap > 0.f ? 1.f : 0.f;
+                const float maxResist = std::min(baseResist + worstExtraResist, 100.f);
+                return std::max(0.f, 1.f - maxResist / 100.f);
+            };
+
+            for (const ESM::IndexedENAMstruct& enam : enchantment->mEffects.mList)
+            {
+                if (enam.mData.mRange != ESM::RT_Touch && enam.mData.mRange != ESM::RT_Target)
+                    continue;
+                const ESM::MagicEffect* magicEffect = mgefStore.search(enam.mData.mEffectID);
+                if (!magicEffect)
+                    continue;
+
+                const ESM::RefId effectId = enam.mData.mEffectID;
+                const bool hasDuration = !(magicEffect->mData.mFlags & ESM::MagicEffect::NoDuration);
+                const float duration = hasDuration ? static_cast<float>(enam.mData.mDuration) : 1.f;
+
+                if (effectId == ESM::MagicEffect::FortifyHealth)
+                    return false;
+
+                if (effectId == ESM::MagicEffect::RestoreHealth)
+                {
+                    const float healMax = static_cast<float>(enam.mData.mMagnMax);
+                    if (healMax <= 0.f)
+                        continue;
+                    if (duration == 0.f)
+                        hpAtZero = std::min(maxHealth, hpAtZero + healMax);
+                    else
+                    {
+                        const float end = std::min(duration, magicWindowSeconds);
+                        rates.push_back({ healMax, end });
+                        if (end < magicWindowSeconds)
+                            times.push_back(end);
+                    }
+                    continue;
+                }
+
+                if (!isHealthDamageMagicEffect(effectId))
+                    continue;
+
+                const float resistMult = conservativeMultiplier(effectId, magicEffect);
+                if (resistMult <= 0.f)
+                    continue;
+
+                if (effectId == ESM::MagicEffect::DrainHealth)
+                {
+                    const float drainMin = static_cast<float>(enam.mData.mMagnMin) * resistMult;
+                    if (drainMin <= 0.f)
+                        continue;
+                    hpAtZero -= drainMin;
+                    if (duration < magicWindowSeconds)
+                    {
+                        steps.push_back({ duration, drainMin });
+                        if (duration > 0.f)
+                            times.push_back(duration);
+                    }
+                    continue;
+                }
+
+                float dmg = static_cast<float>(enam.mData.mMagnMin) * resistMult;
+                if (effectId == ESM::MagicEffect::SunDamage)
+                    dmg *= sunDamageScale;
+                else if (settings.mBrutalEnabled && attacker != victim)
+                    dmg = scaleDamage(dmg, attacker, victim);
+                if (dmg <= 0.f)
+                    continue;
+
+                if (duration == 0.f)
+                {
+                    hpAtZero -= dmg;
+                }
+                else
+                {
+                    const float end = std::min(duration, magicWindowSeconds);
+                    hasDamage = true;
+                    rates.push_back({ -dmg, end });
+                    if (end < magicWindowSeconds)
+                        times.push_back(end);
+                }
+            }
+        }
+
+        // Physical damage plus instant on-strike effects (including Drain Health) kill at t = 0.
+        if (hpAtZero < 1.f)
+            return true;
+
+        // Avoid compressing future DoT ticks on actors whose script guards health thresholds.
+        const ESM::RefId& script = victim.getClass().getScript(victim);
+        if (!script.empty()
+            && MWBase::Environment::get().getScriptManager()->protectsHealthThresholds(
+                script, victim.getCellRef().getRefId()))
+            return false;
+
+        const ESM::RefId weaponRefId = weapon.getCellRef().getRefId();
+        const ESM::RefNum attackerRefNum = attacker.getCellRef().getRefNum();
+        const ESM::RefNum weaponRefNum = weapon.getCellRef().getRefNum();
+
+        for (const ActiveSpells::ActiveSpellParams& spell : victimStats.getActiveSpells())
+        {
+            // A fresh non-stackable strike from the same weapon refreshes its own active enchantment.
+            if (enchantment && !spell.hasFlag(ESM::ActiveSpells::Flag_Stackable)
+                && spell.getSourceSpellId() == weaponRefId && spell.getCaster() == attackerRefNum
+                && spell.getItem() == weaponRefNum)
+                continue;
+
+            const bool isTemporary = spell.hasFlag(ESM::ActiveSpells::Flag_Temporary);
+            const MWWorld::Ptr spellCaster = spell.getCaster().isSet()
+                ? MWBase::Environment::get().getWorldModel()->getPtr(spell.getCaster())
+                : MWWorld::Ptr();
+
+            for (const ESM::ActiveEffect& effect : spell.getEffects())
+            {
+                if (effect.mFlags & ESM::ActiveEffect::Flag_Invalid)
+                    continue;
+                if (effect.mEffectId == ESM::MagicEffect::FortifyHealth && isTemporary
+                    && (effect.mFlags & ESM::ActiveEffect::Flag_Applied) && effect.mMagnitude > 0.f
+                    && effect.mTimeLeft > 0.f && effect.mTimeLeft < magicWindowSeconds)
+                    return false;
+                if (effect.mEffectId == ESM::MagicEffect::DrainHealth)
+                {
+                    if (isTemporary && (effect.mFlags & ESM::ActiveEffect::Flag_Applied)
+                        && effect.mTimeLeft > 0.f && effect.mTimeLeft < magicWindowSeconds && effect.mMagnitude > 0.f)
+                    {
+                        steps.push_back({ effect.mTimeLeft, effect.mMagnitude });
+                        times.push_back(effect.mTimeLeft);
+                    }
+                    continue;
+                }
+                if (isTemporary && (effect.mDuration == 0.f || effect.mTimeLeft <= 0.f))
+                    continue;
+
+                const float end = isTemporary ? std::min(effect.mTimeLeft, magicWindowSeconds) : magicWindowSeconds;
+                if (end <= 0.f)
+                    continue;
+
+                const float magnitude = effect.mEffectId == ESM::MagicEffect::RestoreHealth
+                    ? effect.mMaxMagnitude : effect.mMinMagnitude;
+                if (magnitude <= 0.f)
+                    continue;
+
+                if (effect.mEffectId == ESM::MagicEffect::RestoreHealth)
+                {
+                    rates.push_back({ magnitude, end });
+                    if (end < magicWindowSeconds)
+                        times.push_back(end);
+                    continue;
+                }
+
+                float dmgRate = 0.f;
+                if (effect.mEffectId == ESM::MagicEffect::FireDamage
+                    || effect.mEffectId == ESM::MagicEffect::ShockDamage
+                    || effect.mEffectId == ESM::MagicEffect::FrostDamage
+                    || effect.mEffectId == ESM::MagicEffect::DamageHealth
+                    || effect.mEffectId == ESM::MagicEffect::Poison
+                    || effect.mEffectId == ESM::MagicEffect::AbsorbHealth)
+                {
+                    dmgRate = magnitude;
+                    if (settings.mBrutalEnabled && !spellCaster.isEmpty() && spellCaster != victim
+                        && spellCaster.getClass().isActor())
+                        dmgRate = scaleDamage(dmgRate, spellCaster, victim);
+                }
+                else if (effect.mEffectId == ESM::MagicEffect::SunDamage)
+                {
+                    dmgRate = magnitude * sunDamageScale;
+                }
+                if (dmgRate <= 0.f)
+                    continue;
+
+                hasDamage = true;
+                rates.push_back({ -dmgRate, end });
+                if (end < magicWindowSeconds)
+                    times.push_back(end);
+            }
+        }
+
+        if (!hasDamage)
+            return false;
+
+        std::sort(times.begin(), times.end());
+        times.erase(std::unique(times.begin(), times.end(), [](float a, float b) { return std::abs(a - b) < 1e-4f; }),
+            times.end());
+
+        float hp = hpAtZero;
+        for (std::size_t i = 0; i + 1 < times.size(); ++i)
+        {
+            const float t0 = times[i];
+            const float t1 = times[i + 1];
+            const float dt = t1 - t0;
+            if (dt <= 0.f)
+                continue;
+
+            for (const StepEntry& step : steps)
+            {
+                if (std::abs(step.mTime - t0) < 1e-4f)
+                    hp = std::min(maxHealth, hp + step.mDelta);
+            }
+
+            const float mid = 0.5f * (t0 + t1);
+            float netRate = 0.f;
+            for (const RateEntry& entry : rates)
+            {
+                if (mid < entry.mEnd)
+                    netRate += entry.mRate;
+            }
+            if (netRate < 0.f && hp + netRate * dt < 1.f)
+                return true;
+            hp = std::min(maxHealth, hp + netRate * dt);
+        }
+        return false;
+    }
+
+    void startMagicLethalRagdoll(const MWWorld::Ptr& target, const osg::Vec3f& velocity, const osg::Vec3f& hitPoint)
+    {
+        if (!Settings::game().mBrutalRagdoll || target.isEmpty() || target == getPlayer() || !target.isInCell()
+            || !target.getClass().isActor() || !target.getClass().getCreatureStats(target).isDead())
+            return;
+        if (target.getType() != ESM::REC_NPC_ && !MWPhysics::findCreatureRig(target))
+            return;
+        try
+        {
+            auto world = MWBase::Environment::get().getWorld();
+            world->startNpcRagdoll(target, velocity, hitPoint);
+        }
+        catch (const std::exception& error)
+        {
+            Log(Debug::Warning) << "Immediate lethal magic ragdoll unavailable: " << error.what();
+        }
+    }
 
     bool applyOnStrikeEnchantment(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& object,
-        const osg::Vec3f& hitPosition, const bool fromProjectile)
+        const osg::Vec3f& hitPosition, const bool fromProjectile, const bool deferLethalForHitAction)
     {
         const ESM::RefId enchantmentName = !object.isEmpty() ? object.getClass().getEnchantment(object) : ESM::RefId();
         if (!enchantmentName.empty())
@@ -63,12 +803,54 @@ namespace MWMechanics
                 = MWBase::Environment::get().getESMStore()->get<ESM::Enchantment>().find(enchantmentName);
             if (enchantment->mData.mType == ESM::Enchantment::WhenStrikes)
             {
+                const bool aliveBefore = !victim.isEmpty() && victim.getClass().isActor()
+                    && !victim.getClass().getCreatureStats(victim).isDead();
                 MWMechanics::CastSpell cast(attacker, victim, fromProjectile);
                 cast.mHitPosition = hitPosition;
+                cast.mDeferLethalToWeaponHit = deferLethalForHitAction;
                 cast.cast(object, false);
                 // Apply magic effects directly instead of waiting a frame to allow soul trap to work on one-hit kills
                 if (!victim.isEmpty() && victim.getClass().isActor())
+                {
+                    const bool defer = deferLethalForHitAction && canCompressLethalMagic(victim);
+                    struct DeferGuard
+                    {
+                        CreatureStats* mStats = nullptr;
+                        ~DeferGuard()
+                        {
+                            if (mStats)
+                                mStats->mBrutalDeferOnStrikeLethal = false;
+                        }
+                    } guard;
+                    if (defer)
+                    {
+                        auto& victimStats = victim.getClass().getCreatureStats(victim);
+                        victimStats.mBrutalDeferOnStrikeLethal = true;
+                        if (!victimStats.mBrutalDeferredOnStrikeKill)
+                            victimStats.mBrutalDeferredOnStrikeAttacker = MWWorld::SafePtr(attacker);
+                        guard.mStats = &victimStats;
+                    }
                     MWBase::Environment::get().getMechanicsManager()->updateMagicEffects(victim);
+                    if (deferLethalForHitAction && !defer && aliveBefore
+                        && victim.getClass().getCreatureStats(victim).isDead())
+                    {
+                        // Non-compressed targets retain native damage ticks,
+                        // including real instant deaths. weaponPrimary suppressed
+                        // the spell launch, and a later HitAction sees a dead
+                        // victim, so attach its weapon-sized impulse here once.
+                        osg::Vec3f forward(0.f, 1.f, 0.f);
+                        if (!attacker.isEmpty())
+                        {
+                            const osg::Vec3f delta = victim.getRefData().getPosition().asVec3()
+                                - attacker.getRefData().getPosition().asVec3();
+                            forward.set(delta.x(), delta.y(), 0.f);
+                            if (forward.normalize() < 1e-3f)
+                                forward.set(0.f, 1.f, 0.f);
+                        }
+                        startMagicLethalRagdoll(victim,
+                            forward * 180.f + osg::Vec3f(0.f, 0.f, 60.f), hitPosition);
+                    }
+                }
                 return true;
             }
         }
@@ -80,25 +862,260 @@ namespace MWMechanics
         // The player's held guard protects a frontal arc. The first-person guard is a
         // viewmodel in front of the camera, not a surface on the body's arm, so AI
         // contact rays met it only by chance.
-        bool isInFrontalGuard(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker)
+        bool isInFrontalGuard(const MWWorld::Ptr& blocker, osg::Vec3f towardSource)
         {
             constexpr float frontalArcDegrees = 70.f;
             const osg::Vec3f forward = osg::Quat(blocker.getRefData().getPosition().rot[2], osg::Vec3f(0, 0, -1))
                 * osg::Vec3f(0, 1, 0);
-            osg::Vec3f toAttacker = attacker.getRefData().getPosition().asVec3()
-                - blocker.getRefData().getPosition().asVec3();
-            toAttacker.z() = 0.f;
-            return toAttacker.normalize() >= 1e-3f
-                && toAttacker * forward >= std::cos(osg::DegreesToRadians(frontalArcDegrees));
+            towardSource.z() = 0.f;
+            return towardSource.normalize() >= 1e-3f
+                && towardSource * forward >= std::cos(osg::DegreesToRadians(frontalArcDegrees));
         }
 
-        // Dark Messiah's sword parry: a frontal blow is
-        // parried (Parry_Parry), a blow outside the parry angle or a guard-breaking attack breaks
-        // the guard (Parry_Break). Guards never break a parry with their melee attacks
-        // (breakparade 0); once the player has parried longer than PlayerParryTimeToBreakIt (5 s)
-        // they pick attacks that bypass it, here a guard-breaking blow. Our addition: a guard
-        // raised within the parry window before the blow deflects even that and staggers the
-        // attacker.
+        bool isInFrontalGuard(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker)
+        {
+            return isInFrontalGuard(blocker,
+                attacker.getRefData().getPosition().asVec3() - blocker.getRefData().getPosition().asVec3());
+        }
+
+        bool hasAdaptiveGuardMesh(const MWWorld::Ptr& target)
+        {
+            if (target.isEmpty() || target == getPlayer() || !target.getClass().isNpc()
+                || !Settings::game().mDarkMessiahNpcCombat)
+                return false;
+            const auto& stats = target.getClass().getCreatureStats(target);
+            if (stats.isDead() || (!(stats.mBrutalNpcGuardRequested && stats.mBrutalBlockRaised)
+                    && !stats.mBrutalBlockAttackBracing))
+                return false;
+            const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(target));
+            return npc && npc->hasNpcGuardMeshForCombat();
+        }
+
+        bool isAdaptiveGuardSurface(const MWWorld::Ptr& target, int part)
+        {
+            if (!hasAdaptiveGuardMesh(target))
+                return false;
+            return part == (target.getClass().getCreatureStats(target).mBrutalParry
+                    ? ESM::PRT_Weapon : ESM::PRT_Shield);
+        }
+
+        void logNpcGuardContact(const MWWorld::Ptr& blocker, const osg::Vec3f& origin, const osg::Vec3f& end,
+            const std::optional<MWRender::NpcAnimation::NpcGuardMeshTrace>& contact)
+        {
+            static const bool enabled = [] {
+                const char* flag = std::getenv("BRUTAL_GUARD_CONTACT_AUDIT");
+                return flag && std::string_view(flag) == "1";
+            }();
+            if (!enabled)
+                return;
+            std::ostringstream data;
+            data << std::setprecision(17) << "{\"time\":"
+                 << MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime()
+                 << ",\"valid\":" << (contact ? "true" : "false");
+            const auto vector = [&](const char* name, const osg::Vec3f& value) {
+                data << ",\"" << name << "\":[" << value.x() << ',' << value.y() << ',' << value.z() << ']';
+            };
+            vector("origin", origin);
+            vector("end", end);
+            if (contact)
+            {
+                data << ",\"frame\":" << contact->frame << ",\"gap\":";
+                if (std::isfinite(contact->gap))
+                    data << contact->gap;
+                else
+                    data << "null";
+                data << ",\"hit\":" << (contact->hit ? "true" : "false");
+                vector("point", contact->point);
+            }
+            if (const auto* base = blocker.getRefData().getBaseNode())
+            {
+                const auto worlds = base->getWorldMatrices();
+                if (!worlds.empty())
+                {
+                    data << ",\"actorWorld\":[";
+                    for (unsigned i = 0; i < 16; ++i)
+                        data << (i ? "," : "") << worlds.front().ptr()[i];
+                    data << ']';
+                }
+            }
+            data << '}';
+            Log(Debug::Info) << "BRUTAL_GUARD_CONTACT " << data.str();
+        }
+
+        void openBrutalGuard(const MWWorld::Ptr& blocker)
+        {
+            auto& stats = blocker.getClass().getCreatureStats(blocker);
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            const bool npcBlocker = blocker != getPlayer() && blocker.getClass().isNpc();
+            const double brokenDuration = npcBlocker ? 1.2 : 1.0;
+            stats.mBrutalNpcGuardRequested = false;
+            stats.mBrutalGuardUntil = 0.0;
+            stats.mBrutalGuardBrokenUntil = std::max(stats.mBrutalGuardBrokenUntil, now + brokenDuration);
+            stats.mBrutalGuardCooldownUntil = std::max(stats.mBrutalGuardCooldownUntil, now + brokenDuration);
+            stats.mBrutalFastPressure = 0;
+            stats.mBrutalParryResult = BrutalParry_Broken;
+            if (npcBlocker)
+            {
+                stats.mBrutalGuardBreakRecoil = true;
+                BrutalStamina::delayNpcRecovery(stats.mBrutalStamina, now, BrutalStamina::NpcGuardBreakRecoveryDelay);
+            }
+        }
+
+        constexpr float heavyBlockStaminaFraction = 2.f / 9.f;
+
+        float blockStaminaCost(const DynamicStat<float>& fatigue, float fraction)
+        {
+            return std::max(0.f, fatigue.getBase()) * fraction;
+        }
+
+        bool brutalCombatStaminaEnabled()
+        {
+            const auto& game = Settings::game();
+            return game.mBrutalStamina && game.mBrutalStaminaCombat;
+        }
+
+        float defenderBlockStaminaCost(
+            const MWWorld::Ptr& blocker, float fraction, bool melee = true, bool heavy = false)
+        {
+            const auto& game = Settings::game();
+            const bool npcBlocker = blocker != getPlayer() && blocker.getClass().isNpc();
+            const float blockSkill = blocker.getClass().getSkill(blocker, ESM::Skill::Block);
+            if (game.mBrutalEnabled && brutalCombatStaminaEnabled() && melee && heavy && npcBlocker)
+            {
+                return blockStaminaCost(
+                           blocker.getClass().getCreatureStats(blocker).getFatigue(),
+                           BrutalStamina::NpcHeavyShieldBlockFraction)
+                    * BrutalStamina::npcHeavyShieldBlockMultiplier(blockSkill);
+            }
+            float multiplier = game.mBrutalEnabled && brutalCombatStaminaEnabled()
+                ? BrutalStamina::blockSkillMultiplier(blockSkill)
+                : 1.f;
+            if (game.mBrutalEnabled && melee && npcBlocker)
+                multiplier *= .85f;
+            return blockStaminaCost(blocker.getClass().getCreatureStats(blocker).getFatigue(), fraction) * multiplier;
+        }
+
+        bool canAbsorbChargedAttack(const MWWorld::Ptr& blocker)
+        {
+            if (!brutalCombatStaminaEnabled() || MWBase::Environment::get().getWorld()->getGodModeState())
+                return true;
+            return blocker.getClass().getCreatureStats(blocker).getFatigue().getCurrent()
+                >= defenderBlockStaminaCost(blocker, heavyBlockStaminaFraction);
+        }
+
+        bool canAbsorbNpcChargedShield(const MWWorld::Ptr& blocker)
+        {
+            if (!brutalCombatStaminaEnabled())
+                return false;
+            return blocker.getClass().getCreatureStats(blocker).getFatigue().getCurrent()
+                >= defenderBlockStaminaCost(blocker, BrutalStamina::NpcHeavyShieldBlockFraction, true, true);
+        }
+
+        // Count guard contacts with either set of fatigue rules.
+        void recordBrutalGuardBlock(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker)
+        {
+            ++blocker.getClass().getCreatureStats(blocker).mBrutalGuardBlocks;
+            if (attacker.getClass().isNpc() && attacker != getPlayer())
+            {
+                const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+                auto& stats = attacker.getClass().getCreatureStats(attacker);
+                stats.mBrutalBlockedByTarget = now - stats.mBrutalLastBlockedByTargetAt <= 10.0
+                    ? std::min(10, stats.mBrutalBlockedByTarget + 1) : 1;
+                stats.mBrutalLastBlockedByTargetAt = now;
+            }
+        }
+
+        // Impacts against a guard cost more to deliver than to absorb. Fractions of
+        // maximum match the player's nine-unit stamina scale and do not favour a
+        // particular race/level. Ordinary open hits and misses keep their old costs.
+        void spendBrutalBlockStamina(
+            const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker, bool heavy, bool timedParry = false,
+            bool activeGuard = true)
+        {
+            recordBrutalGuardBlock(attacker, blocker);
+            if (!brutalCombatStaminaEnabled())
+                return;
+            const auto spend = [](const MWWorld::Ptr& actor, float amount) {
+                if (actor == getPlayer() && MWBase::Environment::get().getWorld()->getGodModeState())
+                    return;
+                auto& stats = actor.getClass().getCreatureStats(actor);
+                auto fatigue = stats.getFatigue();
+                fatigue.setCurrent(std::max(0.f, fatigue.getCurrent() - amount));
+                stats.setFatigue(fatigue);
+            };
+            auto& attackerStats = attacker.getClass().getCreatureStats(attacker);
+            auto& stamina = attackerStats.mBrutalStamina;
+            const bool player = attacker == getPlayer();
+            const bool progressive = player && Settings::game().mBrutalEnabled;
+            const bool godmode = player && MWBase::Environment::get().getWorld()->getGodModeState();
+            // A staff/spear sweep can meet several guards in one stroke. Its
+            // attacker pays once, while each contacted guard pays its own cost.
+            const bool npcBlocker = blocker != getPlayer() && blocker.getClass().isNpc();
+            if (!progressive || !stamina.mGuardCostPaid)
+            {
+                float fraction = heavy ? 3.f / 9.f : 2.f / 9.f;
+                if (heavy && progressive && activeGuard && npcBlocker)
+                    fraction = BrutalStamina::PlayerHeavyBlockedFraction;
+                else if (progressive && activeGuard && !heavy && !godmode)
+                    fraction = BrutalStamina::blockedFastFraction(stamina,
+                        MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime());
+                const float guardCost = blockStaminaCost(attackerStats.getFatigue(), fraction);
+                // The hit key already paid for this swing, even on a miss.
+                // A guard replaces that fee; its existing price is the total.
+                spend(attacker, progressive ? BrutalStamina::guardTopUp(stamina, guardCost) : guardCost);
+                if (progressive)
+                {
+                    stamina.mGuardCostPaid = true;
+                    if (!godmode && attackerStats.getFatigue().getCurrent() <= 0.f)
+                        stamina.mExhausted = true;
+                }
+            }
+            if (!timedParry && !isBrutalWeakMeleeStrike(attacker))
+            {
+                const float blockerFraction = heavy
+                    ? (npcBlocker ? BrutalStamina::NpcHeavyShieldBlockFraction : heavyBlockStaminaFraction)
+                    : (npcBlocker ? BrutalStamina::NpcLightBlockFraction : 1.f / 9.f);
+                spend(blocker, defenderBlockStaminaCost(blocker, blockerFraction, true, heavy));
+                auto& blockerStats = blocker.getClass().getCreatureStats(blocker);
+                if (npcBlocker)
+                {
+                    const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+                    BrutalStamina::delayNpcRecovery(
+                        blockerStats.mBrutalStamina, now, BrutalStamina::NpcBlockHitRecoveryDelay);
+                    if (heavy)
+                        blockerStats.mBrutalLastHeavyGuardHitAt = now;
+                }
+                if (blockerStats.getFatigue().getCurrent() <= 0.f)
+                    openBrutalGuard(blocker);
+            }
+        }
+
+        bool brutalGuardBreakingAttack(const MWWorld::Ptr& attacker, float strength)
+        {
+            if (isBrutalWeakMeleeStrike(attacker))
+                return false;
+            const auto& stats = attacker.getClass().getCreatureStats(attacker);
+            return attacker == getPlayer() ? !stats.mBrutalFastStrike && strength >= .8f
+                                          : stats.mBrutalGuardBreakingAttack;
+        }
+
+        bool hasNpcGuardImpact(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker,
+            const osg::Vec3f& hitPosition, int contactPart)
+        {
+            // A vanilla blood position alone cannot authenticate a guard contact.
+            if (!Settings::game().mBrutalMeleeGeometry && !isAdaptiveGuardSurface(blocker, contactPart))
+                return false;
+            const auto* animation = dynamic_cast<const MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(blocker));
+            if (!animation)
+                return false;
+            const auto origin = getMeleeAim(attacker).first;
+            const auto contact = animation->traceNpcGuardMeshForCombat(origin, hitPosition);
+            logNpcGuardContact(blocker, origin, hitPosition, contact);
+            return contact && std::isfinite(contact->gap) && contact->gap <= sNpcGuardContactMargin;
+        }
+
         bool parryMeleeAttack(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker, float damage)
         {
             MWMechanics::CreatureStats& stats = blocker.getClass().getCreatureStats(blocker);
@@ -108,12 +1125,10 @@ namespace MWMechanics
                 return false; // The blow comes from outside the guard and lands.
             }
             const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
-            constexpr double parryTimeToBreakIt = 5.0; // mm_game_settings PlayerParryTimeToBreakIt
-            // Keep the entry forgiving in ordinary combat, including a quickly raised guard.
-            const float parryWindow = std::max(.7f, Settings::game().mDarkMessiahParryWindow.get());
-            const bool timed = now - stats.mBrutalBlockRaisedAt <= parryWindow;
-            const bool breaking
-                = !timed && attacker != getPlayer() && now - stats.mBrutalBlockRaisedAt > parryTimeToBreakIt;
+            const float parryWindow = Settings::game().mDarkMessiahParryWindow.get();
+            const double guardAge = now - stats.mBrutalBlockRaisedAt;
+            const bool timed = guardAge <= parryWindow;
+            constexpr float clinchWindowFraction = .7f;
 
             MWWorld::InventoryStore& inv = blocker.getClass().getInventoryStore(blocker);
             const auto parrying = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
@@ -122,13 +1137,21 @@ namespace MWMechanics
                 MWWorld::Ptr parryWeapon = *parrying;
                 MWMechanics::reduceWeaponCondition(damage, true, parryWeapon, blocker);
             }
-            MWBase::Environment::get().getSoundManager()->playSound3D(blocker,
-                ESM::RefId::stringRefId(timed ? "Brutal Sword Parry" : "Brutal Sword Contact"), 1.0f, 1.0f);
+            const auto sounds = MWBase::Environment::get().getSoundManager();
+            // Every deflection has a contact impact. The versus grind belongs to
+            // a clinch that actually starts, rather than the wider timed-parry window.
+            if (!sounds->playSound3D(blocker, ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f))
+                sounds->playSound3D(blocker, ESM::RefId::stringRefId("Heavy Armor Hit"), 1.f, 1.f);
             if (timed && attacker.getClass().isNpc()
-                && !MWBase::Environment::get().getMechanicsManager()->requestSwordClinch(blocker, attacker))
+                && (guardAge > parryWindow * clinchWindowFraction
+                    || !MWBase::Environment::get().getMechanicsManager()->requestSwordClinch(blocker, attacker)))
                 attacker.getClass().getCreatureStats(attacker).mBrutalParried = true;
-            stats.mBrutalParryResult = timed ? BrutalParry_Timed : breaking ? BrutalParry_Broken : BrutalParry_Parried;
-            return true; // Absorbed; a guard-breaking blow still opens the guard.
+            stats.mBrutalParryResult = timed ? BrutalParry_Timed : BrutalParry_Parried;
+            spendBrutalBlockStamina(attacker, blocker,
+                attacker.getClass().getCreatureStats(attacker).mBrutalGuardBreakingAttack, timed);
+            if (blocker == getPlayer())
+                blocker.getClass().skillUsageSucceeded(blocker, ESM::Skill::Block, ESM::Skill::Block_Success);
+            return true;
         }
     }
 
@@ -228,11 +1251,17 @@ namespace MWMechanics
             float fatigueLoss = fFatigueBlockBase + normalizedEncumbrance * fFatigueBlockMult;
             if (!weapon.isEmpty())
                 fatigueLoss += weapon.getClass().getWeight(weapon) * attackStrength * fWeaponFatigueBlockMult;
-            fatigue.setCurrent(fatigue.getCurrent() - fatigueLoss);
-            blockerStats.setFatigue(fatigue);
+            if (attacker == getPlayer() && Settings::game().mBrutalEnabled && brutalCombatStaminaEnabled())
+                spendBrutalBlockStamina(attacker, blocker, brutalGuardBreakingAttack(attacker, attackStrength), false, false);
+            else
+            {
+                fatigue.setCurrent(fatigue.getCurrent() - fatigueLoss);
+                blockerStats.setFatigue(fatigue);
+            }
 
             blockerStats.setBlock(true);
 
+            recordBrutalGuardBlock(attacker, blocker);
             if (blocker == getPlayer())
                 blocker.getClass().skillUsageSucceeded(blocker, ESM::Skill::Block, ESM::Skill::Block_Success);
 
@@ -241,38 +1270,212 @@ namespace MWMechanics
         return false;
     }
 
-    bool blockMeleeAttack(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker, const MWWorld::Ptr& weapon,
-        float damage, float attackStrength, const osg::Vec3f& hitPosition, int contactPart)
+    bool isBrutalMeleeExhausted(const MWWorld::Ptr& actor)
     {
+        if (actor != getPlayer() || !Settings::game().mBrutalEnabled || !brutalCombatStaminaEnabled()
+            || MWBase::Environment::get().getWorld()->getGodModeState())
+            return false;
+        const auto& stats = actor.getClass().getCreatureStats(actor);
+        return BrutalStamina::exhausted(stats.mBrutalStamina, stats.getFatigue().getCurrent(), stats.getFatigue().getBase());
+    }
+
+    bool isBrutalWeakMeleeStrike(const MWWorld::Ptr& actor)
+    {
+        return actor == getPlayer() && Settings::game().mBrutalEnabled && brutalCombatStaminaEnabled()
+            && !MWBase::Environment::get().getWorld()->getGodModeState()
+            && actor.getClass().getCreatureStats(actor).mBrutalStamina.mExhaustedStrike;
+    }
+
+    bool isBrutalChargedAttack(const MWWorld::Ptr& attacker, float strength)
+    {
+        return brutalGuardBreakingAttack(attacker, strength);
+    }
+
+    bool blockMeleeAttack(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker, const MWWorld::Ptr& weapon,
+        float damage, float attackStrength, const osg::Vec3f& hitPosition, int contactPart, bool brutalPowered)
+    {
+        auto& blockerStats = blocker.getClass().getCreatureStats(blocker);
+        const bool adaptiveNpc = blocker.getClass().isNpc() && blocker != getPlayer()
+            && Settings::game().mDarkMessiahNpcCombat;
+        if (adaptiveNpc && !attacker.isEmpty() && (!weapon.isEmpty() || attacker.getClass().isNpc()))
+        {
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            if (!brutalGuardBreakingAttack(attacker, attackStrength))
+            {
+                blockerStats.mBrutalFastPressure = now - blockerStats.mBrutalLastFastPressureAt <= 1.8
+                    ? std::min(3, blockerStats.mBrutalFastPressure + 1) : 1;
+                blockerStats.mBrutalLastFastPressureAt = now;
+                blockerStats.mBrutalNpcCombat.observeLight(now);
+                if (blockerStats.mBrutalFastPressure == 2)
+                    blockerStats.mBrutalGuardReactAt = now + .12;
+            }
+            else
+            {
+                blockerStats.mBrutalHeavyPressure = now - blockerStats.mBrutalLastHeavyPressureAt <= 6.0
+                    ? std::min(3, blockerStats.mBrutalHeavyPressure + 1) : 1;
+                blockerStats.mBrutalLastHeavyPressureAt = now;
+            }
+        }
         bool carriesShield = false;
         if (blocker.getClass().hasInventoryStore(blocker))
         {
             const auto& inventory = blocker.getClass().getInventoryStore(blocker);
             const auto left = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
-            carriesShield = left != inventory.end() && left->getType() == ESM::Armor::sRecordId;
+            const auto right = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+            const bool handsOccupied = blockerStats.getDrawState() == DrawState::Weapon && right != inventory.end()
+                && right->getType() == ESM::Weapon::sRecordId
+                && (getWeaponType(right->get<ESM::Weapon>()->mBase->mData.mType)->mFlags & ESM::WeaponType::TwoHanded);
+            carriesShield = left != inventory.end() && left->getType() == ESM::Armor::sRecordId && !handsOccupied;
         }
+        const bool blockAttackBrace = adaptiveNpc && blockerStats.mBrutalBlockAttackBracing && carriesShield;
+        const bool npcGuard = adaptiveNpc
+            && ((blockerStats.mBrutalNpcGuardRequested && blockerStats.mBrutalBlockRaised) || blockAttackBrace);
         const bool playerGuard = blocker == getPlayer() && (Settings::game().mPlayerActiveShieldBlock
             || (!carriesShield && Settings::game().mDarkMessiahSwordParry));
-        if (!playerGuard && !Settings::game().mBrutalMeleeGeometry)
+        if (!playerGuard && !npcGuard && !Settings::game().mBrutalMeleeGeometry)
+        {
+            if (brutalPowered && attacker == getPlayer() && blocker != getPlayer() && isBelowWoundedThreshold(blocker))
+                return false;
             return blockVanillaMeleeAttack(attacker, blocker, weapon, damage, attackStrength);
+        }
         if (!blocker.getClass().hasInventoryStore(blocker))
             return false;
 
-        MWMechanics::CreatureStats& blockerStats = blocker.getClass().getCreatureStats(blocker);
+        blockerStats.mBrutalPerfectShieldBlock = false;
 
         if (blockerStats.getKnockedDown() // Used for both knockout or knockdown
             || blockerStats.getHitRecovery() || blockerStats.isParalyzed())
             return false;
 
-        const bool activeBlock = playerGuard;
-        if (activeBlock && !blockerStats.mBrutalBlockRaised)
+        const bool activeBlock = playerGuard || npcGuard;
+        if (activeBlock && !blockerStats.mBrutalBlockRaised && !blockAttackBrace)
             return false;
 
-        if (!MWBase::Environment::get().getMechanicsManager()->isReadyToBlock(blocker))
+        if (!npcGuard && !MWBase::Environment::get().getMechanicsManager()->isReadyToBlock(blocker))
             return false;
 
-        if (activeBlock && blockerStats.mBrutalParry)
+        if (adaptiveNpc && MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime()
+                < blockerStats.mBrutalGuardBrokenUntil)
+            return false;
+        if (activeBlock)
+        {
+            if (!isInFrontalGuard(attacker, blocker))
+            {
+                if (playerGuard && blockerStats.mBrutalParry)
+                    blockerStats.mBrutalParryResult = BrutalParry_Broken;
+                return false;
+            }
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            const bool timedPlayerGuard = playerGuard
+                && now - blockerStats.mBrutalBlockRaisedAt <= Settings::game().mDarkMessiahParryWindow.get();
+            if (now < blockerStats.mBrutalGuardBrokenUntil
+                || (npcGuard && !hasNpcGuardImpact(attacker, blocker, hitPosition, contactPart)))
+                return false;
+            // A wounded NPC's guard gives way: Dark Messiah's WoundedParryBreakChance (0.5) for a
+            // sword parry and WoundedBlockBreakChance (0.8) for a shield block.
+            const bool wounded = npcGuard && isBrutalWoundedNpc(blocker);
+            const bool belowWounded = isBelowWoundedThreshold(blocker);
+            const bool adrenalineNpcBlock = brutalPowered && attacker == getPlayer() && npcGuard;
+            const bool woundedGuardBreak = wounded && !isBrutalWeakMeleeStrike(attacker)
+                && Misc::Rng::rollClosedProbability(MWBase::Environment::get().getWorld()->getPrng())
+                    < (blockerStats.mBrutalParry ? .5f : .8f);
+            // A timed player guard can deflect even when it cannot pay the
+            // full charge cost. The ensuing impact still drains the reserve.
+            // An adaptive NPC's raised shield absorbs an ordinary charged strike
+            // while it holds enough stamina; sword parries, adrenaline blows, and
+            // exhausted/wounded guards still break cleanly.
+            const bool npcShieldBlock = npcGuard && carriesShield && !blockerStats.mBrutalParry;
+            const bool npcCanAbsorbCharged
+                = npcShieldBlock && !brutalPowered && !wounded && canAbsorbNpcChargedShield(blocker);
+            const bool chargeBreaksGuard = brutalGuardBreakingAttack(attacker, attackStrength)
+                && (npcGuard ? !npcCanAbsorbCharged : (!timedPlayerGuard && !canAbsorbChargedAttack(blocker)));
+            if (chargeBreaksGuard || woundedGuardBreak || adrenalineNpcBlock)
+            {
+                const bool adrenalineStopsOnGuard = adrenalineNpcBlock && !belowWounded;
+                const bool adrenalinePiercesWounded = adrenalineNpcBlock && belowWounded;
+                bool disarmed = false;
+                const auto world = MWBase::Environment::get().getWorld();
+                osg::Vec3f away = blocker.getRefData().getPosition().asVec3()
+                    - attacker.getRefData().getPosition().asVec3();
+                away.z() = 0.f;
+                if (away.normalize() < 1e-4f)
+                    away.set(0.f, 1.f, 0.f);
+                if (!adrenalinePiercesWounded && attacker == getPlayer() && npcGuard && blockerStats.mBrutalParry
+                    && !carriesShield && Settings::game().mBrutalEquipmentPhysics
+                    && (adrenalineStopsOnGuard
+                        || (chargeBreaksGuard
+                            && Misc::Rng::rollProbability(world->getPrng()) < (wounded ? .30f : .10f))))
+                {
+                    const osg::Vec3f disarmVel = adrenalineStopsOnGuard
+                        ? (away * 220.f + osg::Vec3f(0, 0, 105.f))
+                        : (away * 155.f + osg::Vec3f(0, 0, 75.f));
+                    disarmed = world->disarmNpcWeapon(blocker, disarmVel);
+                    if (disarmed && world->isOnGround(blocker))
+                        world->addActorExternalVelocity(blocker, away * (adrenalineStopsOnGuard ? 120.f : 90.f));
+                }
+                if (adrenalineStopsOnGuard && !disarmed)
+                {
+                    if (carriesShield)
+                    {
+                        auto& inv = blocker.getClass().getInventoryStore(blocker);
+                        const auto shield = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+                        if (shield != inv.end() && shield->getType() == ESM::Armor::sRecordId)
+                        {
+                            int shieldHealth = shield->getClass().getItemHealth(*shield);
+                            shieldHealth -= std::min(shieldHealth, std::max(1, int(damage)));
+                            shield->getCellRef().setCharge(shieldHealth);
+                            if (shieldHealth == 0)
+                                inv.unequipItem(*shield);
+                            else if (Settings::game().mBrutalEquipmentPhysics)
+                            {
+                                const osg::Vec3f npcLeft(away.y(), -away.x(), 0.f);
+                                world->disarmNpcShield(
+                                    blocker, away * 140.f + npcLeft * 210.f + osg::Vec3f(0, 0, 120.f));
+                            }
+                        }
+                    }
+                    if (world->isOnGround(blocker))
+                        world->addActorExternalVelocity(blocker, away * 180.f);
+                }
+                spendBrutalBlockStamina(attacker, blocker, true);
+                openBrutalGuard(blocker);
+                if (adrenalineStopsOnGuard)
+                {
+                    blockerStats.mBrutalGuardBrokenUntil
+                        = std::max(blockerStats.mBrutalGuardBrokenUntil, now + 1.5);
+                    blockerStats.mBrutalGuardCooldownUntil
+                        = std::max(blockerStats.mBrutalGuardCooldownUntil, now + 1.5);
+                }
+                if (disarmed && MWBase::Environment::get().getMechanicsManager()->staggerActor(blocker,
+                        "brutal_npc_disarmed"))
+                {
+                    blockerStats.mBrutalParried = false;
+                    blockerStats.mBrutalGuardBreakRecoil = false;
+                }
+                if (Settings::game().mBrutalCombatSounds)
+                    MWBase::Environment::get().getSoundManager()->playSound3D(blocker,
+                        ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f);
+                if (adrenalinePiercesWounded)
+                    return false;
+                return disarmed || adrenalineStopsOnGuard;
+            }
+        }
+        if (playerGuard && blockerStats.mBrutalParry)
             return parryMeleeAttack(attacker, blocker, damage);
+        if (npcGuard && blockerStats.mBrutalParry)
+        {
+            auto& inventory = blocker.getClass().getInventoryStore(blocker);
+            const auto right = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+            if (right == inventory.end() || right->getType() != ESM::Weapon::sRecordId)
+                return false;
+            MWWorld::Ptr parrying = *right;
+            reduceWeaponCondition(damage, true, parrying, blocker);
+            if (Settings::game().mBrutalCombatSounds)
+                MWBase::Environment::get().getSoundManager()->playSound3D(blocker,
+                    ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f);
+            spendBrutalBlockStamina(attacker, blocker, false);
+            return true;
+        }
 
         MWWorld::InventoryStore& inv = blocker.getClass().getInventoryStore(blocker);
         MWWorld::ContainerStoreIterator shield = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
@@ -291,6 +1494,48 @@ namespace MWMechanics
         // Other blockers: only the nearest actual shield surface can block a melee hit. This rule is
         // independent of the optional accuracy setting and never turns a body hit into an RNG block.
         else if (contactPart != ESM::PRT_Shield)
+            return false;
+        if (adaptiveNpc && !npcGuard && brutalGuardBreakingAttack(attacker, attackStrength))
+        {
+            const bool adrenalineStopsOnShield = brutalPowered && attacker == getPlayer()
+                && !isBelowWoundedThreshold(blocker);
+            spendBrutalBlockStamina(attacker, blocker, true);
+            openBrutalGuard(blocker);
+            if (adrenalineStopsOnShield)
+            {
+                const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+                blockerStats.mBrutalGuardBrokenUntil
+                    = std::max(blockerStats.mBrutalGuardBrokenUntil, now + 1.5);
+                blockerStats.mBrutalGuardCooldownUntil
+                    = std::max(blockerStats.mBrutalGuardCooldownUntil, now + 1.5);
+                const auto world = MWBase::Environment::get().getWorld();
+                osg::Vec3f away = blocker.getRefData().getPosition().asVec3()
+                    - attacker.getRefData().getPosition().asVec3();
+                away.z() = 0.f;
+                if (away.normalize() < 1e-4f)
+                    away.set(0.f, 1.f, 0.f);
+                int shieldHealth = shield->getClass().getItemHealth(*shield);
+                shieldHealth -= std::min(shieldHealth, std::max(1, int(damage)));
+                shield->getCellRef().setCharge(shieldHealth);
+                if (shieldHealth == 0)
+                    inv.unequipItem(*shield);
+                else if (Settings::game().mBrutalEquipmentPhysics)
+                {
+                    const osg::Vec3f npcLeft(away.y(), -away.x(), 0.f);
+                    world->disarmNpcShield(
+                        blocker, away * 140.f + npcLeft * 210.f + osg::Vec3f(0, 0, 120.f));
+                }
+                if (world->isOnGround(blocker))
+                    world->addActorExternalVelocity(blocker, away * 180.f);
+                if (Settings::game().mBrutalCombatSounds)
+                    MWBase::Environment::get().getSoundManager()->playSound3D(blocker,
+                        ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f);
+                return true;
+            }
+            return false;
+        }
+        if (!activeBlock && brutalPowered && attacker == getPlayer() && blocker != getPlayer()
+            && isBelowWoundedThreshold(blocker))
             return false;
         const MWWorld::Store<ESM::GameSetting>& gmst
             = MWBase::Environment::get().getESMStore()->get<ESM::GameSetting>();
@@ -341,15 +1586,30 @@ namespace MWMechanics
             float fatigueLoss = fFatigueBlockBase + normalizedEncumbrance * fFatigueBlockMult;
             if (!weapon.isEmpty())
                 fatigueLoss += weapon.getClass().getWeight(weapon) * attackStrength * fWeaponFatigueBlockMult;
-            // Dark Messiah's player shield block costs no stamina.
-            if (blocker != MWMechanics::getPlayer() || !Settings::game().mBrutalStamina)
+            // Disabling the replacement stamina system restores Morrowind's
+            // original shield-block cost instead of making shield impacts free.
+            if (isBrutalWeakMeleeStrike(attacker))
+                spendBrutalBlockStamina(attacker, blocker, false, false, activeBlock);
+            else if (!brutalCombatStaminaEnabled()
+                || (!activeBlock && !adaptiveNpc
+                    && !(attacker == getPlayer() && Settings::game().mBrutalEnabled)))
             {
+                recordBrutalGuardBlock(attacker, blocker);
                 fatigue.setCurrent(fatigue.getCurrent() - fatigueLoss);
                 blockerStats.setFatigue(fatigue);
             }
+            else
+                spendBrutalBlockStamina(
+                    attacker, blocker, brutalGuardBreakingAttack(attacker, attackStrength), false, activeBlock);
 
             if (activeBlock)
+            {
                 blockerStats.mBrutalBlockImpact = true; // Held-block impact instead of the vanilla shield recoil.
+                // A shield raised within the parry/clinch window before the blow is a perfect block.
+                const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+                blockerStats.mBrutalPerfectShieldBlock
+                    = now - blockerStats.mBrutalBlockRaisedAt <= Settings::game().mDarkMessiahParryWindow.get();
+            }
             else
                 blockerStats.setBlock(true);
 
@@ -358,6 +1618,135 @@ namespace MWMechanics
 
             return true;
         }
+    }
+
+    void applyBrutalNpcGuardBreakerHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& target, bool isBash,
+        const osg::Vec3f& pushDirection)
+    {
+        auto& env = MWBase::Environment::get();
+        auto world = env.getWorld();
+        auto& targetStats = target.getClass().getCreatureStats(target);
+        const bool isPlayer = target == getPlayer();
+        const bool godmode = isPlayer && world->getGodModeState();
+        const double now = world->getTimeManager()->getSimulationTime();
+
+        const bool targetGuarding = (isPlayer || (target.getClass().isNpc() && Settings::game().mDarkMessiahNpcCombat))
+            && (targetStats.mBrutalBlockRaised || targetStats.mBrutalBlockAttackBracing)
+            && now >= targetStats.mBrutalGuardBrokenUntil && isInFrontalGuard(attacker, target);
+        bool carriesShield = false;
+        if (target.getClass().hasInventoryStore(target))
+        {
+            const auto& inv = target.getClass().getInventoryStore(target);
+            const auto left = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+            const auto right = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+            const bool twoHanded = targetStats.getDrawState() == DrawState::Weapon && right != inv.end()
+                && right->getType() == ESM::Weapon::sRecordId
+                && (getWeaponType(right->get<ESM::Weapon>()->mBase->mData.mType)->mFlags & ESM::WeaponType::TwoHanded);
+            carriesShield = left != inv.end() && left->getType() == ESM::Armor::sRecordId && !twoHanded;
+        }
+        const bool timedShieldBlock = isPlayer && targetGuarding && carriesShield && !targetStats.mBrutalParry
+            && (now - targetStats.mBrutalBlockRaisedAt <= Settings::game().mDarkMessiahParryWindow.get());
+
+        auto spendTargetFatigue = [&](float amount) {
+            if (godmode || amount <= 0.f)
+                return;
+            auto fatigue = targetStats.getFatigue();
+            fatigue.setCurrent(std::max(0.f, fatigue.getCurrent() - amount));
+            targetStats.setFatigue(fatigue);
+        };
+
+        const float fullPushSpeed = isBash ? 440.f : 540.f;
+        const float timedPushSpeed = isBash ? 220.f : 260.f;
+
+        auto sndMgr = env.getSoundManager();
+        if (timedShieldBlock)
+        {
+            // Timed shield block softens bash/kick: absorbs HP damage and avoids guard break,
+            // while still applying moderate stamina cost and a shorter braced pushback (no clinch).
+            if (Settings::game().mBrutalCombatSounds)
+            {
+                if (!sndMgr->playSound3D(target, ESM::RefId::stringRefId("Heavy Armor Hit"), 1.f, 1.f))
+                    sndMgr->playSound3D(target, ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f);
+            }
+            const float cost = brutalCombatStaminaEnabled()
+                ? defenderBlockStaminaCost(target, 1.5f / 9.f)
+                : 15.f;
+            spendTargetFatigue(cost);
+            if (!godmode && targetStats.getFatigue().getCurrent() <= 0.f)
+                openBrutalGuard(target);
+            else
+            {
+                targetStats.mBrutalBlockImpact = true;
+                targetStats.mBrutalPerfectShieldBlock = false;
+                if (isPlayer)
+                    env.getLuaManager()->perfectShieldBlock(target, attacker, nextCombatAttackId());
+            }
+            if (!godmode)
+                world->addActorExternalVelocity(target, pushDirection * timedPushSpeed);
+            target.getClass().skillUsageSucceeded(target, ESM::Skill::Block, ESM::Skill::Block_Success);
+            return;
+        }
+
+        if (isPlayer && !godmode)
+            targetStats.mBrutalInterruptMelee = true;
+
+        if (targetGuarding)
+        {
+            // Passive held shield block or weapon parry: bash/kick knocks the guard open,
+            // drains heavy stamina, pushes the player back strongly, and deals small HP impact (no clinch).
+            if (Settings::game().mBrutalCombatSounds)
+            {
+                if (isBash)
+                {
+                    if (!sndMgr->playSound3D(target, ESM::RefId::stringRefId("Heavy Armor Hit"), 1.f, 1.f))
+                        sndMgr->playSound3D(target, ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f);
+                }
+                else
+                    sndMgr->playSound3D(target, ESM::RefId::stringRefId("Brutal Kick Hit"), 1.f, 1.f);
+            }
+            const float cost = brutalCombatStaminaEnabled()
+                ? defenderBlockStaminaCost(target, 2.5f / 9.f)
+                : 28.f;
+            spendTargetFatigue(cost);
+            openBrutalGuard(target);
+            if (!godmode)
+            {
+                if (!isBash && isPlayer)
+                    world->applyNpcKick(target,
+                        pushDirection * fullPushSpeed + osg::Vec3f(0.f, 0.f, fullPushSpeed * .35f), attacker, false);
+                else
+                    world->addActorExternalVelocity(target, pushDirection * fullPushSpeed);
+                env.getLuaManager()->onHit(attacker, target, {}, {}, -1, 1.f, isBash ? 7.f : 6.f, true,
+                    getMeleeTorsoPosition(target), true, DamageSourceType::Melee, 0, false, false, -1, false,
+                    nullptr, false, false, Settings::game().mBrutalCombatSounds);
+            }
+            return;
+        }
+
+        // Open (unblocked) impact: small HP damage, fatigue shock, and strong physical pushback.
+        if (Settings::game().mBrutalCombatSounds)
+        {
+            if (isBash)
+            {
+                if (!sndMgr->playSound3D(target, ESM::RefId::stringRefId("Heavy Armor Hit"), 1.f, 1.f))
+                    sndMgr->playSound3D(target, ESM::RefId::stringRefId("Brutal Kick Hit"), 1.f, 1.f);
+            }
+            else
+                sndMgr->playSound3D(target, ESM::RefId::stringRefId("Brutal Kick Hit"), 1.f, 1.f);
+        }
+        if (godmode)
+            return;
+        spendTargetFatigue(20.f);
+        if (!isBash && isPlayer)
+            world->applyNpcKick(target,
+                pushDirection * fullPushSpeed + osg::Vec3f(0.f, 0.f, fullPushSpeed * .35f), attacker, false);
+        else
+            world->addActorExternalVelocity(target, pushDirection * fullPushSpeed);
+        if (!isPlayer)
+            env.getMechanicsManager()->staggerActor(target, isBash ? "brutal_hit" : "brutal_push_front");
+        env.getLuaManager()->onHit(attacker, target, {}, {}, -1, 1.f, isBash ? 7.f : 6.f, true,
+            getMeleeTorsoPosition(target), true, DamageSourceType::Melee, 0, false, false, -1, false,
+                    nullptr, false, false, Settings::game().mBrutalCombatSounds);
     }
 
     bool isNormalWeapon(const MWWorld::Ptr& weapon)
@@ -404,9 +1793,218 @@ namespace MWMechanics
         }
     }
 
-    void projectileHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, MWWorld::Ptr weapon,
-        const MWWorld::Ptr& projectile, const osg::Vec3f& hitPosition, float attackStrength)
+    namespace
     {
+        // A held Dark Messiah guard (the player's, or an adaptive NPC's raised guard)
+        // also meets projectiles from its frontal arc. A shield stops arrows, bolts and
+        // thrown weapons. A weapon guard turns thrown weapons, and arrows or bolts only
+        // when it was raised within the parry window. Missiles cost the blocker half a light
+        // guard impact and the shooter nothing.
+        // Half the cost of an ordinary blocked blow: a guard can hold out under a volley.
+        constexpr float projectileBlockStaminaFraction = 1.f / 18.f;
+
+        bool isMetalShield(const ESM::Armor& armor)
+        {
+            const std::string name = Misc::StringUtils::lowerCase(armor.mId.getRefIdString() + " " + armor.mModel);
+            for (std::string_view family : { "iron", "steel", "silver", "ebony", "dwemer", "dwarven", "daedric",
+                     "adamantium", "orcish", "imperial", "templar", "dragonscale", "indoril", "her_hand", "glass" })
+                if (name.find(family) != std::string::npos)
+                    return true;
+            return false;
+        }
+
+        bool canBlockProjectile(const MWWorld::Ptr& blocker)
+        {
+            if (!blocker.getClass().isActor() || !blocker.getClass().hasInventoryStore(blocker))
+                return false;
+            const auto& stats = blocker.getClass().getCreatureStats(blocker);
+            const bool npcGuard = blocker.getClass().isNpc() && Settings::game().mDarkMessiahNpcCombat
+                && stats.mBrutalNpcGuardRequested;
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            return stats.mBrutalBlockRaised && (blocker == getPlayer() || npcGuard) && !stats.isDead()
+                && !stats.getKnockedDown() && !stats.getHitRecovery() && !stats.isParalyzed()
+                && now >= stats.mBrutalGuardBrokenUntil;
+        }
+
+        ProjectileOutcome blockProjectile(const MWWorld::Ptr& attacker, const MWWorld::Ptr& blocker,
+            const MWWorld::Ptr& projectile, float damage,
+            const std::pair<osg::Vec3f, osg::Vec3f>* flight, bool shieldHit)
+        {
+            constexpr ProjectileOutcome unblocked = ProjectileOutcome::Body;
+            if (attacker.isEmpty() || !canBlockProjectile(blocker))
+                return unblocked;
+            const bool frontal = flight ? isInFrontalGuard(blocker, flight->first - flight->second)
+                                        : isInFrontalGuard(attacker, blocker);
+            if (!frontal)
+                return unblocked;
+            auto& stats = blocker.getClass().getCreatureStats(blocker);
+            const bool player = blocker == getPlayer();
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+
+            auto& inventory = blocker.getClass().getInventoryStore(blocker);
+            const auto* projectileType = getWeaponType(projectile.get<ESM::Weapon>()->mBase->mData.mType);
+            const bool thrown = projectileType->mWeaponClass == ESM::WeaponType::Thrown;
+            ProjectileOutcome outcome = ProjectileOutcome::Parried;
+            auto sounds = MWBase::Environment::get().getSoundManager();
+            if (stats.mBrutalParry)
+            {
+                const bool timed = now - stats.mBrutalBlockRaisedAt <= Settings::game().mDarkMessiahParryWindow.get();
+                if (!thrown && !timed)
+                    return unblocked;
+                const auto right = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+                if (right == inventory.end() || right->getType() != ESM::Weapon::sRecordId)
+                    return unblocked;
+                MWWorld::Ptr parrying = *right;
+                reduceWeaponCondition(damage, true, parrying, blocker);
+                if (Settings::game().mBrutalCombatSounds)
+                    sounds->playSound3D(blocker, ESM::RefId::stringRefId("Brutal Sword Contact"), 1.f, 1.f);
+                if (player)
+                    stats.mBrutalParryResult = timed ? BrutalParry_Timed : BrutalParry_Parried;
+            }
+            else
+            {
+                const auto shield = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+                if (shield == inventory.end() || shield->getType() != ESM::Armor::sRecordId)
+                    return unblocked;
+                // A physical missile is stopped only by actually striking the shield.
+                if (flight != nullptr && !shieldHit)
+                    return unblocked;
+                const auto* armor = shield->get<ESM::Armor>()->mBase;
+                const bool metal = isMetalShield(*armor);
+                outcome = metal ? ProjectileOutcome::MetalShield : ProjectileOutcome::Shield;
+                if (Settings::game().mBrutalCombatSounds)
+                {
+                    sounds->playSound3D(blocker,
+                        ESM::RefId::stringRefId(metal ? "Brutal Shield Metal" : "Brutal Shield Wood"), 1.f, 1.f);
+                }
+                else
+                {
+                    const ESM::RefId skill = shield->getClass().getEquipmentSkill(*shield);
+                    const char* id = skill == ESM::Skill::LightArmor ? "Light Armor Hit"
+                        : skill == ESM::Skill::MediumArmor           ? "Medium Armor Hit"
+                                                                     : "Heavy Armor Hit";
+                    sounds->playSound3D(blocker, ESM::RefId::stringRefId(id), 1.f, 1.f);
+                }
+                int shieldHealth = shield->getClass().getItemHealth(*shield);
+                shieldHealth -= std::min(shieldHealth, int(damage));
+                shield->getCellRef().setCharge(shieldHealth);
+                if (shieldHealth == 0)
+                    inventory.unequipItem(*shield);
+            }
+            ++stats.mBrutalGuardBlocks;
+            if (brutalCombatStaminaEnabled()
+                && !(player && MWBase::Environment::get().getWorld()->getGodModeState()))
+            {
+                auto fatigue = stats.getFatigue();
+                fatigue.setCurrent(std::max(
+                    0.f, fatigue.getCurrent() - defenderBlockStaminaCost(blocker, projectileBlockStaminaFraction, false)));
+                stats.setFatigue(fatigue);
+                if (fatigue.getCurrent() <= 0.f)
+                    openBrutalGuard(blocker);
+            }
+            stats.mBrutalPerfectShieldBlock = false;
+            if (player)
+            {
+                stats.mBrutalBlockImpact = true;
+                blocker.getClass().skillUsageSucceeded(blocker, ESM::Skill::Block, ESM::Skill::Block_Success);
+            }
+            return outcome;
+        }
+    }
+
+    bool canInterceptProjectileWithShield(const MWWorld::Ptr& blocker)
+    {
+        if (!canBlockProjectile(blocker) || isBrutalClinchProtected(blocker)
+            || blocker.getClass().getCreatureStats(blocker).mBrutalParry)
+            return false;
+        const auto& inventory = blocker.getClass().getInventoryStore(blocker);
+        const auto shield = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+        return shield != inventory.end() && shield->getType() == ESM::Armor::sRecordId;
+    }
+
+    bool physicalProjectiles()
+    {
+        return Settings::game().mBrutalEnabled && Settings::game().mBrutalDynamicProps;
+    }
+
+    bool isMissileItem(const MWWorld::Ptr& item)
+    {
+        if (item.isEmpty() || item.getType() != ESM::Weapon::sRecordId)
+            return false;
+        const auto weaponClass = getWeaponType(item.get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass;
+        return weaponClass == ESM::WeaponType::Ammo || weaponClass == ESM::WeaponType::Thrown;
+    }
+
+    namespace
+    {
+        std::uint64_t sLastCombatAttackId = 0;
+    }
+
+    std::uint64_t nextCombatAttackId()
+    {
+        return ++sLastCombatAttackId;
+    }
+
+    std::uint64_t getLastCombatAttackId()
+    {
+        return sLastCombatAttackId;
+    }
+
+    void restoreCombatAttackId(std::uint64_t id)
+    {
+        sLastCombatAttackId = std::max(sLastCombatAttackId, id);
+    }
+
+    bool supportsRangedFinisher(int weaponType)
+    {
+        return weaponType == ESM::Weapon::MarksmanBow || weaponType == ESM::Weapon::MarksmanCrossbow
+            || getWeaponType(weaponType)->mWeaponClass == ESM::WeaponType::Thrown;
+    }
+
+    static float bowDrawPower(float draw)
+    {
+        // A snap shot is useful up close, with most of the extra power coming near full draw.
+        return std::lerp(.45f, 1.f, draw * draw);
+    }
+
+    static float thrownDrawPower(float draw)
+    {
+        // Under real gravity (0.85g vs vanilla 0.1g), a quick throw still needs enough speed to
+        // cross a room, while winding up flattens the arc and extends effective range.
+        return std::lerp(.65f, 1.f, draw);
+    }
+
+    float getProjectileLaunchSpeed(bool thrown, float attackStrength, bool playerBow)
+    {
+        const auto& gmst = MWBase::Environment::get().getESMStore()->get<ESM::GameSetting>();
+        const float minimum
+            = gmst.find(thrown ? "fThrownWeaponMinSpeed" : "fProjectileMinSpeed")->mValue.getFloat();
+        const float maximum
+            = gmst.find(thrown ? "fThrownWeaponMaxSpeed" : "fProjectileMaxSpeed")->mValue.getFloat();
+        const float strength = std::clamp(attackStrength, 0.f, 1.f);
+        const bool physical = physicalProjectiles();
+        if (thrown && physical)
+            return maximum * thrownDrawPower(strength) * Settings::game().mBrutalThrownSpeed;
+        float speed = playerBow && physical ? maximum * bowDrawPower(strength)
+                                            : std::lerp(minimum, maximum, strength);
+        if (!thrown && physical)
+            speed *= Settings::game().mBrutalProjectileSpeed;
+        return speed;
+    }
+
+    float getProjectileGravity()
+    {
+        const float g = Constants::GravityConst * Constants::UnitsPerMeter;
+        return g * (physicalProjectiles() ? Settings::game().mBrutalProjectileGravity.get() : 0.1f);
+    }
+
+    ProjectileOutcome projectileHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, MWWorld::Ptr weapon,
+        const MWWorld::Ptr& projectile, const osg::Vec3f& hitPosition, float attackStrength,
+        const std::pair<osg::Vec3f, osg::Vec3f>* flight, std::uint64_t attackId, bool finisherHit,
+        const MWRender::ProjectileContact* contact, bool shieldHit, float kineticEnergyScale)
+    {
+        if (isBrutalClinchProtected(victim))
+            return ProjectileOutcome::Missed;
         MWBase::World* world = MWBase::Environment::get().getWorld();
         const MWWorld::Store<ESM::GameSetting>& gmst = world->getStore().get<ESM::GameSetting>();
 
@@ -424,25 +2022,55 @@ namespace MWMechanics
 
             int skillValue = static_cast<int>(attacker.getClass().getSkill(attacker, weaponSkill));
 
-            if (Misc::Rng::roll0to99(world->getPrng()) >= getHitChance(attacker, victim, skillValue))
+            if (!physicalProjectiles() && Misc::Rng::roll0to99(world->getPrng()) >= getHitChance(attacker, victim, skillValue))
             {
                 MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, projectile, 0,
                     attackStrength, damage, false, hitPosition, false, MWMechanics::DamageSourceType::Ranged);
                 MWMechanics::reduceWeaponCondition(damage, false, weapon, attacker);
-                return;
+                return ProjectileOutcome::Missed;
             }
 
+            const bool playerBow = physicalProjectiles() && attacker == getPlayer()
+                && projectile.get<ESM::Weapon>()->mBase->mData.mType == ESM::Weapon::Arrow;
+            const float strength = playerBow ? 1.f : attackStrength;
             {
                 const auto& attack = weapon.get<ESM::Weapon>()->mBase->mData.mChop;
-                damage = attack[0] + ((attack[1] - attack[0]) * attackStrength); // Bow/crossbow damage
+                damage = attack[0] + (attack[1] - attack[0]) * strength; // Bow/crossbow damage
             }
             {
                 // Arrow/bolt damage
                 // NB in case of thrown weapons, we are applying the damage twice since projectile == weapon
                 const auto& attack = projectile.get<ESM::Weapon>()->mBase->mData.mChop;
-                damage += attack[0] + ((attack[1] - attack[0]) * attackStrength);
+                damage += attack[0] + (attack[1] - attack[0]) * strength;
             }
+            // A short draw also hurts less with weapon records that have flat damage ranges.
+            if (playerBow)
+                damage *= bowDrawPower(attackStrength);
             adjustWeaponDamage(damage, weapon, attacker);
+            if (physicalProjectiles())
+                damage *= std::clamp(kineticEnergyScale, 0.f, 1.f);
+
+            if (const ProjectileOutcome blocked = blockProjectile(attacker, victim, projectile, damage, flight, shieldHit);
+                blocked != ProjectileOutcome::Body)
+            {
+                reduceWeaponCondition(damage, true, weapon, attacker);
+                MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, projectile, 0,
+                    attackStrength, 0.f, true, hitPosition, true, MWMechanics::DamageSourceType::Ranged, 0, false,
+                    true);
+                return blocked;
+            }
+
+            if (shieldHit)
+                return ProjectileOutcome::Missed;
+
+            // A humanoid's broad collision shape also covers empty space around the visible body.
+            if (flight && !contact && victim.getClass().isNpc() && victim != getPlayer() && world->getAnimation(victim))
+            {
+                reduceWeaponCondition(damage, false, weapon, attacker);
+                MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, projectile, 0,
+                    attackStrength, 0.f, true, hitPosition, false, MWMechanics::DamageSourceType::Ranged);
+                return ProjectileOutcome::Missed;
+            }
         }
 
         reduceWeaponCondition(damage, validVictim, weapon, attacker);
@@ -472,12 +2100,14 @@ namespace MWMechanics
         }
 
         // Apply "On hit" effect of the projectile
-        bool appliedEnchantment = applyOnStrikeEnchantment(attacker, victim, projectile, hitPosition, true);
+        const osg::Vec3f& impactPosition = contact ? contact->mPosition : hitPosition;
+        bool appliedEnchantment = applyOnStrikeEnchantment(attacker, victim, projectile, impactPosition, true, validVictim);
 
         if (validVictim)
         {
-            // Non-enchanted arrows shot at enemies have a chance to turn up in their inventory
-            if (victim != getPlayer() && !appliedEnchantment)
+            // Non-enchanted arrows shot at enemies have a chance to turn up in their inventory.
+            // Physical missiles are kept by the projectile manager, which shows them stuck in the body.
+            if (victim != getPlayer() && !appliedEnchantment && !physicalProjectiles())
             {
                 static const float fProjectileThrownStoreChance
                     = gmst.find("fProjectileThrownStoreChance")->mValue.getFloat();
@@ -485,9 +2115,13 @@ namespace MWMechanics
                     victim.getClass().getContainerStore(victim).add(projectile, 1);
             }
 
+            const int part = contact && contact->mPart >= 0 ? contact->mPart : finisherHit ? ESM::PRT_Head : -1;
             MWBase::Environment::get().getLuaManager()->onHit(attacker, victim, weapon, projectile, 0, attackStrength,
-                damage, true, hitPosition, true, MWMechanics::DamageSourceType::Ranged);
+                damage, true, impactPosition, true, MWMechanics::DamageSourceType::Ranged, attackId, finisherHit,
+                false, part, false, contact ? &contact->mNormal : nullptr, false, appliedEnchantment);
+            return ProjectileOutcome::Body;
         }
+        return ProjectileOutcome::NoActor;
     }
 
     float getHitChance(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, int skillValue)
@@ -706,7 +2340,7 @@ namespace MWMechanics
         }
     }
 
-    void applyFatigueLoss(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, float attackStrength)
+    void applyFatigueLoss(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, float attackStrength, bool melee)
     {
         // somewhat of a guess, but using the weapon weight makes sense
         const MWWorld::Store<ESM::GameSetting>& store
@@ -719,10 +2353,23 @@ namespace MWMechanics
         const float normalizedEncumbrance = attacker.getClass().getNormalizedEncumbrance(attacker);
 
         bool godmode = attacker == MWMechanics::getPlayer() && MWBase::Environment::get().getWorld()->getGodModeState();
-        // Dark Messiah's player swings cost no stamina; only sprint and kick use it (mod).
-        const bool kinetic = attacker == MWMechanics::getPlayer() && Settings::game().mBrutalEnabled && Settings::game().mBrutalStamina;
+        const bool kinetic = attacker == MWMechanics::getPlayer() && Settings::game().mBrutalEnabled
+            && brutalCombatStaminaEnabled();
 
-        if (!godmode && !kinetic)
+        if (!godmode && kinetic && melee)
+        {
+            auto& stamina = stats.mBrutalStamina;
+            const float weight = weapon.isEmpty() ? 0.f : weapon.getClass().getWeight(weapon);
+            const float fraction = BrutalStamina::ordinarySwingFraction(stamina, weight,
+                stats.mBrutalFastStrike, attackStrength,
+                MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime());
+            stamina.mSwingCost = blockStaminaCost(fatigue, fraction);
+            fatigue.setCurrent(std::max(0.f, fatigue.getCurrent() - stamina.mSwingCost));
+            stats.setFatigue(fatigue);
+            if (fatigue.getCurrent() <= 0.f)
+                stamina.mExhausted = true;
+        }
+        else if (!godmode && !kinetic)
         {
             float fatigueLoss = fFatigueAttackBase + normalizedEncumbrance * fFatigueAttackMult;
             if (!weapon.isEmpty())
@@ -803,6 +2450,104 @@ namespace MWMechanics
         const auto direction = osg::Quat(position.rot[2],osg::Vec3f(0,0,-1))
             * (osg::Quat(position.rot[0],osg::Vec3f(-1,0,0))*osg::Vec3f(0,1,0));
         return {origin,direction};
+    }
+
+    namespace
+    {
+        osg::Vec3f meleeTorsoPosition(const MWWorld::Ptr& target)
+        {
+            auto world = MWBase::Environment::get().getWorld();
+            osg::Vec3f position = target.getRefData().getPosition().asVec3()
+                + osg::Vec3f(0, 0, world->getHalfExtents(target, true).z() * 1.5f);
+            const MWRender::Animation* animation = world->getAnimation(target);
+            if (const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(animation))
+                if (npc->getBodyAwarenessAnimation())
+                    animation = npc->getBodyAwarenessAnimation();
+            if (animation)
+            {
+                const auto spine = animation->getBoneWorldMatrix("Bip01 Spine1");
+                const auto neck = animation->getBoneWorldMatrix("Bip01 Neck");
+                if (spine && neck)
+                    position = (spine->getTrans() + neck->getTrans()) * .5f;
+            }
+            return position;
+        }
+    }
+
+    osg::Vec3f getMeleeTorsoPosition(const MWWorld::Ptr& actor)
+    {
+        return meleeTorsoPosition(actor);
+    }
+
+    bool hasReachableNpcGuardContact(const MWWorld::Ptr& actor, const MWWorld::Ptr& target, float reach,
+        const osg::Vec3f& hitPosition, int contactPart)
+    {
+        if (!isAdaptiveGuardSurface(target, contactPart))
+            return false;
+        auto world = MWBase::Environment::get().getWorld();
+        const osg::Vec3f origin = getMeleeAim(actor).first;
+        const float length = reach + world->getHalfExtents(actor).y();
+        const float distance = (hitPosition - origin).length();
+        if (!std::isfinite(distance) || distance < .01f || distance > length + .05f)
+            return false;
+        const osg::Vec3f direction = (hitPosition - origin) / distance;
+        const std::array<MWWorld::Ptr, 1> ignore{ actor };
+        MWPhysics::RayCastingResult surface;
+        if (!world->castRenderingRay(surface, origin, origin + direction * length,
+                actor == getPlayer(), false, ignore, true)
+            || surface.mHitObject != target || surface.mHitPart != contactPart)
+            return false;
+        const auto* animation = dynamic_cast<const MWRender::NpcAnimation*>(world->getAnimation(target));
+        const auto contact = animation->traceNpcGuardMeshForCombat(origin, hitPosition);
+        return contact && std::isfinite(contact->gap) && contact->gap <= sNpcGuardContactMargin
+            && (contact->point - origin).length() <= length + .05f;
+    }
+
+    void refreshMeleeGuardContact(const MWWorld::Ptr& actor, MWWorld::Ptr& victim,
+        osg::Vec3f& hitPosition, int& contactPart)
+    {
+        if (!Settings::game().mDarkMessiahNpcCombat || victim.isEmpty())
+            return;
+        contactPart = -1;
+        auto world = MWBase::Environment::get().getWorld();
+        const auto [origin, aimDirection] = getMeleeAim(actor);
+        const osg::Vec3f toTorso = meleeTorsoPosition(victim) - origin;
+        osg::Vec3f direction = actor == getPlayer() ? aimDirection : toTorso;
+        if (direction.normalize() < .01f)
+            return;
+        MWWorld::Ptr weapon;
+        if (actor.getClass().hasInventoryStore(actor))
+        {
+            auto& inventory = actor.getClass().getInventoryStore(actor);
+            const auto slot = inventory.getSlot(actor.getClass().getCreatureStats(actor).mBrutalOffhandStrike
+                    ? MWWorld::InventoryStore::Slot_CarriedLeft : MWWorld::InventoryStore::Slot_CarriedRight);
+            if (slot != inventory.end() && slot->getType() == ESM::Weapon::sRecordId)
+                weapon = *slot;
+        }
+        const float reach = getMeleeWeaponReach(actor, weapon);
+        // Guard interception belongs in front of the selected body. An actor
+        // further down the aim ray cannot cover a nearer vanilla target beside it.
+        const float length = std::min(reach + world->getHalfExtents(actor).y(), toTorso * direction);
+        if (length <= .01f)
+            return;
+        const std::array<MWWorld::Ptr, 1> ignore{ actor };
+        MWPhysics::RayCastingResult surface;
+        if (!world->castRenderingRay(surface, origin, origin + direction * length,
+                actor == getPlayer(), false, ignore, true))
+            return;
+        if (surface.mHitObject == victim && isAdaptiveGuardSurface(victim, surface.mHitPart))
+        {
+            hitPosition = surface.mHitPos;
+            contactPart = surface.mHitPart;
+        }
+        else if (!surface.mHitObject.isEmpty() && surface.mHitObject != victim
+            && surface.mHitObject.getClass().isActor())
+        {
+            // Keep vanilla's chosen victim and its accuracy roll. Another actor
+            // is cover, never a new recipient of the selected victim's hit.
+            victim = {};
+            hitPosition = {};
+        }
     }
 
     namespace
@@ -1011,10 +2756,14 @@ namespace MWMechanics
     }
 
     std::pair<MWWorld::Ptr, osg::Vec3f> getHitContact(
-        const MWWorld::Ptr& actor, float reach, int* contactPart, std::string_view swing)
+        const MWWorld::Ptr& actor, float reach, int* contactPart, std::string_view swing,
+        std::vector<MeleeFollowThrough>* followThrough)
     {
         if(contactPart)*contactPart=-1;
-        if (!Settings::game().mBrutalMeleeGeometry) return getVanillaHitContact(actor, reach);
+        if (!Settings::game().mBrutalMeleeGeometry)
+        {
+            return getVanillaHitContact(actor, reach);
+        }
         // Lasciate ogne speranza, voi ch'entrate
         MWWorld::Ptr result;
         osg::Vec3f hitPos;
@@ -1040,6 +2789,7 @@ namespace MWMechanics
             const bool reverseSlash = actor.getClass().getCreatureStats(actor).mBrutalSlashRight;
             std::vector<osg::Vec2f> fan{ osg::Vec2f() };
             std::vector<MWWorld::Ptr> candidates;
+            bool guardInRange = false;
             if (!swing.empty())
             {
                 // Air swings cast nothing: a fan only runs with a living actor in reach.
@@ -1047,11 +2797,16 @@ namespace MWMechanics
                 MWBase::Environment::get().getMechanicsManager()->getActorsInRange(
                     actor.getRefData().getPosition().asVec3(), length * 2.f, nearby);
                 for (const MWWorld::Ptr& other : nearby)
-                    if (other != actor && !other.getClass().getCreatureStats(other).isDead()
-                        && isInMeleeReach(actor, other, reach))
-                        candidates.push_back(other);
-                if (candidates.empty())
+                    if (other != actor && !other.getClass().getCreatureStats(other).isDead())
+                    {
+                        if (isInMeleeReach(actor, other, reach))
+                            candidates.push_back(other);
+                        guardInRange = guardInRange || hasAdaptiveGuardMesh(other);
+                    }
+                if (candidates.empty() && !guardInRange)
                     return {};
+                if (candidates.size() < 2 && !guardInRange)
+                    followThrough = nullptr;
                 fan = getSwingFan(swing, shape, reverseSlash);
             }
             osg::Vec3f right = aimDirection ^ osg::Vec3f(0, 0, 1);
@@ -1104,6 +2859,7 @@ namespace MWMechanics
                 });
                 fan.erase(std::unique(fan.begin(), fan.end()), fan.end());
             }
+            std::pair<MWWorld::Ptr, osg::Vec3f> firstContact;
             for (const osg::Vec2f& offset : fan)
             {
                 const float yaw = osg::DegreesToRadians(offset.x()), pitch = osg::DegreesToRadians(offset.y());
@@ -1113,13 +2869,27 @@ namespace MWMechanics
                 if (world->castRenderingRay(contact,aimOrigin,aimOrigin+direction*length,true,false,{},true)
                     && !contact.mHitObject.isEmpty() && contact.mHitObject.getClass().isActor()
                     && !contact.mHitObject.getClass().getCreatureStats(contact.mHitObject).isDead()
-                    && isInMeleeReach(actor,contact.mHitObject,reach)
+                    && (isInMeleeReach(actor,contact.mHitObject,reach)
+                        || isAdaptiveGuardSurface(contact.mHitObject, contact.mHitPart))
                     && clearContact(contact.mHitPos,contact.mHitObject))
                 {
-                    if(contactPart)*contactPart=contact.mHitPart;
-                    return {contact.mHitObject,contact.mHitPos};
+                    if (firstContact.first.isEmpty())
+                    {
+                        if (contactPart)
+                            *contactPart = contact.mHitPart;
+                        firstContact = { contact.mHitObject, contact.mHitPos };
+                        if (!followThrough)
+                            return firstContact;
+                    }
+                    else if (contact.mHitObject != firstContact.first
+                        && std::none_of(followThrough->begin(), followThrough->end(), [&](const MeleeFollowThrough& hit) {
+                               return hit.mTarget == contact.mHitObject;
+                           }))
+                        followThrough->push_back({ contact.mHitObject, contact.mHitPos, contact.mHitPart });
                 }
             }
+            if (!firstContact.first.isEmpty())
+                return firstContact;
             // No ray touched a surface: accept a body whose skeleton lies inside the
             // swing area. The point nearest the stroke is the contact.
             MWWorld::Ptr best;
@@ -1172,6 +2942,15 @@ namespace MWMechanics
             }
             if (!best.isEmpty())
             {
+                MWPhysics::RayCastingResult barrier;
+                if (world->castRenderingRay(barrier, aimOrigin, bestPoint, true, false, {}, true)
+                    && isAdaptiveGuardSurface(barrier.mHitObject, barrier.mHitPart)
+                    && clearContact(barrier.mHitPos, barrier.mHitObject))
+                {
+                    if (contactPart)
+                        *contactPart = barrier.mHitPart;
+                    return { barrier.mHitObject, barrier.mHitPos };
+                }
                 if(contactPart)*contactPart=bestPart;
                 return {best,bestPoint};
             }
@@ -1254,17 +3033,7 @@ namespace MWMechanics
             // AI still chooses its combat target by the existing rules, then
             // resolves a deterministic aimed torso contact instead of a random
             // blood position. The actual current mesh can intercept with a shield.
-            osg::Vec3f target = result.getRefData().getPosition().asVec3()
-                + osg::Vec3f(0,0,world->getHalfExtents(result,true).z()*1.5f);
-            const MWRender::Animation* animation = world->getAnimation(result);
-            if (const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(animation))
-                if (npc->getBodyAwarenessAnimation()) animation=npc->getBodyAwarenessAnimation();
-            if (animation)
-            {
-                const auto spine=animation->getBoneWorldMatrix("Bip01 Spine1");
-                const auto neck=animation->getBoneWorldMatrix("Bip01 Neck");
-                if(spine && neck)target=(spine->getTrans()+neck->getTrans())*.5f;
-            }
+            const osg::Vec3f target = meleeTorsoPosition(result);
             osg::Vec3f direction=target-aimOrigin;
             const float distance=direction.normalize();
             if(distance<.01f)return {};

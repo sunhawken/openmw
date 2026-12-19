@@ -438,6 +438,7 @@ namespace MWPhysics
                 const JPH::Body& hitBody = lock.GetBody();
                 result.mHitNormal
                     = Misc::Convert::toOsg(hitBody.GetWorldSpaceSurfaceNormal(ioHit.mSubShapeID2, outPosition));
+                result.mCollisionGroup = hitBody.GetObjectLayer();
 
                 // Check UserData is non-zero before converting (it's set to 0 when object is being destroyed)
                 uintptr_t userData = hitBody.GetUserData();
@@ -1361,8 +1362,13 @@ namespace MWPhysics
             }
 
             for (auto& [key, body] : mBrutalRagdolls) body->beforeStep(mPhysicsDt);
+            // Raised shields are not bodies: test this step's projectile segments against them first
+            updateProjectileShields(mPhysicsDt);
             mPhysicsSystem->Update(mPhysicsDt, cCollisionSteps, mMemoryAllocator.get(), mPhysicsJobSystem.get());
         }
+
+        // Thrown objects: report the actors and corpses they struck this frame
+        updateFlyingObjects(dt);
 
         // Update water zone tracking for dynamic objects (once per frame, not per substep)
         // This updates which objects need buoyancy checks based on their current position
@@ -1412,7 +1418,7 @@ namespace MWPhysics
             world->moveObject(ptr, pos, false, false);
     }
 
-    void PhysicsSystem::applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass)
+    void PhysicsSystem::applyObjectImpulseImpl(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass)
     {
         if (!Settings::game().mBrutalDynamicProps) return;
         if (!std::isfinite(mass) || mass <= 0.f) throw std::runtime_error("Invalid dynamic prop mass");
@@ -1839,12 +1845,13 @@ namespace MWPhysics
             if (body.GetObjectLayer() != Layers::DYNAMIC_WORLD)
                 return false;
 
-            // Get the DynamicObject from user data
-            uintptr_t userData = body.GetUserData();
-            if (userData == 0)
-                return false;
-
-            dynObj = reinterpret_cast<DynamicObject*>(userData);
+            // Ragdoll parts share this layer: only a registered dynamic object can be grabbed here
+            for (const auto& [ref, object] : mDynamicObjects)
+                if (object && object->getPhysicsBody() == hit.mBodyID)
+                {
+                    dynObj = object.get();
+                    break;
+                }
             if (!dynObj)
                 return false;
 
@@ -2373,8 +2380,14 @@ namespace MWPhysics
         return MWWorld::Ptr();
     }
     void PhysicsSystem::createNpcRagdoll(const MWWorld::Ptr& ptr,
-        const std::map<std::string, osg::Matrixf, std::less<>>& bones, const osg::Vec3f& kick)
+        const std::map<std::string, osg::Matrixf, std::less<>>& bones, const osg::Vec3f& deathKick,
+        const std::optional<osg::Vec3f>& deathContact, RagdollSpawn spawn)
     {
+        // A corpse restored from a save neither inherits motion nor replays the lethal blow, and lies still
+        // until something touches it (unless its saved pose had to be replaced)
+        const bool fromSave = spawn != RagdollSpawn::Death;
+        const osg::Vec3f kick = fromSave ? osg::Vec3f() : deathKick;
+        const std::optional<osg::Vec3f> contact = fromSave ? std::nullopt : deathContact;
         if (mBrutalRagdolls.contains(ptr.mRef))
             throw std::runtime_error("NPC already has a ragdoll");
         Actor* actor = getActor(ptr);
@@ -2385,9 +2398,9 @@ namespace MWPhysics
         mTaskScheduler->syncSimulation();
         // NPC death hands off to the ragdoll directly, with or without enhanced
         // drives. Keep the actor's translation continuous in both cases.
-        const osg::Vec3f inherited = actor->getSimulationVelocity();
+        const osg::Vec3f inherited = fromSave ? osg::Vec3f() : actor->getSimulationVelocity();
         const auto sample = mRagdollAnimation.find(ptr.mRef);
-        const auto motion = Settings::game().mRagdollEnhancement && sample != mRagdollAnimation.end()
+        const auto motion = !fromSave && Settings::game().mRagdollEnhancement && sample != mRagdollAnimation.end()
             ? sample->second.motion : Ragdoll::BoneMotion{};
         const auto* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr);
         Ragdoll::UnsupportedExtremityBones unsupportedBones;
@@ -2395,9 +2408,11 @@ namespace MWPhysics
                                               : Ragdoll::ExtremityVertices{};
         const auto* rig = findCreatureRig(ptr);
         auto ragdoll = rig
-            ? std::make_unique<Ragdoll>(ptr, *rig, bones, inherited, kick, mTaskScheduler.get())
+            ? std::make_unique<Ragdoll>(ptr, *rig, bones, inherited, kick, mTaskScheduler.get(), contact)
             : std::make_unique<Ragdoll>(
-                ptr, bones, inherited, kick, mTaskScheduler.get(), std::nullopt, motion, surfaceVertices, unsupportedBones);
+                ptr, bones, inherited, kick, mTaskScheduler.get(), contact, motion, surfaceVertices, unsupportedBones);
+        if (fromSave && !(rig && spawn == RagdollSpawn::RejectedPose))
+            ragdoll->sleep();
         mRagdollAnimation.erase(ptr.mRef);
         actor->setRagdoll(true);
         mBrutalRagdolls.emplace(ptr.mRef, std::move(ragdoll));
@@ -2697,22 +2712,22 @@ namespace MWPhysics
     }
 
     bool PhysicsSystem::detachNpcRagdollHead(const MWWorld::Ptr& ptr, const osg::Vec3f& cutVelocity,
-        const osg::Vec3f& headAngularImpulse)
+        const osg::Vec3f& headAngularImpulse, bool corpseCut)
     {
         if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isNpc()
             || !ptr.getClass().getCreatureStats(ptr).isDead())
             return false;
         const auto found = mBrutalRagdolls.find(ptr.mRef);
-        return found != mBrutalRagdolls.end() && found->second->detachHead(cutVelocity, headAngularImpulse);
+        return found != mBrutalRagdolls.end() && found->second->detachHead(cutVelocity, headAngularImpulse, corpseCut);
     }
 
     bool PhysicsSystem::detachNpcRagdollTorso(const MWWorld::Ptr& ptr, const osg::Vec3f& cutVelocity,
-        const osg::Vec3f& upperSeparation, const std::string& savedPose)
+        const osg::Vec3f& upperSeparation, const std::string& savedPose, bool corpseCut)
     {
         if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isNpc()
             || !ptr.getClass().getCreatureStats(ptr).isDead()) return false;
         const auto found = mBrutalRagdolls.find(ptr.mRef);
-        if (found == mBrutalRagdolls.end() || !found->second->detachTorso(cutVelocity, upperSeparation, savedPose)) return false;
+        if (found == mBrutalRagdolls.end() || !found->second->detachTorso(cutVelocity, upperSeparation, savedPose, corpseCut)) return false;
         if (!savedPose.empty())
             if (auto* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr))
                 for (const auto& [bone, matrix] : found->second->getBonePoses(1.f))

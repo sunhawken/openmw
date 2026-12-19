@@ -11,6 +11,9 @@
 #include <array>
 
 #include <osg/BlendFunc>
+#include <osgUtil/LineSegmentIntersector>
+#include <osgUtil/IntersectionVisitor>
+#include <osg/ComputeBoundsVisitor>
 #include <osg/FrontFace>
 #include <osg/LightModel>
 #include <osg/Material>
@@ -29,22 +32,26 @@
 #include <components/resource/keyframemanager.hpp>
 #include <components/resource/scenemanager.hpp>
 
+#include <components/esm3/loadarmo.hpp>
 #include <components/esm3/loadcont.hpp>
 #include <components/esm3/loadcrea.hpp>
 #include <components/esm3/loadmgef.hpp>
 #include <components/esm3/loadnpc.hpp>
 #include <components/esm3/loadrace.hpp>
+#include <components/esm3/loadweap.hpp>
 #include <components/esm3/releasedequipmentstate.hpp>
 #include <components/esm4/loadligh.hpp>
 
 #include <components/misc/constants.hpp>
 #include <components/misc/pathhelpers.hpp>
 #include <components/misc/resourcehelpers.hpp>
+#include <components/nifosg/controller.hpp>
 
 #include <components/vfs/manager.hpp>
 #include <components/vfs/pathutil.hpp>
 #include <components/vfs/recursivedirectoryiterator.hpp>
 
+#include <components/sceneutil/controller.hpp>
 #include <components/sceneutil/keyframe.hpp>
 #include <components/sceneutil/lightcommon.hpp>
 #include <components/sceneutil/lightmanager.hpp>
@@ -78,6 +85,7 @@
 #include "verletclothcontroller.hpp"
 
 #include <map>
+#include "projectilemodel.hpp"
 #include "rotatecontroller.hpp"
 #include "releasedequipment.hpp"
 #include "releasedequipmentcompat.hpp"
@@ -599,6 +607,63 @@ namespace
         return rules;
     }
 
+    osg::ref_ptr<const SceneUtil::AnimBlendRules> npcGuardRaiseBlendRules()
+    {
+        // Snappy smooth raise into adaptive guard so reactive blocks physically
+        // reach the intercept pose before incoming swings instead of lingering
+        // through the generic locomotion crossfade.
+        static const osg::ref_ptr<const SceneUtil::AnimBlendRules> rules = new SceneUtil::AnimBlendRules(
+            std::vector<SceneUtil::AnimBlendRules::BlendRule>{
+                { "*", "*", "*", "*", .06f, "sineOut" },
+            });
+        return rules;
+    }
+
+    osg::ref_ptr<const SceneUtil::AnimBlendRules> npcFallbackPoseRules(bool locomotion, bool weapon)
+    {
+        static const osg::ref_ptr<const SceneUtil::AnimBlendRules> movement = new SceneUtil::AnimBlendRules(
+            std::vector<SceneUtil::AnimBlendRules::BlendRule>{
+                { "*", "*", "*", "*", .2f, "linear" },
+            });
+        static const osg::ref_ptr<const SceneUtil::AnimBlendRules> immediate = new SceneUtil::AnimBlendRules(
+            std::vector<SceneUtil::AnimBlendRules::BlendRule>{
+                { "*", "*", "*", "*", 0.f, "linear" },
+            });
+        static const osg::ref_ptr<const SceneUtil::AnimBlendRules> combat = new SceneUtil::AnimBlendRules(
+            std::vector<SceneUtil::AnimBlendRules::BlendRule>{
+                { "*", "*", "*", "*", .1f, "linear" },
+            });
+        return locomotion ? movement : weapon ? combat : immediate;
+    }
+
+    class UnkeyedNpcRoot : public SceneUtil::NodeCallback<UnkeyedNpcRoot, NifOsg::MatrixTransform*>
+    {
+        Nif::Matrix3 mBind;
+        osg::Quat mFrom;
+        std::optional<double> mStart;
+    public:
+        UnkeyedNpcRoot(const Nif::Matrix3& bind, const Nif::Matrix3& from)
+            : mBind(bind), mFrom(from.toOsgMatrix().getRotate()) {}
+        void operator()(NifOsg::MatrixTransform* node, osg::NodeVisitor* visitor)
+        {
+            // mRotationScale is animated, not the skeleton's bind orientation.
+            // Return to the immutable bind pose before applying procedural yaw.
+            const double now = visitor->getFrameStamp()->getSimulationTime();
+            if (!mStart)
+                mStart = now;
+            const float weight = std::clamp(static_cast<float>((now - *mStart) / .1), 0.f, 1.f);
+            if (weight < 1.f)
+            {
+                osg::Quat rotation;
+                rotation.slerp(weight, mFrom, mBind.toOsgMatrix().getRotate());
+                node->setRotation(rotation);
+            }
+            else
+                node->setRotation(mBind);
+            traverse(node, visitor);
+        }
+    };
+
     osg::ref_ptr<const SceneUtil::AnimBlendRules> clinchArmBlendRules()
     {
         // Only the paired sword action opts the private first-person arms into
@@ -654,7 +719,7 @@ namespace
     };
 
     osg::ref_ptr<osg::Group> restoreReleasedEquipment(
-        osg::Node& sourceRoot, const ESM::ReleasedEquipmentState& saved)
+        osg::Node& sourceRoot, const ESM::ReleasedEquipmentState& saved, bool keepParticles)
     {
         if (!saved.valid())
             throw std::runtime_error("Invalid released equipment render snapshot");
@@ -664,6 +729,7 @@ namespace
         result->setName("Released equipment");
         std::set<const ReleasedSource*> used;
         std::size_t compatibilityBudget = ESM::ReleasedEquipmentState::MaxVertices;
+        std::optional<osg::Matrixd> rigidRoot;
         for (const auto& drawable : saved.mDrawables)
         {
             const ReleasedSource* found = nullptr;
@@ -700,6 +766,22 @@ namespace
             }
             if (!found || !used.insert(found).second)
                 throw std::runtime_error("Released equipment source mesh changed or is unavailable");
+
+            if (keepParticles)
+            {
+                osg::Matrixd modelFromSource;
+                keepParticles = found->plain && MWRender::releasedEquipmentStaticVerticesMatch(*found->geometry, drawable)
+                    && modelFromSource.invert(osg::computeLocalToWorld(found->path));
+                const osg::Matrixd transform = modelFromSource * osg::Matrixd(drawable.mTransform.data());
+                if (keepParticles && rigidRoot)
+                {
+                    for (int row = 0; row < 4; ++row)
+                        for (int column = 0; column < 4; ++column)
+                            keepParticles &= std::abs((*rigidRoot)(row, column) - transform(row, column)) < .0001;
+                }
+                else if (keepParticles)
+                    rigidRoot = transform;
+            }
 
             osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry(*found->geometry, osg::CopyOp::SHALLOW_COPY);
             geometry->setUserDataContainer(found->geometry->getUserDataContainer()
@@ -777,6 +859,16 @@ namespace
                 = new osg::MatrixTransform(osg::Matrixf(drawable.mTransform.data()));
             parent->addChild(affine);
             affine->addChild(geometry);
+        }
+        if (keepParticles && rigidRoot)
+        {
+            // The solid meshes agree on one placement for the original light
+            // model. Keep its live particle controllers on the falling item.
+            SceneUtil::AssignControllerSourcesVisitor assign(std::make_shared<SceneUtil::FrameTimeSource>());
+            sourceRoot.accept(assign);
+            osg::ref_ptr<osg::MatrixTransform> model = new osg::MatrixTransform(*rigidRoot);
+            model->addChild(&sourceRoot);
+            return model;
         }
         return result;
     }
@@ -1006,13 +1098,15 @@ namespace
         RemoveCallbackVisitor()
             : RemoveVisitor()
             , mHasMagicEffects(false)
+            , mFinishFreshOnRagdoll(false)
         {
         }
 
-        RemoveCallbackVisitor(std::string_view effectId)
+        RemoveCallbackVisitor(std::string_view effectId, bool finishFreshOnRagdoll = false)
             : RemoveVisitor()
             , mHasMagicEffects(false)
             , mEffectId(effectId)
+            , mFinishFreshOnRagdoll(finishFreshOnRagdoll)
         {
         }
 
@@ -1028,7 +1122,21 @@ namespace
                 MWRender::UpdateVfxCallback* vfxCallback = dynamic_cast<MWRender::UpdateVfxCallback*>(callback);
                 if (vfxCallback)
                 {
-                    bool toRemove = mEffectId == "" || vfxCallback->mParams.mEffectId == mEffectId;
+                    bool toRemove = mEffectId == "";
+                    if (!toRemove && vfxCallback->mParams.mEffectId == mEffectId)
+                    {
+                        if (vfxCallback->mParams.mLoop)
+                        {
+                            // Ragdoll death completes on the next frame instead of playing a
+                            // ~1.5s death clip, so ActiveSpells::clear() removes hit VFX ~15ms
+                            // after impact. Let a freshly started hit VFX finish one cycle.
+                            if (mFinishFreshOnRagdoll && !vfxCallback->mHasLooped)
+                                vfxCallback->mParams.mLoop = false;
+                            else
+                                toRemove = true;
+                        }
+                        // Non-looping hit bursts finish naturally via RemoveFinishedCallbackVisitor.
+                    }
                     if (toRemove)
                         mToRemove.emplace_back(group.asNode(), group.getParent(0));
                     else
@@ -1043,6 +1151,7 @@ namespace
 
     private:
         std::string_view mEffectId;
+        bool mFinishFreshOnRagdoll;
     };
 
     class FindVfxCallbacksVisitor : public osg::NodeVisitor
@@ -1200,11 +1309,66 @@ namespace MWRender
         bool mImportedFamilyArms = false;
         bool mImportedFarArms = false; // Dagger and staff sets: see familyClinchArmBlendRules.
         bool mImportedDaggerArms = false;
+        bool mImportedPairedArms = false;
+        bool mImportedBow = false;
+        bool mNpcCombatWalk = false;
+        // Dark Messiah's wounded NPC set: the same group names, used only while the actor is wounded.
+        bool mBrutalWounded = false;
+        // Timing/text-key-only source that drives mirrored body-awareness/shadow clips
+        // without overriding controllers on the primary first-person arm skeleton.
+        bool mBodySyncOnly = false;
+        // Full-loop foot contacts, computed once from this source's own keys.
+        std::map<std::string, std::array<float, 2>, std::less<>> mCombatWalkPhases;
         std::map<std::weak_ptr<float>, float, std::owner_less<std::weak_ptr<float>>> mDaggerClockStarts;
     };
 
+    namespace
+    {
+        std::optional<osg::Vec3f> computeNodePosInAncestor(osg::Node* node, osg::Node* ancestor)
+        {
+            if (!node || !ancestor)
+                return std::nullopt;
+            osg::NodePathList paths = node->getParentalNodePaths(ancestor);
+            for (osg::NodePath& path : paths)
+            {
+                if (path.empty() || path.front() != ancestor)
+                    continue;
+                path.erase(path.begin());
+                return osg::Vec3f(osg::computeLocalToWorld(path).getTrans());
+            }
+            return std::nullopt;
+        }
+    }
+
     void UpdateVfxCallback::operator()(osg::Node* node, osg::NodeVisitor* nv)
     {
+        if (!mFinished && mParams.mTrackRagdollTorso)
+        {
+            if (auto* pat = dynamic_cast<SceneUtil::PositionAttitudeTransform*>(node))
+            {
+                if (mParams.mRagdollActive && *mParams.mRagdollActive)
+                {
+                    osg::ref_ptr<osg::Node> bone;
+                    osg::ref_ptr<osg::Group> root;
+                    if (mParams.mRagdollTrackBone.lock(bone) && mParams.mInsertRoot.lock(root))
+                    {
+                        if (auto torsoLocal = computeNodePosInAncestor(bone.get(), root.get()))
+                        {
+                            osg::Vec3f offset = *torsoLocal - mParams.mStandingTrackLocal;
+                            // Keep hit VFX (authored around z=75..92) resting on top of a fallen
+                            // corpse (~z=25..42 above floor) instead of clipping below the ground.
+                            offset.z() = std::clamp(offset.z(), -50.f, 80.f);
+                            pat->setPosition(mParams.mBaseOffset + offset);
+                        }
+                    }
+                }
+                else
+                {
+                    pat->setPosition(mParams.mBaseOffset);
+                }
+            }
+        }
+
         traverse(node, nv);
 
         if (mFinished)
@@ -1225,6 +1389,7 @@ namespace MWRender
         {
             if (mParams.mLoop)
             {
+                mHasLooped = true;
                 // Start from the beginning again; carry over the remainder
                 // Not sure if this is actually needed, the controller function might already handle loops
                 float remainder = mParams.mAnimTime->getTime() - mParams.mMaxControllerLength;
@@ -1292,6 +1457,7 @@ namespace MWRender
 
     Animation::~Animation()
     {
+        removeStuckProjectiles();
         removeFromSceneImpl();
     }
 
@@ -1299,7 +1465,7 @@ namespace MWRender
     {
         mRequestedActive = active;
         if (mSkeleton)
-            mSkeleton->setActive(mRagdollPose && active > 0 ? SceneUtil::Skeleton::Active
+            mSkeleton->setActive((mRagdollPose || mRagdollRecoveryProgress) && active > 0 ? SceneUtil::Skeleton::Active
                 : static_cast<SceneUtil::Skeleton::ActiveType>(active));
     }
 
@@ -1388,7 +1554,7 @@ namespace MWRender
 
         constexpr VFS::Path::ExtensionView kf("kf");
         for (const VFS::Path::Normalized& name : mResourceSystem->getVFS()->getRecursiveDirectoryIterator(path))
-            if (name.extension() == kf)
+            if (name.extension() == kf && !skipAdditionalAnimation(name))
                 addSingleAnimSource(name, baseModel);
     }
 
@@ -1409,46 +1575,49 @@ namespace MWRender
     }
 
     std::shared_ptr<Animation::AnimSource> Animation::addSingleAnimSource(
-        const std::string& kfname, const std::string& baseModel)
+        const std::string& kfname, const std::string& baseModel, bool bodySyncOnly)
     {
         if (!mResourceSystem->getVFS()->exists(kfname))
             return nullptr;
 
         auto animsrc = std::make_shared<AnimSource>();
         animsrc->mKeyframes = mResourceSystem->getKeyframeManager()->get(VFS::Path::toNormalized(kfname));
+        animsrc->mBodySyncOnly = bodySyncOnly;
 
         if (!animsrc->mKeyframes || animsrc->mKeyframes->mTextKeys.empty()
-            || animsrc->mKeyframes->mKeyframeControllers.empty())
+            || (!bodySyncOnly && animsrc->mKeyframes->mKeyframeControllers.empty()))
             return nullptr;
 
         const NodeMap& nodeMap = getNodeMap();
         const auto& controllerMap = animsrc->mKeyframes->mKeyframeControllers;
-        for (SceneUtil::KeyframeHolder::KeyframeControllerMap::const_iterator it = controllerMap.begin();
-             it != controllerMap.end(); ++it)
+        if (!bodySyncOnly)
         {
-            std::string bonename = Misc::StringUtils::lowerCase(it->first);
-            NodeMap::const_iterator found = nodeMap.find(bonename);
-            if (found == nodeMap.end())
+            for (SceneUtil::KeyframeHolder::KeyframeControllerMap::const_iterator it = controllerMap.begin();
+                 it != controllerMap.end(); ++it)
             {
-                // Common and harmless: many vanilla .kf animations reference bones (toes,
-                // individual finger joints, ...) that a given skeleton/anim-source legitimately
-                // doesn't have; the track for the missing bone is simply skipped. Logged at Debug
-                // so it doesn't spam the normal log - run with verbose logging to see these.
-                Log(Debug::Debug) << "addAnimSource: can't find bone '" + bonename << "' in " << baseModel
-                                  << " (referenced by " << kfname << ")";
-                continue;
+                std::string bonename = Misc::StringUtils::lowerCase(it->first);
+                NodeMap::const_iterator found = nodeMap.find(bonename);
+                if (found == nodeMap.end())
+                {
+                    // Common and harmless: many vanilla .kf animations reference bones (toes, individual
+                    // finger joints, ...) that a given skeleton legitimately doesn't have; the track is
+                    // skipped. Logged at Debug so it doesn't spam the normal log.
+                    Log(Debug::Debug) << "addAnimSource: can't find bone '" + bonename << "' in " << baseModel
+                                      << " (referenced by " << kfname << ")";
+                    continue;
+                }
+
+                osg::Node* node = found->second;
+
+                size_t blendMask = detectBlendMask(node, it->second->getName());
+
+                // clone the controller, because each Animation needs its own ControllerSource
+                osg::ref_ptr<SceneUtil::KeyframeController> cloned
+                    = osg::clone(it->second.get(), osg::CopyOp::SHALLOW_COPY);
+                cloned->setSource(mAnimationTimePtr[blendMask]);
+
+                animsrc->mControllerMap[blendMask].insert(std::make_pair(bonename, cloned));
             }
-
-            osg::Node* node = found->second;
-
-            size_t blendMask = detectBlendMask(node, it->second->getName());
-
-            // clone the controller, because each Animation needs its own ControllerSource
-            osg::ref_ptr<SceneUtil::KeyframeController> cloned
-                = osg::clone(it->second.get(), osg::CopyOp::SHALLOW_COPY);
-            cloned->setSource(mAnimationTimePtr[blendMask]);
-
-            animsrc->mControllerMap[blendMask].insert(std::make_pair(bonename, cloned));
         }
 
         mAnimSources.push_back(animsrc);
@@ -1456,6 +1625,9 @@ namespace MWRender
         mSupportedDirections.clear();
         for (const std::string& group : mAnimSources.back()->getTextKeys().getGroups())
             mSupportedAnimations.insert(group);
+
+        if (bodySyncOnly)
+            return animsrc;
 
         SceneUtil::AssignControllerSourcesVisitor assignVisitor(mAnimationTimePtr[0]);
         mObjectRoot->accept(assignVisitor);
@@ -1489,19 +1661,63 @@ namespace MWRender
         // Do not enable global vanilla/player smoothing or inherit global rules.
         const bool importedNpc = mPtr.getClass().isNpc()
             && mPtr != MWBase::Environment::get().getWorld()->getPlayerPtr()
-            && kfname.starts_with("animations/brutal_npc/");
+            && (kfname.starts_with("animations/brutal_npc/") || kfname.starts_with("animations/brutal_npc_wounded/"));
+        const auto filename = std::string_view(kfname).substr(kfname.find_last_of('/') + 1);
+        animsrc->mNpcCombatWalk = importedNpc && filename.starts_with("walk");
+        animsrc->mBrutalWounded = kfname.starts_with("animations/brutal_npc_wounded/");
+        if (animsrc->mNpcCombatWalk)
+        {
+            for (std::string_view group : { "walkforward1h", "walkback1h", "walkleft1h", "walkright1h" })
+            {
+                std::array<float, 4> bounds{ -1.f, -1.f, -1.f, -1.f };
+                std::array<float, 2> contacts{ -1.f, -1.f };
+                bool duplicate = false;
+                const auto assign = [&](float& field, float time) {
+                    duplicate |= field >= 0.f;
+                    field = time;
+                };
+                for (const auto& [time, key] : animsrc->getTextKeys())
+                {
+                    if (equalsParts(key, group, ": start")) assign(bounds[0], time);
+                    else if (equalsParts(key, group, ": loop start")) assign(bounds[1], time);
+                    else if (equalsParts(key, group, ": loop stop")) assign(bounds[2], time);
+                    else if (equalsParts(key, group, ": stop")) assign(bounds[3], time);
+                }
+                if (duplicate || std::abs(bounds[0]) > .0001f || std::abs(bounds[1]) > .0001f
+                    || bounds[2] <= 0.f || std::abs(bounds[2] - bounds[3]) > .0001f)
+                    continue;
+                for (const auto& [time, key] : animsrc->getTextKeys())
+                {
+                    if (time < bounds[0] || time >= bounds[3])
+                        continue;
+                    if (key == "soundgen: left") assign(contacts[0], time / bounds[3]);
+                    else if (key == "soundgen: right") assign(contacts[1], time / bounds[3]);
+                }
+                if (!duplicate && contacts[0] >= 0.f && contacts[1] >= 0.f
+                    && std::abs(contacts[0] - contacts[1]) > .01f)
+                    animsrc->mCombatWalkPhases.emplace(group, contacts);
+            }
+        }
         // Weapon families opt only their first-person arm tracks into local
         // source fade rules. Never turn on global smoothing for their camera,
         // root, classic animations or other actors.
+        const bool polearm = kfname.starts_with("animations/brutal_fp_staff/") || kfname.starts_with("animations/brutal_fp_spear/");
+        const bool paired = kfname.starts_with("animations/brutal_fp_paired/")
+            || kfname.starts_with("animations/brutal_fp_paired_blunt/");
         const bool importedFamily = mPtr == MWBase::Environment::get().getWorld()->getPlayerPtr()
             && (kfname.starts_with("animations/brutal_fp/")
                 || kfname.starts_with("animations/brutal_fp_shield/")
-                || kfname.starts_with("animations/brutal_fp_staff/")
+                || polearm
+                || paired
+                || kfname.starts_with("animations/brutal_fp_bow/")
+                || kfname.starts_with("animations/brutal_fp_thrown/")
                 || kfname.starts_with("animations/brutal_fp_dagger/"));
         animsrc->mImportedFamilyArms = importedFamily;
         animsrc->mImportedFarArms = importedFamily
-            && (kfname.starts_with("animations/brutal_fp_staff/") || kfname.starts_with("animations/brutal_fp_dagger/"));
+            && (polearm || kfname.starts_with("animations/brutal_fp_dagger/"));
         animsrc->mImportedDaggerArms = importedFamily && kfname.starts_with("animations/brutal_fp_dagger/");
+        animsrc->mImportedPairedArms = paired;
+        animsrc->mImportedBow = kfname.starts_with("animations/brutal_fp_bow/");
         if (Settings::game().mSmoothAnimTransitions || importedNpc || importedFamily)
         {
             constexpr VFS::Path::ExtensionView yaml("yaml");
@@ -1561,8 +1777,52 @@ namespace MWRender
         mSupportedAnimations.clear();
         mSupportedDirections.clear();
         mAnimSources.clear();
+        mGroupTimeMaps.clear();
 
         mAnimVelocities.clear();
+    }
+
+    bool Animation::sourceInUse(const AnimSource& source) const
+    {
+        return (!source.mNpcCombatWalk || mNpcCombatWalking) && (!source.mBrutalWounded || mBrutalWounded);
+    }
+
+    bool Animation::setNpcCombatWalking(bool inCombat)
+    {
+        if (std::exchange(mNpcCombatWalking, inCombat) == inCombat)
+            return false;
+        if (!std::ranges::any_of(mAnimSources, [](const auto& source) { return source->mNpcCombatWalk; }))
+            return false;
+        mAnimVelocities.clear();
+        return true;
+    }
+
+    bool Animation::setBrutalWounded(bool wounded)
+    {
+        if (wounded == mBrutalWounded)
+            return false;
+        mBrutalWounded = wounded;
+        std::set<std::string, std::less<>> groups;
+        for (const auto& source : mAnimSources)
+            if (source->mBrutalWounded)
+                for (const std::string& group : source->getTextKeys().getGroups())
+                    groups.insert(group);
+        if (groups.empty())
+            return false;
+        mAnimVelocities.clear();
+        // Playing states keep the clip they started with: end those the wounded set redefines.
+        for (auto state = mStates.begin(); state != mStates.end();)
+        {
+            if (groups.contains(state->first))
+            {
+                animationEnded(state->second);
+                state = mStates.erase(state);
+            }
+            else
+                ++state;
+        }
+        resetActiveGroups();
+        return true;
     }
 
     bool Animation::hasAnimation(std::string_view anim) const
@@ -1577,12 +1837,16 @@ namespace MWRender
         // To be match vanilla behavior we probably only need to check this list, but we don't
         // want to prevent modded animations with custom group names from looping either.
         static const std::unordered_set<std::string_view> loopingAnimations = { "walkforward", "walkback", "walkleft",
-            "walkright", "swimwalkforward", "swimwalkback", "swimwalkleft", "swimwalkright", "runforward", "runback",
-            "runleft", "runright", "swimrunforward", "swimrunback", "swimrunleft", "swimrunright", "sneakforward",
-            "sneakback", "sneakleft", "sneakright", "turnleft", "turnright", "swimturnleft", "swimturnright",
-            "spellturnleft", "spellturnright", "torch", "idle", "idle2", "idle3", "idle4", "idle5", "idle6", "idle7",
-            "idle8", "idle9", "idlesneak", "idlestorm", "idleswim", "jump", "inventoryhandtohand",
-            "inventoryweapononehand", "inventoryweapontwohand", "inventoryweapontwowide" };
+            "walkright", "walkforwardleft", "walkforwardright", "walkbackleft", "walkbackright", "swimwalkforward",
+            "swimwalkback", "swimwalkleft", "swimwalkright", "runforward", "runback", "runleft", "runright",
+            "runforwardleft", "runforwardright", "runbackleft", "runbackright", "swimrunforward", "swimrunback",
+            "swimrunleft", "swimrunright", "sneakforward", "sneakback", "sneakleft", "sneakright", "sneakforwardleft",
+            "sneakforwardright", "sneakbackleft", "sneakbackright", "brutal_sprint", "brutal_sprintforwardleft",
+            "brutal_sprintforwardright", "brutal_idle_middle", "brutal_idle_leftfoot", "brutal_idle_rightfoot",
+            "turnleft", "turnright", "swimturnleft", "swimturnright", "spellturnleft", "spellturnright", "torch",
+            "idle", "idle2", "idle3", "idle4", "idle5", "idle6", "idle7", "idle8", "idle9", "idlesneak", "idlestorm",
+            "idleswim", "jump", "inventoryhandtohand", "inventoryweapononehand", "inventoryweapontwohand",
+            "inventoryweapontwowide" };
         static const std::vector<std::string_view> shortGroups = MWMechanics::getAllWeaponTypeShortGroups();
 
         if (getTextKeyTime(std::string(group) + ": loop start") >= 0)
@@ -1609,6 +1873,8 @@ namespace MWRender
     {
         for (AnimSourceList::const_reverse_iterator iter(mAnimSources.rbegin()); iter != mAnimSources.rend(); ++iter)
         {
+            if (!sourceInUse(**iter))
+                continue;
             const SceneUtil::TextKeyMap& keys = (*iter)->getTextKeys();
 
             const auto found = keys.findGroupStart(groupname);
@@ -1622,6 +1888,8 @@ namespace MWRender
     {
         for (auto source = mAnimSources.rbegin(); source != mAnimSources.rend(); ++source)
         {
+            if (!sourceInUse(**source))
+                continue;
             bool ownerFound = false, keyFound = false;
             for (const auto& [time, text] : (*source)->getTextKeys())
             {
@@ -1638,6 +1906,8 @@ namespace MWRender
     {
         for (AnimSourceList::const_reverse_iterator iter(mAnimSources.rbegin()); iter != mAnimSources.rend(); ++iter)
         {
+            if (!sourceInUse(**iter))
+                continue;
             const SceneUtil::TextKeyMap& keys = (*iter)->getTextKeys();
 
             for (auto iterKey = keys.begin(); iterKey != keys.end(); ++iterKey)
@@ -1648,6 +1918,56 @@ namespace MWRender
         }
 
         return -1.f;
+    }
+
+    float Animation::getTextKeyTime(std::string_view group, std::string_view action) const
+    {
+        for (auto iter = mAnimSources.rbegin(); iter != mAnimSources.rend(); ++iter)
+        {
+            if (!sourceInUse(**iter))
+                continue;
+            for (const auto& [time, key] : (*iter)->getTextKeys())
+                if (key.starts_with(group) && std::string_view(key).substr(group.size()).starts_with(": ")
+                    && std::string_view(key).substr(group.size() + 2).starts_with(action))
+                    return time;
+        }
+        return -1.f;
+    }
+
+    bool Animation::canCarryNpcWalkPhase(std::string_view from, std::string_view to) const
+    {
+        if (to != "walkforward1h" && to != "walkback1h" && to != "walkleft1h" && to != "walkright1h")
+            return false;
+        const auto playing = mStates.find(from);
+        if (playing == mStates.end())
+            return false;
+        const auto& oldSource = *playing->second.mSource;
+        const auto oldCycle = oldSource.mCombatWalkPhases.find(from);
+        if (oldCycle == oldSource.mCombatWalkPhases.end())
+            return false;
+        const auto compatible = [&](const AnimSource& next) {
+            const auto nextCycle = next.mCombatWalkPhases.find(to);
+            return oldSource.mBrutalWounded == next.mBrutalWounded
+                && nextCycle != next.mCombatWalkPhases.end()
+                && std::abs(oldCycle->second[0] - nextCycle->second[0]) < .001f
+                && std::abs(oldCycle->second[1] - nextCycle->second[1]) < .001f;
+        };
+        // The caller removes the outgoing movement before play(). A same-name
+        // forced refresh can therefore select a different source/family.
+        if (const auto existing = mStates.find(to); from != to && existing != mStates.end())
+            return compatible(*existing->second.mSource);
+        // Use the old playing source, even if its healthy/wounded family has
+        // just become unavailable, and select the next exactly as play() does.
+        for (auto it = mAnimSources.rbegin(); it != mAnimSources.rend(); ++it)
+        {
+            if (!sourceInUse(**it) || !(*it)->getTextKeys().hasGroupStart(to))
+                continue;
+            AnimState candidate;
+            if (!reset(candidate, (*it)->getTextKeys(), to, "start", "stop", 0.f, true))
+                continue;
+            return compatible(**it);
+        }
+        return false;
     }
 
     void Animation::handleTextKey(AnimState& state, std::string_view groupname,
@@ -1675,6 +1995,29 @@ namespace MWRender
         }
     }
 
+    bool Animation::handleTextKeys(AnimState& state, SceneUtil::TextKeyMap::ConstIterator& key)
+    {
+        const auto& keys = state.mSource->getTextKeys();
+        if (key == keys.end() || key->first > state.getTime())
+            return true;
+
+        // A hit can break a weapon and rebuild the viewmodel inside the listener.
+        // Keep the key data alive and stop processing if playback was replaced.
+        const auto source = state.mSource;
+        const auto clock = state.mTime;
+        const std::string group = state.mGroupname;
+        do
+        {
+            handleTextKey(state, group, key, source->getTextKeys());
+            const auto current = mStates.find(group);
+            if (current == mStates.end() || current->second.mTime != clock)
+                return false;
+            ++key;
+        } while (key != keys.end() && key->first <= state.getTime());
+
+        return true;
+    }
+
     void Animation::play(std::string_view groupname, const AnimPriority& priority, int blendMask, bool autodisable,
         float speedmult, std::string_view start, std::string_view stop, float startpoint, uint32_t loops,
         bool loopfallback)
@@ -1688,7 +2031,7 @@ namespace MWRender
             const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
             // A Lua action may have been queued before the parry. The relation
             // claims the pose immediately, including the deferred entry frame.
-            if (stats.mBrutalClinchActive || !stats.mBrutalClinchOpponent.isEmpty())
+            if (stats.mBrutalClinchActive || !stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty())
                 return;
         }
 
@@ -1727,6 +2070,8 @@ namespace MWRender
         AnimSourceList::reverse_iterator iter(mAnimSources.rbegin());
         for (; iter != mAnimSources.rend(); ++iter)
         {
+            if (!sourceInUse(**iter))
+                continue;
             const SceneUtil::TextKeyMap& textkeys = (*iter)->getTextKeys();
             if (reset(state, textkeys, groupname, start, stop, startpoint, loopfallback))
             {
@@ -1751,11 +2096,8 @@ namespace MWRender
                 if (state.mPlaying)
                 {
                     auto textkey = textkeys.lowerBound(state.getTime());
-                    while (textkey != textkeys.end() && textkey->first <= state.getTime())
-                    {
-                        handleTextKey(state, groupname, textkey, textkeys);
-                        ++textkey;
-                    }
+                    if (!handleTextKeys(state, textkey))
+                        return;
                 }
 
                 if (state.getTime() >= state.mLoopStopTime && state.mLoopCount > 0)
@@ -1767,11 +2109,8 @@ namespace MWRender
                         break;
 
                     auto textkey = textkeys.lowerBound(state.getTime());
-                    while (textkey != textkeys.end() && textkey->first <= state.getTime())
-                    {
-                        handleTextKey(state, groupname, textkey, textkeys);
-                        ++textkey;
-                    }
+                    if (!handleTextKeys(state, textkey))
+                        return;
                 }
 
                 break;
@@ -1869,7 +2208,66 @@ namespace MWRender
         const osg::NodePathList paths = found->second->getParentalNodePaths();
         if (paths.empty())
             return std::nullopt;
-        return osg::computeLocalToWorld(paths.front());
+        // Actors outside processing range have a masked scene root. OSG's
+        // transform visitor skips that root, turning world poses into model
+        // coordinates and corrupting ragdoll activation and saved poses.
+        return SceneUtil::computeLocalToWorldUnmasked(paths.front());
+    }
+
+    bool Animation::hasBoneController(std::string_view bone) const
+    {
+        const std::string lower = Misc::StringUtils::lowerCase(bone);
+        for (const auto& src : mAnimSources)
+        {
+            if (!src)
+                continue;
+            for (const auto& arm : src->mControllerMap)
+                if (arm.contains(lower))
+                    return true;
+        }
+        return false;
+    }
+
+    std::optional<osg::Matrixf> Animation::sampleBoneInModelSpace(
+        std::string_view group, std::string_view bone, float time) const
+    {
+        const auto state = mStates.find(group);
+        const auto found = getNodeMap().find(std::string(bone));
+        if (state == mStates.end() || found == getNodeMap().end())
+            return std::nullopt;
+        const auto paths = found->second->getParentalNodePaths(mObjectRoot);
+        if (paths.empty())
+            return std::nullopt;
+
+        osg::Matrixf result;
+        const auto& tracks = state->second.mSource->mControllerMap;
+        for (const auto* node : paths.front())
+        {
+            const auto* transform = dynamic_cast<const NifOsg::MatrixTransform*>(node);
+            if (!transform || node == mObjectRoot)
+                continue;
+            auto local = transform->getMatrix();
+            for (const auto& arm : tracks)
+            {
+                const auto controller = arm.find(Misc::StringUtils::lowerCase(node->getName()));
+                if (controller == arm.end())
+                    continue;
+                if (const auto* track = dynamic_cast<const NifOsg::KeyframeController*>(controller->second.get()))
+                {
+                    const auto key = track->sampleTransformation(time);
+                    if (key.mRotation)
+                    {
+                        local.makeRotate(*key.mRotation);
+                        const auto scale = key.mScale.value_or(transform->mScale);
+                        local.preMultScale(osg::Vec3f(scale, scale, scale));
+                    }
+                    local.setTrans(key.mTranslation.value_or(transform->getMatrix().getTrans()));
+                }
+                break;
+            }
+            result.preMult(local);
+        }
+        return result;
     }
 
     void Animation::setBoneWorldMatrix(std::string_view bone, const osg::Matrixf& world)
@@ -1882,7 +2280,7 @@ namespace MWRender
             return;
         osg::NodePath& toParent = paths.front();
         toParent.pop_back();
-        found->second->setMatrix(world * osg::Matrixf::inverse(osg::computeLocalToWorld(toParent)));
+        found->second->setMatrix(world * osg::Matrixf::inverse(SceneUtil::computeLocalToWorldUnmasked(toParent)));
     }
 
     void Animation::stopAllAnimations()
@@ -1898,15 +2296,39 @@ namespace MWRender
 
     namespace
     {
+        void retainRagdollRecoveryTime(float progress, float& duration, float& extensionBudget)
+        {
+            if (progress <= 0.f || progress >= 1.f || extensionBudget <= 0.f)
+                return;
+            // A late new target still needs time to leave the displayed pose.
+            // Preserve progress and spend only additional transition time. Repeated
+            // group resets cannot extend one recovery by more than its budget.
+            const float remainingFraction = 1.f - progress;
+            if (remainingFraction <= 1e-3f)
+                return;
+            const float shortfall = .12f - duration * remainingFraction;
+            if (shortfall <= 1e-6f)
+                return; // A reset with no time advance must not spend rounding noise.
+            const float extra = std::min(shortfall, extensionBudget);
+            duration += extra / remainingFraction;
+            extensionBudget -= extra;
+        }
+
         class RagdollRecovery final : public osg::NodeCallback
         {
             osg::Matrixf mFrom,mFallback;
             std::shared_ptr<float> mProgress;
             bool mDriven=false;
+            float mStartProgress = 0.f;
         public:
             RagdollRecovery(const osg::Matrixf& from, const osg::Matrixf& fallback, std::shared_ptr<float> progress)
                 :mFrom(from),mFallback(fallback),mProgress(std::move(progress)) {}
             void setDriven(bool value) {mDriven=value;}
+            void rebase(const osg::Matrixf& pose)
+            {
+                mFrom = pose;
+                mStartProgress = *mProgress;
+            }
             void finish(osg::MatrixTransform* node) {if (!mDriven) node->setMatrix(mFallback);}
             void operator()(osg::Node* node, osg::NodeVisitor* visitor) override
             {
@@ -1919,7 +2341,9 @@ namespace MWRender
                     mFrom.decompose(p0,q0,s0,so0);target.decompose(p1,q1,s1,so1);
                     const auto fromStretch=mFrom*osg::Matrixf::inverse(osg::Matrixf::rotate(q0)*osg::Matrixf::translate(p0));
                     const auto toStretch=target*osg::Matrixf::inverse(osg::Matrixf::rotate(q1)*osg::Matrixf::translate(p1));
-                    const float w=*mProgress;osg::Quat q;q.slerp(w,q0,q1);
+                    const float w = std::clamp((*mProgress - mStartProgress)
+                            / std::max(1.f - mStartProgress, 1e-6f), 0.f, 1.f);
+                    osg::Quat q;q.slerp(w,q0,q1);
                     osg::Matrixf stretch;
                     for (int row=0;row<3;++row) for (int col=0;col<3;++col)
                         stretch(row,col)=fromStretch(row,col)*(1-w)+toStretch(row,col)*w;
@@ -1937,10 +2361,12 @@ namespace MWRender
             return;
         for (const auto& [node,callback]:mRagdollRecoveryControllers) node->removeUpdateCallback(callback);
         mRagdollRecoveryControllers.clear();mRagdollRecoveryProgress.reset();
+        mRagdollRecoveryExtensionBudget = 0.f;
         mRagdollLocalPose.clear();
         for (const auto& [name, node] : getNodeMap())
             mRagdollLocalPose.emplace_back(node, node->getMatrix());
         mRagdollPose = true;
+        *mRagdollActive = true;
         stopAllAnimations();
         setActive(mRequestedActive);
     }
@@ -1954,6 +2380,7 @@ namespace MWRender
         {
             mRagdollRecoveryProgress=std::make_shared<float>(0.f);
             mRagdollRecoveryDuration=recoveryDuration;
+            mRagdollRecoveryExtensionBudget = .15f;
             for (const auto& [node,local]:mRagdollLocalPose)
                 recovery.emplace_back(node,new RagdollRecovery(node->getMatrix(),local,mRagdollRecoveryProgress));
         }
@@ -1963,6 +2390,10 @@ namespace MWRender
             node->setMatrix(local);
         mRagdollLocalPose.clear();
         mRagdollPose = false;
+        *mRagdollActive = false;
+        // RagdollRecovery owns the transition out of the physical pose; discard stale pre-ragdoll
+        // blend state so smooth animation transitions do not blend through a standing idle frame.
+        mAnimBlendControllers.clear();
         resetActiveGroups();
         for (const auto& [node,callback]:recovery) node->addUpdateCallback(callback);
         mRagdollRecoveryControllers=std::move(recovery);
@@ -1999,7 +2430,8 @@ namespace MWRender
     namespace
     {
         osg::ref_ptr<const SceneUtil::AnimBlendRules> primaryCrouchBlendRules(
-            const osg::ref_ptr<const SceneUtil::AnimBlendRules>& base, bool cameraAncestor)
+            const osg::ref_ptr<const SceneUtil::AnimBlendRules>& base, bool cameraAncestor,
+            bool pairedSprintArms = false)
         {
             using Rule = SceneUtil::AnimBlendRules::BlendRule;
             osg::ref_ptr<SceneUtil::AnimBlendRules> rules = base
@@ -2018,6 +2450,35 @@ namespace MWRender
                 for (const auto* from : {"idle*", "walk*", "run*"})
                     for (const auto* to : {"idle*", "walk*", "run*"})
                         overrides.push_back({from, "", to, "", .22f, "sineInOut", false});
+            else
+            {
+                overrides.push_back({"brutal_ground_finisher*", "", "*", "", .20f, "sineOut", false});
+                // Imported bow locomotion clips were exported without individual YAML
+                // fade rules, and vanilla crossbows / thrown idle have none when global
+                // smoothing is off. Keep ranged locomotion, cancel, and equip/unequip
+                // transitions smooth in both smooth modes without delaying shot release.
+                for (const auto* group : { "idlebow", "walkforwardbow", "walkbackbow", "walkleftbow", "walkrightbow",
+                         "runforwardbow", "runbackbow", "runleftbow", "runrightbow", "sneakforwardbow",
+                         "sneakbackbow", "sneakleftbow", "sneakrightbow" })
+                {
+                    overrides.push_back({"*", "", group, "", .20f, "sineInOut", false});
+                    overrides.push_back({"bowandarrow", "", group, "", .15f, "sineOut", false});
+                }
+                overrides.push_back({"*", "", "bowandarrow", "unequip start", .12f, "linear", false});
+                overrides.push_back({"*", "", "idle1t", "", .18f, "sineInOut", false});
+                overrides.push_back({"throwweapon", "", "idle1t", "", .15f, "sineOut", false});
+                overrides.push_back({"*", "", "throwweapon", "unequip start", .12f, "linear", false});
+                overrides.push_back({"*", "", "idlecrossbow", "", .15f, "sineOut", false});
+                overrides.push_back({"*", "", "crossbow", "equip start", .12f, "sineOut", false});
+                overrides.push_back({"*", "", "crossbow", "unequip start", .12f, "sineOut", false});
+                overrides.push_back({"*", "", "crossbow", "shoot start", .10f, "sineOut", false});
+            }
+            if (pairedSprintArms)
+            {
+                // Blend the free arm back onto the grip when the player stops sprinting.
+                overrides.push_back({"brutal_sprint*", "", "*", "", .22f, "sineInOut", false});
+                overrides.push_back({"*", "", "brutal_sprint*", "", .22f, "sineInOut", false});
+            }
             overrides.push_back({"", "", "*", "", 0.f, "linear", false});
             rules->addOverrideRules(SceneUtil::AnimBlendRules(overrides));
             return rules;
@@ -2028,7 +2489,28 @@ namespace MWRender
         {
             // Preserve an explicitly enabled global body transition policy. With
             // no base rule the blend controller already defaults to duration zero.
-            return primaryCrouchBlendRules(base, false);
+            // The first-person eye rides this torso, so a gait change (or a crouch blend
+            // interrupted by one) must not snap it: locomotion changes fade like the crouch.
+            osg::ref_ptr<const SceneUtil::AnimBlendRules> crouch = primaryCrouchBlendRules(base, false);
+            using Rule = SceneUtil::AnimBlendRules::BlendRule;
+            std::vector<Rule> gait;
+            for (const auto* from :
+                { "idle*", "brutal_idle*", "brutal_turn*", "walk*", "run*", "sneak*", "brutal_sprint*" })
+                for (const auto* to :
+                    { "idle*", "brutal_idle*", "brutal_turn*", "walk*", "run*", "sneak*", "brutal_sprint*" })
+                    gait.push_back({ from, "", to, "", .20f, "sineInOut", false });
+            if (base)
+            {
+                // Kicks keep real-time speed during finisher slow motion. Their
+                // visible legs must blend on that same clip clock: a .25-second
+                // world-time fade otherwise outlasts the entire accelerated kick.
+                for (const auto* kick : { "brutal_kick", "brutal_kick1h*" })
+                    gait.push_back({ "*", "", kick, "", .25f, "sineOut", true });
+            }
+            osg::ref_ptr<SceneUtil::AnimBlendRules> rules
+                = new SceneUtil::AnimBlendRules(*crouch, osg::CopyOp::SHALLOW_COPY);
+            rules->addOverrideRules(SceneUtil::AnimBlendRules(gait));
+            return rules;
         }
 
     }
@@ -2075,6 +2557,21 @@ namespace MWRender
             return asCallback;
     }
 
+    bool Animation::usesNpcCombatPoseHistory() const
+    {
+        if (!mNpcCombatWalking || !Settings::game().mBrutalEnabled || !Settings::game().mDarkMessiahNpcCombat
+            || mPtr.isEmpty() || mPtr == MWBase::Environment::get().getWorld()->getPlayerPtr()
+            || !mPtr.getClass().isNpc() || !mPtr.getRefData().getCustomData()
+            || mPtr.getClass().getCreatureStats(mPtr).isDead())
+            return false;
+        int weaponType = ESM::Weapon::None;
+        MWMechanics::getActiveWeapon(mPtr, &weaponType);
+        return weaponType > ESM::Weapon::None
+            && MWMechanics::getWeaponType(weaponType)->mWeaponClass == ESM::WeaponType::Melee
+            && std::any_of(mAnimSources.begin(), mAnimSources.end(),
+                [](const auto& source) { return source->mImportedNpcBlending; });
+    }
+
     void Animation::resetActiveGroups()
     {
         if (mDeferActiveGroupReset)
@@ -2084,13 +2581,31 @@ namespace MWRender
         }
         mDeferredActiveGroupReset = false;
         restoreTransientPose();
-        for (const auto& [node,callback]:mRagdollRecoveryControllers) node->removeUpdateCallback(callback);
+        if (mRagdollRecoveryProgress && !mRagdollRecoveryControllers.empty())
+            retainRagdollRecoveryTime(*mRagdollRecoveryProgress,
+                mRagdollRecoveryDuration, mRagdollRecoveryExtensionBudget);
+        for (const auto& [node,callback]:mRagdollRecoveryControllers)
+        {
+            // A new hit/locomotion target must start from the displayed blend,
+            // not re-evaluate the old physical start against a new target.
+            if (mRagdollRecoveryProgress && *mRagdollRecoveryProgress > 0.f && *mRagdollRecoveryProgress < 1.f)
+                dynamic_cast<RagdollRecovery*>(callback.get())->rebase(
+                    static_cast<osg::MatrixTransform*>(node.get())->getMatrix());
+            node->removeUpdateCallback(callback);
+        }
         if (mRagdollPose)
             mStates.clear();
         // remove all previous external controllers from the scene graph
         for (auto it = mActiveControllers.begin(); it != mActiveControllers.end(); ++it)
         {
             osg::Node* node = it->first;
+            if (!mRagdollPose && !mPtr.isEmpty()
+                && mPtr != MWBase::Environment::get().getWorld()->getPlayerPtr() && mPtr.getClass().isNpc()
+                && dynamic_cast<RotateController*>(it->second.get()))
+                if (auto* nif = dynamic_cast<NifOsg::MatrixTransform*>(node))
+                    // Do not leave the last procedural rotation behind when
+                    // the next animation has no controller for this bone.
+                    nif->setRotation(nif->mRotationScale);
             node->removeUpdateCallback(it->second);
 
             // Should be no longer needed with OSG 3.4
@@ -2112,6 +2627,8 @@ namespace MWRender
             return; // addControllers also attaches head/spine rotations: keep those suspended.
         }
 
+        const bool npcCombatPoseHistory = usesNpcCombatPoseHistory();
+
         for (size_t blendMask = 0; blendMask < sNumBlendMasks; blendMask++)
         {
             AnimStateMap::const_iterator active = mStates.end();
@@ -2120,6 +2637,8 @@ namespace MWRender
             for (; state != mStates.end(); ++state)
             {
                 if (!state->second.blendMaskContains(blendMask))
+                    continue;
+                if (state->second.mSource && state->second.mSource->mBodySyncOnly)
                     continue;
 
                 if (active == mStates.end()
@@ -2153,6 +2672,22 @@ namespace MWRender
                 // captures the last displayed pose instead of recreating a raw controller.
                 const bool bodyCrouchState = useBodyCrouchTransitions();
                 const bool primaryCrouchState = usePrimaryCrouchTransitions();
+                // Stock fallback turns/idles must participate in the same pose
+                // history as imported movement. Other stock actions update that
+                // history as well. A short lower-body weapon fade also covers
+                // returning from a turn to an already playing attack; arm poses
+                // and attack clocks retain their timing.
+                const bool npcFallbackHistory = npcCombatPoseHistory
+                    && !Settings::game().mSmoothAnimTransitions && !animsrc->mImportedNpcBlending;
+                const bool npcLocomotion = stateData.mGroupname.starts_with("walk")
+                    || stateData.mGroupname.starts_with("run") || stateData.mGroupname.starts_with("turn")
+                    || stateData.mGroupname.starts_with("idle") || stateData.mGroupname.starts_with("sneak");
+                const bool npcAdaptiveGuardRaise = !player && !mPtr.isEmpty() && mPtr.getClass().isNpc()
+                    && stateData.mStartKey == "brutal guard hold";
+                const auto poseRules = npcFallbackHistory
+                    ? npcFallbackPoseRules(npcLocomotion, blendMask == 0 && stateData.mGroupname.starts_with("weapon"))
+                    : npcAdaptiveGuardRaise ? npcGuardRaiseBlendRules()
+                    : animsrc->mAnimBlendRules;
 
                 for (AnimSource::ControllerMap::iterator it = animsrc->mControllerMap[blendMask].begin();
                      it != animsrc->mControllerMap[blendMask].end(); ++it)
@@ -2160,7 +2695,9 @@ namespace MWRender
                     osg::ref_ptr<osg::Node> node = getNodeMap().at(
                         it->first); // this should not throw, we already checked for the node existing in addAnimSource
 
-                    const bool useSmoothAnims = Settings::game().mSmoothAnimTransitions || animsrc->mImportedNpcBlending;
+                    const bool useSmoothAnims = (Settings::game().mSmoothAnimTransitions
+                        || animsrc->mImportedNpcBlending || npcFallbackHistory)
+                        && !(player && animsrc->mImportedFamilyArms && !playerArm);
 
                     osg::Callback* callback = it->second->getAsCallback();
                     // Keep a newly created item callback alive until the node
@@ -2171,8 +2708,8 @@ namespace MWRender
                     // existing global/imported-NPC blending path are unchanged.
                     if (dynamic_cast<NifOsg::MatrixTransform*>(node.get()))
                     {
-                        // Neck has an aimed-pivot RotateController applied after its raw
-                        // KF. Never capture that already-aimed translation into a second fade.
+                        // The neck already receives the crouch offset from its
+                        // RotateController. The scoped camera fade covers the other ancestors.
                         const bool primaryCameraAncestor = Misc::StringUtils::ciEqual(it->first, "Camera")
                             || Misc::StringUtils::ciEqual(it->first, "Bip01 Pelvis")
                             || Misc::StringUtils::ciEqual(it->first, "Bip01 Spine")
@@ -2242,27 +2779,29 @@ namespace MWRender
                                     data->removeUserObject(i);
                         }
                         if (!clinchItem && !daggerGuardItem && !independentDaggerItem
+                            && mRagdollRecoveryControllers.empty()
                             && (useSmoothAnims || slideArmState || clinchArmState || familyArmState || bodyCrouchState || primaryCrouchNode))
                         {
                             auto rules = bodyCrouchState ? bodyCrouchBlendRules(useSmoothAnims ? animsrc->mAnimBlendRules : nullptr) : clinchArmState ? (animsrc->mImportedFarArms ? familyClinchArmBlendRules() : clinchArmBlendRules())
-                                : useSmoothAnims ? animsrc->mAnimBlendRules
                                 : slideArmState ? slideArmBlendRules(stateData.mGroupname, stateData.mStartKey)
+                                : useSmoothAnims ? poseRules
                                 : familyArmState ? animsrc->mAnimBlendRules : nullptr;
                             if (primaryCrouchNode)
-                                rules = primaryCrouchBlendRules(rules, primaryCameraAncestor);
+                                rules = primaryCrouchBlendRules(
+                                    rules, primaryCameraAncestor, playerArm && animsrc->mImportedPairedArms);
                             callback = handleBlendTransform<NifAnimBlendController>(node, it->second,
                                 mAnimBlendControllers, stateData, rules, active->second);
                         }
-                        else if (playerArm)
-                            // Old callbacks were removed above. A kick, ordinary
-                            // idle or another action now owns these nodes directly;
-                            // no stale slide interpolation/group survives to return.
+                        else if (playerArm || (!mPtr.isEmpty() && mPtr.getClass().isNpc()))
+                            // A raw callback now owns this node. Its last displayed
+                            // pose must not be replaced by stale cached history
+                            // when scoped blending becomes active again.
                             mAnimBlendControllers.erase(node);
                     }
                     else if (useSmoothAnims && dynamic_cast<osgAnimation::Bone*>(node.get()))
                     {
                         callback = handleBlendTransform<BoneAnimBlendController>(node, it->second,
-                            mBoneAnimBlendControllers, stateData, animsrc->mAnimBlendRules, active->second);
+                            mBoneAnimBlendControllers, stateData, poseRules, active->second);
                     }
 
                     node->addUpdateCallback(callback);
@@ -2384,6 +2923,8 @@ namespace MWRender
         AnimSourceList::const_reverse_iterator animsrc(mAnimSources.rbegin());
         for (; animsrc != mAnimSources.rend(); ++animsrc)
         {
+            if (!sourceInUse(**animsrc))
+                continue;
             const SceneUtil::TextKeyMap& keys = (*animsrc)->getTextKeys();
             if (keys.hasGroupStart(groupname))
                 break;
@@ -2413,6 +2954,8 @@ namespace MWRender
 
             while (!(velocity > 1.0f) && ++animiter != mAnimSources.rend())
             {
+                if (!sourceInUse(**animiter))
+                    continue;
                 const SceneUtil::TextKeyMap& keys2 = (*animiter)->getTextKeys();
 
                 const AnimSource::ControllerMap& ctrls2 = (*animiter)->mControllerMap[0];
@@ -2439,21 +2982,383 @@ namespace MWRender
         position += off - osg::componentMultiply(mAccumCtrl->getTranslation(oldtime), mAccumulate);
     }
 
-    osg::Vec3f Animation::runAnimation(float duration)
+    std::optional<ProjectileContact> Animation::findProjectileContact(
+        const osg::Vec3f& hitPosition, const osg::Vec3f& direction, osg::Node* within) const
     {
-        if (mRagdollRecoveryProgress)
+        // Attachment of missiles to the body follows sunspotdark/morrowind-modern-physics
+        // (https://github.com/sunspotdark/morrowind-modern-physics, commit eb50a40), GPLv3.
+        osg::Node* searched = within != nullptr ? within : mInsert.get();
+        if (searched == nullptr || direction.length2() < 1e-6f)
+            return std::nullopt;
+        osg::Vec3f flight = direction;
+        flight.normalize();
+
+        // The physical hit is on the actor's collision capsule, which is larger than the body. The missile
+        // goes in where its line meets what is seen (armour and clothes, not other stuck missiles).
+        // A shield can be held well out in front of the body that was hit.
+        const float before = within != nullptr ? 140.f : 40.f;
+        constexpr float searchDepth = 90.f;
+        // The intersection runs in the frame of what holds the searched node.
+        osg::Matrixf aboveToWorld;
         {
-            *mRagdollRecoveryProgress=std::min(1.f,*mRagdollRecoveryProgress+duration/mRagdollRecoveryDuration);
-            if (*mRagdollRecoveryProgress>=1.f)
+            const osg::NodePathList paths = searched->getParentalNodePaths();
+            if (paths.empty())
+                return std::nullopt;
+            osg::NodePath path = paths.front();
+            path.pop_back();
+            aboveToWorld = osg::computeLocalToWorld(path);
+        }
+        const osg::Matrixf worldToAbove = osg::Matrixf::inverse(aboveToWorld);
+        const auto trace = [&](const osg::Vec3f& point) -> std::optional<ProjectileContact> {
+            osg::ref_ptr<osgUtil::LineSegmentIntersector> intersector
+                = new osgUtil::LineSegmentIntersector(osgUtil::Intersector::MODEL,
+                    (point - flight * before) * worldToAbove, (point + flight * searchDepth) * worldToAbove);
+            osgUtil::IntersectionVisitor visitor(intersector);
+            visitor.setTraversalMask(~static_cast<unsigned int>(Mask_Effect));
+            searched->accept(visitor);
+            for (const auto& intersection : intersector->getIntersections())
             {
-                for (const auto& [node,callback]:mRagdollRecoveryControllers)
+                const int part = within != nullptr ? ESM::PRT_Shield : getPartForNodePath(intersection.nodePath);
+                if (within == nullptr && (part == ESM::PRT_Weapon || part == ESM::PRT_Shield || part == ESM::PRT_Hair))
+                    continue;
+                osg::Vec3f normal = osg::Matrixf::transform3x3(worldToAbove, intersection.getWorldIntersectNormal());
+                if (normal.normalize() < 1e-4f)
+                    normal = -flight;
+                else if (normal * flight > 0.f)
+                    normal = -normal;
+                return ProjectileContact{ intersection.getWorldIntersectPoint() * aboveToWorld, normal, part };
+            }
+            return std::nullopt;
+        };
+        auto surface = trace(hitPosition);
+        if (!surface && within != nullptr && mPtr == MWBase::Environment::get().getWorld()->getPlayerPtr())
+        {
+            // The raised player shield has a gameplay volume in front of the body. Its first-person mesh
+            // uses the viewmodel pose and projection. Find a nearby point on the board after a confirmed block.
+            osg::ComputeBoundsVisitor bounds;
+            bounds.setTraversalMask(~static_cast<unsigned int>(Mask_Effect));
+            within->accept(bounds);
+            if (bounds.getBoundingBox().valid())
+            {
+                const osg::Vec3f center = bounds.getBoundingBox().center() * aboveToWorld;
+                const osg::Vec3f offset = hitPosition - center;
+                const osg::Vec3f across = offset - flight * (offset * flight);
+                for (float scale : { .65f, .3f, 0.f })
                 {
-                    dynamic_cast<RagdollRecovery*>(callback.get())->finish(static_cast<osg::MatrixTransform*>(node.get()));
-                    node->removeUpdateCallback(callback);
+                    surface = trace(center + across * scale);
+                    if (surface)
+                        break;
                 }
-                mRagdollRecoveryControllers.clear();mRagdollRecoveryProgress.reset();
             }
         }
+        return surface;
+    }
+
+    ProjectileAttachment Animation::attachStuckProjectile(VFS::Path::NormalizedView model, const ProjectileContact& contact,
+        const osg::Vec3f& direction, const ESM::RefId& item, osg::Node* within)
+    {
+        osg::Vec3f flight = direction;
+        if (flight.normalize() < 1e-4f)
+            return ProjectileAttachment::NoSurface;
+        // Deeper in flesh than in a shield board.
+        const float embed = within != nullptr ? 3.f : 6.f;
+        const osg::Vec3f tipPosition = contact.mPosition + flight * embed;
+
+        osg::Group* parent = nullptr;
+        osg::Matrixf parentToWorld;
+        std::string_view bone;
+        if (within != nullptr)
+        {
+            parent = within->asGroup();
+            const osg::NodePathList paths = within->getParentalNodePaths();
+            if (parent == nullptr || paths.empty())
+                return ProjectileAttachment::NoSurface;
+            parentToWorld = osg::computeLocalToWorld(paths.front());
+        }
+        else
+        {
+            // The bone nearest the tip, among those that move the body: not the root, which carries the walk,
+            // and not the attachment bones of weapons and shields.
+            std::set<const osg::Node*> aboveBody;
+            for (const osg::Node* up = mAccumRoot.get(); up != nullptr && up != mInsert.get();
+                 up = up->getNumParents() > 0 ? up->getParent(0) : nullptr)
+                aboveBody.insert(up);
+            float closest = std::numeric_limits<float>::max();
+            for (const auto& [name, node] : getNodeMap())
+            {
+                if (aboveBody.count(node.get()) != 0 || name.find("weapon") != std::string::npos
+                    || name.find("shield") != std::string::npos || name.find("arrow") != std::string::npos
+                    || name.find("quiver") != std::string::npos || name.find("camera") != std::string::npos)
+                    continue;
+                const osg::NodePathList paths = node->getParentalNodePaths();
+                if (paths.empty())
+                    continue;
+                const osg::Matrixf toWorld = osg::computeLocalToWorld(paths.front());
+                const float distance = (toWorld.getTrans() - tipPosition).length2();
+                if (distance < closest)
+                {
+                    closest = distance;
+                    parent = node.get();
+                    parentToWorld = toWorld;
+                    bone = name;
+                }
+            }
+            if (parent == nullptr)
+                return ProjectileAttachment::NoSurface;
+        }
+
+        return addStuckProjectile(model, tipPosition, flight, item, *parent, parentToWorld, bone);
+    }
+
+    static float projectileModelTip(osg::Node& projectile, bool backward)
+    {
+        osg::ComputeBoundsVisitor bounds;
+        projectile.accept(bounds);
+        const auto& box = bounds.getBoundingBox();
+        return box.valid() ? (backward ? box.yMin() : box.yMax()) : 0.f;
+    }
+
+    ProjectileAttachment Animation::addStuckProjectile(
+        VFS::Path::NormalizedView model, const osg::Vec3f& tipPosition,
+        const osg::Vec3f& flight, const ESM::RefId& item, osg::Group& parent, const osg::Matrixf& parentToWorld,
+        std::string_view bone)
+    {
+        constexpr float nearbyRadius = 10.f;
+        constexpr std::size_t maxNearby = 3;
+        std::size_t sameSurface = 0;
+        std::size_t nearby = 0;
+        for (const auto& stuck : mStuckProjectiles)
+        {
+            if (bone.empty() ? stuck.mParent.get() != &parent : stuck.mBone.empty())
+                continue;
+            osg::ref_ptr<osg::Group> anchor;
+            if (!stuck.mParent.lock(anchor) || !anchor->containsNode(stuck.mNode))
+                continue;
+            if (++sameSurface >= ESM::AnimationState::MaxStuckProjectiles)
+                return ProjectileAttachment::Crowded;
+
+            osg::Matrixf anchorToWorld = parentToWorld;
+            if (anchor != &parent)
+            {
+                const auto paths = anchor->getParentalNodePaths();
+                if (paths.empty())
+                    continue;
+                anchorToWorld = osg::computeLocalToWorld(paths.front());
+            }
+            const auto offset = stuck.mTipInParent * anchorToWorld - tipPosition;
+            if (offset.length2() < nearbyRadius * nearbyRadius && ++nearby >= maxNearby)
+                return ProjectileAttachment::Crowded;
+        }
+
+        osg::ref_ptr<osg::Node> projectile = mResourceSystem->getSceneManager()->getInstance(model);
+        const bool backward = projectileModelFacesBackward(model);
+        const float tip = projectileModelTip(*projectile, backward);
+        const osg::Vec3f modelForward = backward ? -flight : flight;
+
+        osg::Vec3f right = modelForward ^ osg::Z_AXIS;
+        if (right.normalize() < 1e-4f)
+            right = osg::X_AXIS;
+        const osg::Vec3f up = right ^ modelForward;
+        const osg::Matrixf rotation(right.x(), right.y(), right.z(), 0.f, modelForward.x(), modelForward.y(),
+            modelForward.z(), 0.f, up.x(), up.y(), up.z(), 0.f, 0.f, 0.f, 0.f, 1.f);
+        const osg::Matrixf projectileToWorld = rotation * osg::Matrixf::translate(tipPosition - modelForward * tip);
+
+        const osg::Matrixf local = projectileToWorld * osg::Matrixf::inverse(parentToWorld);
+        mountProjectile(*projectile, parent, local, item, bone, tip);
+        if (!bone.empty())
+            saveBodyProjectiles();
+        return ProjectileAttachment::Attached;
+    }
+
+    void Animation::saveBodyProjectiles() const
+    {
+        auto& saved = mPtr.getRefData().getAnimationState().mBodyProjectiles;
+        saved.clear();
+        for (const auto& stuck : mStuckProjectiles)
+        {
+            if (stuck.mBone.empty() || stuck.mItem.empty())
+                continue;
+            auto& entry = saved.emplace_back();
+            entry.mBone = stuck.mBone;
+            entry.mItem = stuck.mItem;
+            const osg::Matrixf matrix(stuck.mNode->getMatrix());
+            std::copy_n(matrix.ptr(), entry.mTransform.size(), entry.mTransform.begin());
+        }
+    }
+
+    void Animation::restoreBodyProjectiles()
+    {
+        const auto& saved = mPtr.getRefData().getAnimationState().mBodyProjectiles;
+        if (saved.empty() || !mPtr.getClass().isActor())
+            return;
+        const auto& nodes = getNodeMap();
+        for (const auto& entry : saved)
+            if (const auto bone = nodes.find(entry.mBone); bone != nodes.end())
+                restoreStuckProjectile(*bone->second, entry.mItem, osg::Matrixf(entry.mTransform.data()), entry.mBone);
+    }
+
+    void Animation::restoreStuckProjectile(osg::Group& parent, const ESM::RefId& item, const osg::Matrixf& transform,
+        std::string_view bone)
+    {
+        const auto* record = MWBase::Environment::get().getESMStore()->get<ESM::Weapon>().search(item);
+        if (!record || record->mModel.empty())
+            return;
+        try
+        {
+            const auto model = Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(record->mModel));
+            const auto projectile = mResourceSystem->getSceneManager()->getInstance(model);
+            mountProjectile(*projectile, parent, transform, item, bone,
+                projectileModelTip(*projectile, projectileModelFacesBackward(model)));
+        }
+        catch (const std::exception& error)
+        {
+            Log(Debug::Warning) << "Could not restore embedded projectile " << item << ": " << error.what();
+        }
+    }
+
+    void Animation::mountProjectile(osg::Node& projectile, osg::Group& parent, const osg::Matrixf& transform,
+        const ESM::RefId& item, std::string_view bone, float modelTip)
+    {
+        osg::ref_ptr<osg::MatrixTransform> attached = new osg::MatrixTransform(transform);
+        // A missile is visible without becoming a hit surface for another missile.
+        attached->setNodeMask(Mask_Effect);
+        attached->setName("Brutal Stuck Projectile");
+        attached->addChild(&projectile);
+        parent.addChild(attached);
+        mStuckProjectiles.push_back(
+            { &parent, std::move(attached), item, std::string(bone), osg::Vec3f(0.f, modelTip, 0.f) * transform });
+    }
+
+    float Animation::mapToOriginalGroupTime(std::string_view group, float time, bool relative) const
+    {
+        const auto state = mStates.find(group);
+        if (state == mStates.end() || !state->second.mSource || !state->second.mSource->mImportedBow)
+            return time;
+        const AnimSource* playing = state->second.mSource.get();
+        const auto key = std::make_pair(std::string(group), playing);
+        auto found = mGroupTimeMaps.find(key);
+        if (found == mGroupTimeMaps.end())
+        {
+            GroupTimeMap map;
+            const AnimSource* original = nullptr;
+            for (const auto& source : mAnimSources)
+                if (source->getTextKeys().hasGroupStart(group))
+                {
+                    original = source.get();
+                    break;
+                }
+            if (original != nullptr && original != playing)
+            {
+                const std::string prefix = std::string(group) + ": ";
+                std::map<std::string, float> originalTimes;
+                map.mOriginalStart = std::numeric_limits<float>::max();
+                for (const auto& [at, label] : original->getTextKeys())
+                    if (label.starts_with(prefix))
+                    {
+                        originalTimes.emplace(label, at);
+                        map.mOriginalStart = std::min(map.mOriginalStart, at);
+                    }
+                map.mPlayingStart = std::numeric_limits<float>::max();
+                const std::string fastPrefix = prefix + "shoot fast ";
+                for (const auto& [at, label] : playing->getTextKeys())
+                    if (label.starts_with(prefix))
+                    {
+                        map.mPlayingStart = std::min(map.mPlayingStart, at);
+                        const bool fastBow = label.starts_with(fastPrefix);
+                        const std::string equivalent = fastBow ? prefix + "shoot " + label.substr(fastPrefix.size())
+                                                               : label;
+                        if (const auto match = originalTimes.find(equivalent); match != originalTimes.end())
+                            (fastBow ? map.mFastBowTable : map.mTable).emplace_back(at, match->second);
+                    }
+                std::sort(map.mTable.begin(), map.mTable.end());
+                std::sort(map.mFastBowTable.begin(), map.mFastBowTable.end());
+            }
+            found = mGroupTimeMaps.emplace(key, std::move(map)).first;
+        }
+        const GroupTimeMap& map = found->second;
+        const float at = relative ? time + map.mPlayingStart : time;
+        const auto& table = !map.mFastBowTable.empty() && at >= map.mFastBowTable.front().first
+            ? map.mFastBowTable : map.mTable;
+        if (table.empty())
+            return time;
+        float mapped = table.back().second;
+        if (at <= table.front().first)
+            mapped = table.front().second;
+        else
+            for (std::size_t i = 1; i < table.size(); ++i)
+                if (at <= table[i].first)
+                {
+                    const auto& [a0, b0] = table[i - 1];
+                    const auto& [a1, b1] = table[i];
+                    const float u = a1 > a0 ? (at - a0) / (a1 - a0) : 1.f;
+                    mapped = b0 + (b1 - b0) * u;
+                    break;
+                }
+        return relative ? mapped - map.mOriginalStart : mapped;
+    }
+
+    std::optional<osg::Vec3f> Animation::intersectNode(
+        osg::Node* node, const osg::Vec3f& from, const osg::Vec3f& to) const
+    {
+        if (node == nullptr)
+            return std::nullopt;
+        const osg::NodePathList paths = node->getParentalNodePaths();
+        if (paths.empty())
+            return std::nullopt;
+        osg::NodePath path = paths.front();
+        path.pop_back();
+        const osg::Matrixf aboveToWorld = osg::computeLocalToWorld(path);
+        const osg::Matrixf worldToAbove = osg::Matrixf::inverse(aboveToWorld);
+        osg::ref_ptr<osgUtil::LineSegmentIntersector> intersector = new osgUtil::LineSegmentIntersector(
+            osgUtil::Intersector::MODEL, from * worldToAbove, to * worldToAbove);
+        intersector->setIntersectionLimit(osgUtil::LineSegmentIntersector::LIMIT_NEAREST);
+        osgUtil::IntersectionVisitor visitor(intersector);
+        // Missiles already stuck in it are not part of it.
+        visitor.setTraversalMask(~static_cast<unsigned int>(Mask_Effect));
+        node->accept(visitor);
+        if (!intersector->containsIntersections())
+            return std::nullopt;
+        return intersector->getFirstIntersection().getWorldIntersectPoint() * aboveToWorld;
+    }
+
+    void Animation::removeStuckProjectiles()
+    {
+        for (const StuckProjectile& stuck : mStuckProjectiles)
+            if (osg::ref_ptr<osg::Group> group; stuck.mParent.lock(group))
+                group->removeChild(stuck.mNode);
+        mStuckProjectiles.clear();
+    }
+
+    void Animation::syncStuckProjectiles()
+    {
+        // Gone with the part it was stuck in (an unequipped shield), or taken from the body.
+        std::map<ESM::RefId, int> shown;
+        bool bodyChanged = false;
+        for (auto it = mStuckProjectiles.rbegin(); it != mStuckProjectiles.rend();)
+        {
+            osg::ref_ptr<osg::Group> group;
+            bool keep = it->mParent.lock(group) && group->containsNode(it->mNode);
+            if (keep && !it->mBone.empty() && !it->mItem.empty())
+            {
+                const int carried = mPtr.getClass().getContainerStore(mPtr).count(it->mItem);
+                keep = ++shown[it->mItem] <= carried;
+            }
+            if (keep)
+            {
+                ++it;
+                continue;
+            }
+            if (group)
+                group->removeChild(it->mNode);
+            bodyChanged |= !it->mBone.empty();
+            it = std::make_reverse_iterator(mStuckProjectiles.erase(std::next(it).base()));
+        }
+        if (bodyChanged)
+            saveBodyProjectiles();
+    }
+
+    osg::Vec3f Animation::advanceAnimationStates(float duration)
+    {
         osg::Vec3f movement(0.f, 0.f, 0.f);
         AnimStateMap::iterator stateiter = mStates.begin();
         while (stateiter != mStates.end())
@@ -2490,11 +3395,8 @@ namespace MWRender
                     state.mPlaying = (state.getTime() < state.mStopTime);
                     timepassed = targetTime - state.getTime();
 
-                    while (textkey != textkeys.end() && textkey->first <= state.getTime())
-                    {
-                        handleTextKey(state, stateiter->first, textkey, textkeys);
-                        ++textkey;
-                    }
+                    if (!handleTextKeys(state, textkey))
+                        return movement;
                 }
                 if (state.shouldLoop())
                 {
@@ -2503,11 +3405,8 @@ namespace MWRender
                     state.mPlaying = true;
 
                     textkey = textkeys.lowerBound(state.getTime());
-                    while (textkey != textkeys.end() && textkey->first <= state.getTime())
-                    {
-                        handleTextKey(state, stateiter->first, textkey, textkeys);
-                        ++textkey;
-                    }
+                    if (!handleTextKeys(state, textkey))
+                        return movement;
 
                     if (state.getTime() >= state.mLoopStopTime)
                         break;
@@ -2527,44 +3426,44 @@ namespace MWRender
             else
                 ++stateiter;
         }
+        return movement;
+    }
 
+    osg::Vec3f Animation::runAnimation(float duration)
+    {
+        if (!mStuckProjectiles.empty())
+        {
+            mStuckProjectileCheck += duration;
+            if (mStuckProjectileCheck >= 0.25f)
+            {
+                mStuckProjectileCheck = 0.f;
+                syncStuckProjectiles();
+            }
+        }
+        if (mRagdollRecoveryProgress)
+        {
+            *mRagdollRecoveryProgress=std::min(1.f,*mRagdollRecoveryProgress+duration/mRagdollRecoveryDuration);
+            if (*mRagdollRecoveryProgress>=1.f)
+            {
+                for (const auto& [node,callback]:mRagdollRecoveryControllers)
+                {
+                    dynamic_cast<RagdollRecovery*>(callback.get())->finish(static_cast<osg::MatrixTransform*>(node.get()));
+                    node->removeUpdateCallback(callback);
+                }
+                mRagdollRecoveryControllers.clear();mRagdollRecoveryProgress.reset();
+                mRagdollRecoveryExtensionBudget = 0.f;
+                // Seed normal pose history with the completed get-up before
+                // its next transition asks for a blend from that state.
+                resetActiveGroups();
+                setActive(mRequestedActive);
+            }
+        }
+        osg::Vec3f movement = advanceAnimationStates(duration);
         updateEffects();
 
-        const float epsilon = 0.001f;
-        float yawOffset = 0;
-        if (mRootController)
-        {
-            bool enable = std::abs(mLegsYawRadians) > epsilon || std::abs(mBodyPitchRadians) > epsilon;
-            mRootController->setEnabled(enable);
-            if (enable)
-            {
-                osg::Quat legYaw = osg::Quat(mLegsYawRadians, osg::Vec3f(0, 0, 1));
-                mRootController->setRotate(legYaw * osg::Quat(mBodyPitchRadians, osg::Vec3f(1, 0, 0)));
-                yawOffset = mLegsYawRadians;
-                // When yawing the root, also update the accumulated movement.
-                movement = legYaw * movement;
-            }
-        }
-        if (mSpineController)
-        {
-            float yaw = mUpperBodyYawRadians - yawOffset;
-            bool enable = std::abs(yaw) > epsilon;
-            mSpineController->setEnabled(enable);
-            if (enable)
-            {
-                mSpineController->setRotate(osg::Quat(yaw, osg::Vec3f(0, 0, 1)));
-                yawOffset = mUpperBodyYawRadians;
-            }
-        }
-        if (mHeadController)
-        {
-            float yaw = mHeadYawRadians - yawOffset;
-            bool enable = (std::abs(mHeadPitchRadians) > epsilon || std::abs(yaw) > epsilon);
-            mHeadController->setEnabled(enable);
-            if (enable)
-                mHeadController->setRotate(
-                    osg::Quat(mHeadPitchRadians, osg::Vec3f(1, 0, 0)) * osg::Quat(yaw, osg::Vec3f(0, 0, 1)));
-        }
+        updateRotationControllers();
+        if (mRootController && (std::abs(mLegsYawRadians) > .001f || std::abs(mBodyPitchRadians) > .001f))
+            movement = osg::Quat(mLegsYawRadians, osg::Vec3f(0, 0, 1)) * movement;
 
         return movement;
     }
@@ -2669,6 +3568,7 @@ namespace MWRender
         // A rebuilt skeleton must not retain snapshots of detached nodes.
         // World resumes ownership if the actor still has an active ragdoll.
         endRagdollPose();
+        removeStuckProjectiles();
         osg::ref_ptr<osg::StateSet> previousStateset;
         if (mObjectRoot)
         {
@@ -2689,6 +3589,8 @@ namespace MWRender
         // every node, so cached blends must not keep the detached rig alive.
         mAnimBlendControllers.clear();
         mBoneAnimBlendControllers.clear();
+        mNpcRootBindRotation.reset();
+        mUnkeyedNpcRoot = nullptr;
         mAccumRoot = nullptr;
         mAccumCtrl = nullptr;
 
@@ -2766,6 +3668,9 @@ namespace MWRender
         // osgAnimation formats with skeletons should have their nodemap be bone instances
         // FIXME: better way to detect osgAnimation here instead of relying on extension?
         mRequiresBoneMap = mSkeleton != nullptr && !Misc::StringUtils::ciEndsWith(model, ".nif");
+        if (const auto root = getNodeMap().find("bip01"); root != getNodeMap().end())
+            if (const auto* nif = dynamic_cast<const NifOsg::MatrixTransform*>(root->second.get()))
+                mNpcRootBindRotation = nif->mRotationScale;
 
         if (previousStateset)
             mObjectRoot->setStateSet(previousStateset);
@@ -2787,6 +3692,7 @@ namespace MWRender
         // objects and creatures; NpcAnimation opts in for both NPCs and the player.
         if (enableJiggleBones)
             attachJiggleBoneControllers();
+        restoreBodyProjectiles();
     }
 
     void Animation::attachJiggleBoneControllers()
@@ -3016,6 +3922,45 @@ namespace MWRender
         params.mLoop = loop;
         params.mEffectId = effectId;
         params.mBoneName = bonename;
+        params.mBaseOffset = trans->getPosition();
+        if (bonename.empty() && mPtr.getClass().isActor())
+        {
+            const NodeMap& nodes = getNodeMap();
+            osg::Node* trackBone = nullptr;
+            for (const char* candidate : { "bip01 spine1", "bip01 spine", "bip01 pelvis" })
+            {
+                if (auto found = nodes.find(candidate); found != nodes.end())
+                {
+                    trackBone = found->second.get();
+                    break;
+                }
+            }
+            if (trackBone)
+            {
+                params.mInsertRoot = mInsert;
+                params.mRagdollTrackBone = trackBone;
+                params.mRagdollActive = mRagdollActive;
+                params.mTrackRagdollTorso = true;
+                if (!mRagdollPose)
+                {
+                    if (auto standing = computeNodePosInAncestor(trackBone, mInsert.get()))
+                        params.mStandingTrackLocal = *standing;
+                    else
+                        params.mTrackRagdollTorso = false;
+                }
+                else
+                {
+                    const float halfZ = std::max(25.f, MWBase::Environment::get().getWorld()->getHalfExtents(mPtr).z());
+                    params.mStandingTrackLocal = osg::Vec3f(0.f, 0.f, halfZ * 1.25f);
+                    if (auto current = computeNodePosInAncestor(trackBone, mInsert.get()))
+                    {
+                        osg::Vec3f offset = *current - params.mStandingTrackLocal;
+                        offset.z() = std::clamp(offset.z(), -50.f, 80.f);
+                        trans->setPosition(params.mBaseOffset + offset);
+                    }
+                }
+            }
+        }
         params.mAnimTime = std::make_shared<EffectAnimationTime>();
         trans->addUpdateCallback(new UpdateVfxCallback(params));
 
@@ -3031,7 +3976,7 @@ namespace MWRender
 
     void Animation::removeEffect(std::string_view effectId)
     {
-        RemoveCallbackVisitor visitor(effectId);
+        RemoveCallbackVisitor visitor(effectId, mRagdollPose);
         mInsert->accept(visitor);
         visitor.remove();
         mHasMagicEffects = visitor.mHasMagicEffects;
@@ -3169,11 +4114,50 @@ namespace MWRender
         }
     }
 
+    void Animation::updateRotationControllers()
+    {
+        const float epsilon = 0.001f;
+        float yawOffset = 0;
+        if (mRootController)
+        {
+            bool enable = std::abs(mLegsYawRadians) > epsilon || std::abs(mBodyPitchRadians) > epsilon;
+            mRootController->setEnabled(enable);
+            if (enable)
+            {
+                osg::Quat legYaw = osg::Quat(mLegsYawRadians, osg::Vec3f(0, 0, 1));
+                mRootController->setRotate(legYaw * osg::Quat(mBodyPitchRadians, osg::Vec3f(1, 0, 0)));
+                yawOffset = mLegsYawRadians;
+            }
+        }
+        if (mSpineController)
+        {
+            float yaw = mUpperBodyYawRadians - yawOffset;
+            bool enable = std::abs(yaw) > epsilon;
+            mSpineController->setEnabled(enable);
+            if (enable)
+            {
+                mSpineController->setRotate(osg::Quat(yaw, osg::Vec3f(0, 0, 1)));
+                yawOffset = mUpperBodyYawRadians;
+            }
+        }
+        if (mHeadController)
+        {
+            float yaw = mHeadYawRadians - yawOffset;
+            bool enable = (std::abs(mHeadPitchRadians) > epsilon || std::abs(yaw) > epsilon);
+            mHeadController->setEnabled(enable);
+            if (enable)
+                mHeadController->setRotate(
+                    osg::Quat(mHeadPitchRadians, osg::Vec3f(1, 0, 0)) * osg::Quat(yaw, osg::Vec3f(0, 0, 1)));
+        }
+    }
+
     void Animation::addControllers()
     {
         mHeadController = addRotateController("bip01 head");
         mSpineController = addRotateController("bip01 spine1");
         mRootController = addRotateController("bip01");
+        if (!mPtr.isEmpty() && mPtr != MWBase::Environment::get().getWorld()->getPlayerPtr() && mPtr.getClass().isNpc())
+            updateRotationControllers();
     }
 
     osg::ref_ptr<RotateController> Animation::addRotateController(std::string_view bone)
@@ -3199,7 +4183,17 @@ namespace MWRender
         // Without KeyframeController the orientation will not be reseted each frame, so
         // RotateController shouldn't be used for such nodes.
         if (!foundKeyframeCtrl)
-            return nullptr;
+        {
+            auto* nif = dynamic_cast<NifOsg::MatrixTransform*>(node);
+            if (bone != "bip01" || !nif || !mNpcRootBindRotation || !usesNpcCombatPoseHistory())
+                return nullptr;
+            if (!mUnkeyedNpcRoot)
+                mUnkeyedNpcRoot = new UnkeyedNpcRoot(*mNpcRootBindRotation, nif->mRotationScale);
+            node->addUpdateCallback(mUnkeyedNpcRoot);
+            mActiveControllers.emplace_back(node, mUnkeyedNpcRoot);
+        }
+        else if (bone == "bip01")
+            mUnkeyedNpcRoot = nullptr;
 
         osg::ref_ptr<RotateController> controller(new RotateController(mObjectRoot.get()));
         node->addUpdateCallback(controller);
@@ -3319,7 +4313,8 @@ namespace MWRender
             setObjectRoot(released ? released->mModel : model, false, false, false);
             if (released)
             {
-                auto snapshot = restoreReleasedEquipment(*mObjectRoot, *released);
+                auto snapshot = restoreReleasedEquipment(
+                    *mObjectRoot, *released, allowLight && ptr.getType() == ESM::Light::sRecordId);
                 mInsert->removeChild(mObjectRoot);
                 mObjectRoot = std::move(snapshot);
                 mSkeleton = nullptr;

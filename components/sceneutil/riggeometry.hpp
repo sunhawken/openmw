@@ -11,14 +11,22 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <array>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
+#include <string_view>
 
 namespace SceneUtil
 {
     class Skeleton;
     class Bone;
+
+    // Evaluates Transform nodes along path regardless of NodeMask, so hidden
+    // original body-part roots (such as Better Bodies' offset Chest/Groin/Neck
+    // nodes) still contribute their exact transform during CPU skin snapshots.
+    osg::Matrix computeLocalToWorldUnmasked(const osg::NodePath& path, bool ignoreCameras = true);
 
     // TODO: This class has a lot of issues.
     // - We require too many workarounds to ensure safety.
@@ -68,15 +76,31 @@ namespace SceneUtil
         void clearBonePoseOverrides();
         std::vector<std::string> getInfluencingBoneNames() const;
         std::vector<unsigned short> getVerticesInfluencedBy(std::string_view bone) const;
+        void accumulateBoneWeights(std::string_view bone, std::vector<float>& weights) const;
 
         // Distal extent in the named bone's bind coordinates, for matching a garment cuff.
         std::optional<float> getBoneLocalMaxX(std::string_view bone) const;
+
+        struct DominantVertex
+        {
+            std::string mBoneName;
+            osg::Vec3f mPosition;
+            float mWeight = 0.f;
+        };
+
+        // Evaluate skinned vertex positions at the supplied bone pose (typically template bind pose)
+        // and assign each vertex to its highest-weight influencing bone.
+        std::vector<DominantVertex> collectDominantBoneVertices(const osg::NodePath& path,
+            const std::function<std::optional<osg::Matrixf>(std::string_view)>& boneWorld) const;
 
         // Per-instance sleeve fitting, for a loose garment worn by the first-person arms: pull
         // vertices toward the length of each named bone (its local X axis) by that bone's factor.
         void slimAroundBones(const std::map<std::string, float, std::less<>>& factors);
         // Drop the triangles wholly owned by these bones, for a body whose arms another model draws.
         void removeTrianglesOfBones(const std::vector<std::string>& bones);
+        // First-person arm instance: keep triangles owned by these bones and
+        // normalize their retained weights, so torso tracks cannot stretch a sleeve.
+        void retainTrianglesOfBones(const std::vector<std::string>& bones);
 
         void setBoneInfo(std::vector<BoneInfo>&& bones);
         // Convert influences in bone and weight list per vertex format
@@ -159,6 +183,15 @@ namespace SceneUtil
         osg::ref_ptr<osg::Geometry> mSourceGeometry;
         // Copy construction deliberately starts with no instance decals.
         osg::ref_ptr<SurfaceDecals> mSurfaceDecals;
+        struct SkinPose
+        {
+            std::vector<osg::Matrixf> bones;
+            osg::Matrixf transform;
+            std::array<unsigned int, 3> sourceVersions;
+
+            bool matches(const SkinPose& previous) const;
+        };
+        std::unique_ptr<std::array<std::optional<SkinPose>, 2>> mSkinPoses;
         osg::ref_ptr<const osg::Vec4Array> mSourceTangents;
         Skeleton* mSkeleton{ nullptr };
 

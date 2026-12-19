@@ -2,10 +2,15 @@
 #define GAME_MWMECHANICS_AICOMBAT_H
 
 #include "aitemporarybase.hpp"
+#include "brutalcounter.hpp"
+#include "brutalmissileguard.hpp"
+
+#include <vector>
 #include "aitimer.hpp"
 #include "movement.hpp"
 #include "typedaipackage.hpp"
 
+#include "../mwbase/luamanager.hpp"
 #include "../mwworld/cellstore.hpp" // for Doors
 
 #include <components/esm3/loadpgrd.hpp>
@@ -58,22 +63,99 @@ namespace MWMechanics
         bool mUseCustomDestination;
         osg::Vec3f mCustomDestination;
 
+        // Health at the last AI decision catches damage outside the native hit handler.
+        float mBrutalLastHealth = -1.f;
+        bool mBrutalFleeing = false;
+
+        // Dark Messiah's ACT_GRAB_WEAPON (AiCombat::updateBrutalPickup): the loose item this NPC goes
+        // for, whether it is a shield, the crouch, the item's last position and how long it lay
+        // still, the time spent going to it, the next search and the items it gave up.
+        ESM::RefNum mBrutalPickupItem;
+        bool mBrutalPickupShield = false;
+        bool mBrutalPickupCrouching = false;
+        osg::Vec3f mBrutalPickupLastPos;
+        float mBrutalPickupStill = 0.f;
+        float mBrutalPickupTime = 0.f;
+        float mBrutalPickupScan = 0.f;
+        float mBrutalPickupPriorityScan = 0.f;
+        bool mBrutalPickupPreferAction = false;
+        osg::Vec3f mBrutalPickupActorLast; // the NPC's position in the direct approach
+        float mBrutalPickupStall = 0.f; // seconds the direct approach has not advanced
+        struct PickupRejection
+        {
+            ESM::RefNum item;
+            osg::Vec3f position;
+            double retryAt;
+        };
+        std::vector<PickupRejection> mBrutalPickupRejected;
+
         // Dark Messiah guard pacing (npc_guard.qct, mm_game_settings.txt).
         bool mDmBerserk = false;
         float mDmRhythmTimer = 0.f;
         float mDmTargetPassive = 0.f;
         float mDmDodgeCooldown = 0.f;
         float mDmPreventiveTimer = 0.f;
-        void updateDarkMessiah(float duration, const MWWorld::Ptr& target);
+        float mDmTargetGuardTime = 0.f;
+        float mDmChargedHold = 0.f;
+        float mDmBlockAttackCooldown = 0.f;
+        float mDmGuardBreakerCooldown = 0.f;
+        float mDmMeleeKickCooldown = 0.f;
+        float mDmKickDodgeCooldown = 0.f;
+        float mDmChargeInterruptCooldown = 0.f;
+        float mDmExternalSpecialCooldown = 0.f;
+        bool mDmClosingForGuardBreak = false;
+        bool mDmImmediateAttack = false;
+        float mDmTargetAttackHoldTime = 0.f;
+        float mDmChargeReactThreshold = 0.f;
+        int mDmLastMove = 0; // 1=chop, 2=slash, 3=thrust, 4=right, 5=fast, 6=bash, 7=kick, 8=block_attack
+        int mDmGuardBlocksAtStart = 0;
+        int mDmGuardBlocksChecked = 0;
+        bool mDmGuardPauseRolled = false;
+        int mDmGuardCounterBlocks = 2;
+        double mDmGuardDamageCheckedAt = -1e9;
+        bool mDmSawEarlyCharge = false;
+        bool mDmRecoveryAttack = false;
+        bool mDmSawTargetAttack = false;
+        bool mDmSawTargetKick = false;
+        bool mDmWatchingFlank = false;
+        bool mDmSawTargetCharge = false;
+        bool mDmChargeGuard = false;
+        bool mDmBackstep = false; // owns the timed melee retreat, not a ranged actor's backing up
+        BrutalCounter::State mDmCounter;
+        MWWorld::SafePtr mDmCounterTarget;
+        MWWorld::SafePtr mDmPressureTarget;
+        BrutalMissileGuard::State mDmMissile;
+        bool mDmMissileGuard = false;
+        bool mDmMissileAimed = false;
+        void publishCounterState(const MWWorld::Ptr& actor) const;
+        // Pursuit is independent of attack readiness: a withdrawing target may need
+        // following through the whole authored swing, even while already in reach.
+        bool mDmPursuing = false;
+        bool mDmTargetWithdrawing = false;
+        bool mDmHaveTargetPosition = false;
+        osg::Vec3f mDmPreviousTargetPosition;
+        osg::Vec3f mDmPreviousActorPosition;
+        float mDmTargetAwaySpeed = 0.f;
+        float mDmTargetSpeed = 0.f;
+        float mDmActorTowardSpeed = 0.f;
+        float mDmStrikeRange = 0.f;
+        float mDmTimeToHit = 0.f;
+        // Spreading around a shared target: the side to drift (-1 left, 1 right, 0 none),
+        // its next re-evaluation, and whether the strafe currently owns mMovement.
+        float mBrutalSpreadSide = 0.f;
+        float mBrutalSpreadTimer = 0.f;
+        bool mBrutalSpreading = false;
+        void updateDarkMessiah(float duration, const MWWorld::Ptr& actor, const MWWorld::Ptr& target,
+            CharacterController& characterController, bool externalMelee = false);
 
         AiCombatStorage();
 
         void startCombatMove(bool isDistantCombat, float distToTarget, float rangeAttack, const MWWorld::Ptr& actor,
-            const MWWorld::Ptr& target);
+            const MWWorld::Ptr& target, const CharacterController& characterController);
         void updateCombatMove(float duration);
         void stopCombatMove();
-        void startAttackIfReady(const MWWorld::Ptr& actor, CharacterController& characterController,
-            const ESM::Weapon* weapon, bool distantCombat, bool canShout);
+        void startAttackIfReady(const MWWorld::Ptr& actor, const MWWorld::Ptr& target,
+            CharacterController& characterController, const ESM::Weapon* weapon, bool distantCombat, bool canShout);
         void updateAttack(const MWWorld::Ptr& actor, CharacterController& characterController);
         void stopAttack();
 
@@ -93,9 +175,18 @@ namespace MWMechanics
         explicit AiCombat(const ESM::AiSequence::AiCombat* combat);
 
         void init();
+        static void clearBrutalPickupClaims();
 
         bool execute(const MWWorld::Ptr& actor, CharacterController& characterController, AiState& state,
             float duration) override;
+
+        /// Run Brutal Morrowind's tactical combat overlay (pickup, bow kick, active guard,
+        /// reactive dodges/counters, and 1H special attack interception) when an external Lua AI
+        /// (e.g. Mercy: CAO) owns locomotion and attack pacing via enableAI(false).
+        /// Returns the control lock level: 0 none, 1 block attack (missile guard),
+        /// 2 guard melee lock (block attack + move), 3 full lock (pickup/action/bow kick/paired anim).
+        int executeBrutalExternalAI(const MWWorld::Ptr& actor, CharacterController& characterController,
+            AiState& state, float duration, const MWBase::LuaManager::ActorControls& luaControls);
 
         static constexpr AiPackageTypeId getTypeId() { return AiPackageTypeId::Combat; }
 
@@ -116,6 +207,18 @@ namespace MWMechanics
             CharacterController& characterController);
 
         void updateLOS(const MWWorld::Ptr& actor, const MWWorld::Ptr& target, float duration, AiCombatStorage& storage);
+
+        void updateBrutalPursuit(
+            const MWWorld::Ptr& actor, const MWWorld::Ptr& target, AiCombatStorage& storage, float duration);
+
+        /// An NPC without a weapon goes for one lying nearby, then for a shield right beside it.
+        /// Returns true while this owns the actor's movement and actions.
+        void updateBrutalSpread(const MWWorld::Ptr& actor, const MWWorld::Ptr& target, AiCombatStorage& storage,
+            float duration);
+        bool updateBrutalPickup(const MWWorld::Ptr& actor, const MWWorld::Ptr& target,
+            CharacterController& characterController, AiCombatStorage& storage, float duration,
+            bool externalAI = false);
+        void cancelBrutalPickup(const MWWorld::Ptr& actor, AiCombatStorage& storage);
 
         void updateFleeing(const MWWorld::Ptr& actor, const MWWorld::Ptr& target, float duration,
             MWWorld::MovementDirectionFlags supportedMovementDirections, AiCombatStorage& storage);

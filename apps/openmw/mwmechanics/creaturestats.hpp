@@ -12,6 +12,9 @@
 #include "activespells.hpp"
 #include "aisequence.hpp"
 #include "aisetting.hpp"
+#include "brutalstamina.hpp"
+#include "brutalhitreaction.hpp"
+#include "brutalnpccombat.hpp"
 #include "drawstate.hpp"
 #include "magiceffects.hpp"
 #include "spells.hpp"
@@ -101,6 +104,7 @@ namespace MWMechanics
         signed char mDeathAnimation = -1;
 
         bool mTeleported = false;
+        void resetBrutalCombatState();
 
     public:
         CreatureStats();
@@ -108,7 +112,7 @@ namespace MWMechanics
         struct PowerStrike
         {
             std::string token;
-            MWWorld::Ptr weapon;
+            MWWorld::SafePtr weapon;
             float multiplier = 1.f;
             float minimumStrength = 0.8f;
         };
@@ -116,9 +120,22 @@ namespace MWMechanics
         std::string mLastConsumedPowerStrikeToken;
         // Transient Lua presentation state: defer automatic arrest while adrenaline is visible.
         bool mBrutalAdrenalineEffectActive = false;
+        // Transient: this guard left an arrest to fight an adrenaline-charged player who was
+        // already fighting; it returns to the arrest when the player's adrenaline fades.
+        bool mBrutalAdrenalineArrestCombat = false;
+        // Transient: cumulative actual HP restored on the player by active RestoreHealth
+        // effects (spells, potions, scrolls, cast-when-used enchantments), excluding passive
+        // equipment regen, abilities, and AbsorbHealth lifesteal.
+        double mBrutalActiveHealed = 0.0;
+        // Transient: player is actively winding up / delivering a weapon strike or special move,
+        // or performing a combat action (attack, block/parry, kick, slide, clinch).
+        bool mBrutalStrikeCommitted = false;
+        bool mBrutalCombatAction = false;
+        bool mBrutalCarryingObject = false; // Player is gripping/throwing a physics world object.
         bool mBrutalBlockRequested = false; // Player is holding the block control (Lua).
         bool mBrutalBlockRaised = false; // Controller-owned: the shield is up this frame.
         bool mBrutalBlockImpact = false; // A blow landed on the raised shield; consumed by the controller.
+        bool mBrutalPerfectShieldBlock = false; // The last shield block met the blow inside the parry window.
         bool mBrutalParry = false; // Controller-owned: the raised guard is a weapon parry (no shield).
         double mBrutalBlockRaisedAt = -1.0; // Simulation time the current guard started rising.
         double mBrutalBlockLoweredAt = -1e9; // Simulation time the previous guard ended.
@@ -127,6 +144,8 @@ namespace MWMechanics
         bool mBrutalFastStrike = false; // The current native melee hit is a chain click: no finisher, less adrenaline.
         float mBrutalComboMultiplier = 1.f; // Damage ratio of the combo strike being delivered.
         bool mBrutalShieldRush = false; // Snapshot onHit before leaving the rush hit key.
+        bool mBrutalRushStrike = false; // Transient snapshot during brutal_rush melee hit resolution.
+        bool mBrutalFallStrike = false; // Transient snapshot during brutal_fallattack melee hit resolution.
         bool mBrutalSlashRight = false; // Latched source _R direction of the ordinary player slash.
         bool mBrutalSlideAttack = false; // This hand slash began during a slide; retained through its hit/end.
         bool mBrutalSlideRequested = false;
@@ -134,6 +153,10 @@ namespace MWMechanics
         bool mBrutalSlideLow = false; // Keep the low hull through the exit animation.
         bool mBrutalSlideBlocked = false; // Physics cannot safely restore the standing hull.
         bool mBrutalSlideDownhill = false; // Last accepted physics step: supported downhill travel.
+        bool mBrutalSlideImpactStop = false; // Ordinary NPC trip stops the active glide into rising exit.
+        float mBrutalSlideEntryMultiplier = 1.15f; // Initial speed scale on slide entry (< 1 when started low on stamina).
+        float mBrutalSlideBrakeScale = 1.f; // Horizontal velocity retention consumed on the next physics step.
+        float mBrutalRushJumpSpeedCap = -1.f; // One-shot horizontal speed cap consumed on the next physics step after rush jump-cancel.
         osg::Vec3f mBrutalSlideGroundNormal;
         osg::Vec3f mBrutalSlideGroundPoint; // Contact plane for the separate visual body; not a movement target.
         int mBrutalSlidePhase = 0; // 0 idle, 1 entering, 2 sliding, 3 rising.
@@ -143,13 +166,21 @@ namespace MWMechanics
         int mBrutalClinchRequiredClicks = 3;
         float mBrutalClinchDuration = 1.4333333f;
         float mBrutalClinchDistance = 81.07684f;
+        float mBrutalClinchCooldownPerTarget = 0.f;
+        float mBrutalClinchGlobalCooldown = 0.f;
+        float mBrutalClinchEntryGrace = 0.f;
+        float mBrutalClinchMinStamina = 0.f;
+        float mBrutalClinchStaminaCost = 0.f;
+        bool mBrutalClinchScaleClicks = false;
+        bool mBrutalClinchScaleLossDamage = false;
+        double mBrutalClinchCooldownUntil = -1e9;
         bool mBrutalClinchActive = false;
         bool mBrutalClinchInterrupted = false;
         bool mBrutalClinchApplyingLossDamage = false; // Scoped native hit; never exposed to Lua.
         std::string mBrutalClinchInterruptReason;
         bool mBrutalClinchReleaseUse = false;
         float mBrutalClinchBlendOut = 0.f;
-        MWWorld::Ptr mBrutalClinchOpponent;
+        MWWorld::SafePtr mBrutalClinchOpponent;
         uint64_t mBrutalClinchId = 0;
         int mBrutalClinchPhase = 0; // 0 idle, 1 aligning, 2 contest, 3 win, 4 lose.
         int mBrutalClinchClicks = 0;
@@ -161,8 +192,82 @@ namespace MWMechanics
         std::string mBrutalClinchLastReason;
         osg::Vec3f mBrutalClinchVelocity; // World-space collision-resolved alignment only.
         bool mBrutalParried = false; // NPC: the player timed a parry of this actor's blow; recoil next update.
+        bool mBrutalGuardBreakRecoil = false; // Short NPC guard break, separate from a timed parry punish.
+        bool mBrutalInterruptMelee = false; // Authenticated NPC kick/bash contact, consumed by the player controller.
+        std::uint64_t mBrutalKickAttempt = 0;
+        // A wounded NPC knocked down by a blow (WoundedFallChance): the push, applied next update.
+        osg::Vec3f mBrutalWoundedFall;
+        MWWorld::SafePtr mBrutalWoundedFallAttacker;
+        double mBrutalFleeUntil = 0.0;
+        // The player's lethal blow, consumed by the physical death handoff.
+        osg::Vec3f mBrutalPlayerDeathPush;
+        // Transient on-strike magic lethal handoff: holds instant enchantment kills
+        // for one tick so the matching HitAction owns ragdoll impulse & dismemberment.
+        bool mBrutalDeferOnStrikeLethal = false;
+        bool mBrutalDeferredOnStrikeKill = false;
+        int mBrutalDeferredOnStrikeTicks = 0;
+        float mBrutalDeferredOnStrikeHealth = 0.f;
+        MWWorld::SafePtr mBrutalDeferredOnStrikeAttacker;
+        // Transient kill attribution flags scoped around HitAction::onHit so
+        // MechanicsManager::actorKilled knows whether a lethal hit was powered or a ground finisher.
+        bool mBrutalKillFromPowered = false;
+        bool mBrutalKillFromGroundFinisher = false;
+        // Transient adaptive defence: pressure is observed from actual fast contacts,
+        // not the player's input; none of these decisions survives a saved game.
+        int mBrutalFastPressure = 0;
+        double mBrutalLastFastPressureAt = -1e9;
+        int mBrutalHeavyPressure = 0;
+        double mBrutalLastHeavyPressureAt = -1e9;
+        double mBrutalLastHeavyGuardHitAt = -1e9;
+        double mBrutalGuardReactAt = 0.0;
+        bool mBrutalNpcGuardRequested = false;
+        bool mBrutalMissileAimed = false;
+        bool mBrutalMissileGuard = false;
+        double mBrutalMissileReadyAt = 0.;
+        double mBrutalGuardUntil = 0.0;
+        double mBrutalGuardCooldownUntil = 0.0;
+        double mBrutalGuardBrokenUntil = 0.0;
+        bool mBrutalGuardBreakingAttack = false; // Latched when the NPC chooses its next attack.
+        int mBrutalGuardBlocks = 0;
+        // Dark Messiah NPC Stage 1 adaptive combat counters (transient runtime state).
+        int mBrutalKicksTaken = 0;
+        double mBrutalLastKickTakenAt = -1e9;
+        int mBrutalBlockedByTarget = 0;
+        double mBrutalLastBlockedByTargetAt = -1e9;
+        bool mBrutalBlockAttackBracing = false; // Active shield brace window inside brutal_npc_block_attack.
+        BrutalStamina::State mBrutalStamina;
+        BrutalHitReaction::State mBrutalHitReaction;
+        BrutalNpcCombat::State mBrutalNpcCombat;
+        int mBrutalCounterPhase = 0;
+        unsigned mBrutalCounterRequests = 0;
+        unsigned mBrutalCounterStarts = 0;
+        unsigned mBrutalCounterCancellations = 0;
+        float mBrutalTargetPassive = 0.f;
+        // ACT_GRAB_WEAPON, transient and observed by the audit: 0 none, 1 going to the item,
+        // 2 crouching for it; the record of the item and the count of items taken.
+        int mBrutalPickupPhase = 0;
+        ESM::RefId mBrutalPickupTarget;
+        int mBrutalPickups = 0;
+        bool mBrutalPickupTable = false; // the last pickup reached to a table rather than the floor
+        // Dual-dagger stealth backstab, transient runtime state:
+        // phase 0 none, 1 entering, 2 ready, 3 canceling, 4 executing.
+        int mBrutalBackstabPhase = 0;
+        MWWorld::SafePtr mBrutalBackstabTarget; // Player's target, or victim's attacker during execution.
+        bool mBrutalBackstabVictim = false; // NPC is locked in synchronized brutal_backstabbed clip.
+        bool mBrutalGroundFinisherVictim = false; // Retains the prone pose until death or finisher cleanup.
+        bool mBrutalRushing = false; // Source rush surface friction, transient after its first movement event.
+        bool mBrutalSilentBackstab = false; // Suppresses vanilla cry & telepathic unseen murder crime.
+        int mBrutalDeferredDeathVoiceTicks = 0; // Brief wait before playing death "hit" voice so decapitation cuts cleanly to silence.
+        float mBrutalBackstabEyeLift = 0.f; // Shared first-person eye and arm offset during the paired pose.
+        float mBrutalBackstabLastDamage = 0.f;
+        int mBrutalBackstabKills = 0;
+        int mBrutalAttackKind = 1; // Transient observed stroke: 0 chop, 1 slash, 2 thrust.
         // Kinetic player gait chosen by Lua (0 = Morrowind run stance, 1 walk, 2 run, 3 sprint).
         int mBrutalGait = 0;
+        // Transient external-AI control arbitration: 0 none, 1 block attack (missile guard),
+        // 2 guard melee lock (block attack + move), 3 full lock (pickup, action, bow kick, paired anim).
+        int mBrutalExternalControlLock = 0;
+        bool mBrutalFullBodyRecovery = false;
 
 
         DrawState getDrawState() const;

@@ -10,6 +10,11 @@ namespace Version
         return "@OPENMW_VERSION@";
     }
 
+    std::string_view getBrutalVersion()
+    {
+        return "@BRUTAL_VERSION_DISPLAY@";
+    }
+
     std::string_view getCommitHash()
     {
         return "@OPENMW_VERSION_COMMITHASH@";
@@ -32,8 +37,11 @@ namespace Version
 
     std::string getOpenmwVersionDescription()
     {
-        std::string str = "OpenMW version ";
+        std::string str = "Brutal Morrowind ";
+        str += getBrutalVersion();
+        str += " (OpenMW ";
         str += getVersion();
+        str += ")";
         if (!getCommitHash().empty())
         {
             str += "\nRevision: ";

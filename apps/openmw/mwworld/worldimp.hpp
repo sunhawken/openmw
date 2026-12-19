@@ -1,8 +1,11 @@
 #ifndef GAME_MWWORLD_WORLDIMP_H
 #define GAME_MWWORLD_WORLDIMP_H
 #include <map>
+#include <optional>
 
+#include <osg/Node>
 #include <osg/Timer>
+#include <osg/observer_ptr>
 #include <osg/ref_ptr>
 
 #include <components/debug/debuglog.hpp>
@@ -87,6 +90,8 @@ namespace MWWorld
     class World final : public MWBase::World
     {
     private:
+        bool releaseNpcEquipment(
+            const Ptr& ptr, bool afterKnockdown, const osg::Vec3f* disarmVelocity, int disarmSlot = -1);
         Resource::ResourceSystem* mResourceSystem;
 
         ESM::ReadersCache mReaders;
@@ -102,6 +107,27 @@ namespace MWWorld
 
         std::unique_ptr<MWWorld::Player> mPlayer;
         std::unique_ptr<MWPhysics::PhysicsSystem> mPhysics;
+        struct HeldThrow
+        {
+            SafePtr item;
+            float speed;
+            bool adrenaline;
+            std::uint64_t id;
+            float wait = 0.f;
+        };
+        std::optional<HeldThrow> mHeldThrow;
+        struct HeldVisual
+        {
+            osg::observer_ptr<osg::Node> node;
+            unsigned mask = 0;
+            osg::ref_ptr<osg::Callback> cull;
+        };
+        std::vector<HeldVisual> mHeldVisuals;
+        SafePtr mLastHeldObject;
+        bool mHadHeldObject = false;
+        void clearHeldVisual();
+        void resolveHeldThrow(bool released);
+        void dropHeldObjectForTransition();
         std::unique_ptr<DetourNavigator::Navigator> mNavigator;
         std::unique_ptr<MWRender::RenderingManager> mRendering;
         std::unique_ptr<MWWorld::Scene> mWorldScene;
@@ -149,7 +175,9 @@ namespace MWWorld
 
         void initObjectInCell(const Ptr& ptr, CellStore& cell, bool adjustPos, bool notifyScripts = true);
         Ptr moveObjectToCell(const Ptr& ptr, CellStore* cell, ESM::Position pos, bool adjustPos);
+        void releaseShieldProjectiles(const Ptr& shield, const osg::Matrixf& toDropped = {});
         Ptr copyObjectToCell(const ConstPtr& ptr, CellStore* cell, ESM::Position pos, int count, bool adjustPos);
+        ESM::Position getGroundDropPosition(const Ptr& actor) const;
 
         void updateSoundListener();
 
@@ -166,6 +194,10 @@ namespace MWWorld
 
         void doPhysics(float duration, osg::Timer_t frameStart, unsigned int frameNumber, osg::Stats& stats);
         ///< Run physics simulation and modify \a world accordingly.
+        void promoteUntouchedPropsInBoxes(const std::vector<std::pair<osg::Vec3f, osg::Vec3f>>& boxes);
+        void promoteNearbyUntouchedProps(float duration);
+        void wakeSupportedProps(const Ptr& support, const osg::BoundingBoxf& supportBounds);
+        void processThrownObjects();
 
         void updateNavigator();
 
@@ -224,7 +256,6 @@ namespace MWWorld
         void readRecord(ESM::ESMReader& reader, uint32_t type) override;
 
         // switch to POV before showing player's death animation
-        void useDeathCamera() override;
 
         void setWaterHeight(const float height) override;
 
@@ -392,31 +423,59 @@ namespace MWWorld
         float getMaxActivationDistance() const override;
 
         bool canStartNpcRagdoll(const Ptr& ptr) override;
-        bool startNpcRagdoll(const Ptr& ptr, const osg::Vec3f& kick) override;
-        bool startNpcDecapitation(const Ptr& ptr, const osg::Vec3f& kick, const osg::Vec3f& cutDirection) override;
+        bool startNpcRagdoll(const Ptr& ptr, const osg::Vec3f& kick,
+            const std::optional<osg::Vec3f>& contact = std::nullopt, const std::string& savedPose = {},
+            bool fromSave = false) override;
+        bool startNpcDecapitation(const Ptr& ptr, const osg::Vec3f& kick, const osg::Vec3f& cutDirection,
+            bool corpseCut = false) override;
         bool startNpcBisection(const Ptr& ptr, const osg::Vec3f& kick, const osg::Vec3f& cutDirection,
-            const std::string& savedPose = {}) override;
+            const std::string& savedPose = {}, bool corpseCut = false) override;
         std::string getNpcBisectionPoseData(const Ptr& ptr) const override;
         bool startNpcLimbSevering(const Ptr& ptr, unsigned mask, const osg::Vec3f& kick,
-            const osg::Vec3f& cutDirection, const std::string& savedPose = {}) override;
+            const osg::Vec3f& cutDirection, const std::string& savedPose = {}, bool corpseCut = false) override;
         std::string getNpcLimbSeveringPoseData(const Ptr& ptr) const override;
+        std::string getNpcRagdollPoseData(const Ptr& ptr) const override;
         unsigned getNpcSeveredLimbsMask(const Ptr& ptr) const override;
         bool applyNpcKick(const MWWorld::Ptr& ptr, const osg::Vec3f& kick, const MWWorld::Ptr& attacker,
             bool knockDown = false, bool slideTrip = false) override;
         bool applyNpcSuperKick(const Ptr& ptr, const osg::Vec3f& kick, const Ptr& attacker,
             std::uint64_t kickId) override;
+        bool applyNpcMeleeLedgePush(const Ptr& ptr, const osg::Vec3f& velocity, const Ptr& attacker) override;
         std::map<std::string, double> getNpcSuperKickState(const Ptr& ptr) const override;
         std::vector<osg::Vec3f> getNpcRagdollDynamics(const MWWorld::Ptr& ptr) const override;
+        bool isNpcGroundedRagdoll(const MWWorld::Ptr& ptr) const override;
         std::vector<osg::Vec3f> getNpcRagdollState(const Ptr& ptr) const override;
         std::map<std::string, double> getNpcRagdollEnhancementState(const Ptr& ptr) const override;
-        void releaseNpcRagdollEquipment(const Ptr& ptr) override;
+        void releaseNpcRagdollEquipment(const Ptr& ptr, bool afterKnockdown) override;
+        bool disarmNpcWeapon(const Ptr& ptr, const osg::Vec3f& velocity) override;
+        bool disarmNpcShield(const Ptr& ptr, const osg::Vec3f& velocity) override;
+        void getLooseEquipmentInRange(const osg::Vec3f& center, float radius, std::vector<Ptr>& out) override;
         std::vector<RagdollDroppedItem> getNpcRagdollDroppedItems(const Ptr& ptr) const override;
         std::vector<osg::Vec3f> getReleasedEquipmentState(const Ptr& ptr) const override;
         bool applyNpcRagdollImpact(const Ptr& ptr, std::size_t part, const osg::Vec3f& point,
             const osg::Vec3f& impulse, std::uint64_t id) override;
+        bool applyNpcRagdollGroundFinisherImpulse(const Ptr& ptr, const osg::Vec3f& point,
+            float strength, bool pullOut) override;
+        bool applyMeleeRagdollHit(const Ptr& attacker, const Ptr& weapon, int attackType,
+            float attackStrength, bool charged, bool weak, bool slashRight,
+            const osg::Vec3f& origin, const osg::Vec3f& forward, float reach) override;
+        bool applyMeleePropHit(const Ptr& attacker, const Ptr& weapon, int attackType,
+            float attackStrength, bool charged, bool weak, bool slashRight,
+            const osg::Vec3f& origin, const osg::Vec3f& forward, float reach) override;
         Ptr kickNpcRagdoll(const osg::Vec3f& origin, const osg::Vec3f& forward, float reach, float minimumDot,
             const osg::Vec3f& velocity, bool& headHit, osg::Vec3f& hitPoint, std::size_t& hitPart) override;
-        void applyObjectImpulse(const Ptr& ptr, const osg::Vec3f& impulse, float mass) override;
+        void applyObjectImpulse(const Ptr& ptr, const osg::Vec3f& impulse, float mass,
+            const std::optional<osg::Vec3f>& contactOrigin = std::nullopt) override;
+        bool canHoldObject(const ConstPtr& ptr) const override;
+        std::pair<Ptr, unsigned> findDetachedGrabFragment(const Ptr& player,
+            const osg::Vec3f& from, const osg::Vec3f& to) const override;
+        bool holdObject(const Ptr& ptr, const Ptr& holder, MWPhysics::HeldObjectInfo* info = nullptr,
+            unsigned fragment = 0) override;
+        bool releaseHeldObject(const Ptr& holder, const osg::Vec3f& eyePos, const osg::Vec3f& throwDir,
+            float throwSpeed, bool adrenaline, std::uint64_t throwId = 0) override;
+        void forceDropHeldObject() override;
+        bool wakeDynamicProp(const Ptr& ptr) override;
+        Ptr getHeldObject() const override;
         void syncDynamicObject(const Ptr& ptr, const osg::Vec3f& position, const osg::Quat& rotation,
             const osg::Vec3f& renderedPosition, const osg::Quat& renderedRotation, bool authoritativeChanged) override;
         void queueMovement(const Ptr& ptr, const osg::Vec3f& velocity) override;
@@ -448,6 +507,7 @@ namespace MWWorld
 
         void update(float duration, bool paused);
         void sampleNpcRagdollAnimation(float duration);
+        void samplePlayerObjectGrip(float duration, const osg::FrameStamp& frameStamp);
         void samplePlayerSwordWallContact(float duration, const osg::FrameStamp& frameStamp);
         void updatePhysics(
             float duration, bool paused, osg::Timer_t frameStart, unsigned int frameNumber, osg::Stats& stats);
@@ -732,6 +792,11 @@ namespace MWWorld
         DateTimeManager* getTimeManager() override { return mTimeManager.get(); }
 
         void setActorActive(const MWWorld::Ptr& ptr, bool value) override;
+
+        float getMinDetachedFragmentDistance(const MWWorld::Ptr& ptr, const osg::Vec3f& from) const override;
+
+        MWWorld::DetachedFragmentValues getDetachedFragmentDistances(
+            const MWWorld::Ptr& ptr, const osg::Vec3f& from) const override;
     };
 }
 

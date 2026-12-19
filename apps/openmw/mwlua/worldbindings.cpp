@@ -1,11 +1,14 @@
 #include "worldbindings.hpp"
+#include "../mwphysics/physicssystem.hpp"
 #include "../mwphysics/raycasting.hpp"
 #include "../mwrender/animation.hpp"
 #include "../mwrender/npcanimation.hpp"
+#include "../mwrender/brutalblood.hpp"
 #include "../mwworld/inventorystore.hpp"
 #include <cmath>
 #include <memory>
 
+#include <components/misc/rng.hpp>
 #include <components/esm3/loadacti.hpp>
 #include <components/esm3/loadalch.hpp>
 #include <components/esm3/loadarmo.hpp>
@@ -32,6 +35,7 @@
 #include "../mwbase/statemanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
+#include "../mwmechanics/brutaloptions.hpp"
 #include "../mwmechanics/creaturestats.hpp"
 #include "../mwworld/action.hpp"
 #include "../mwworld/class.hpp"
@@ -209,7 +213,7 @@ namespace MWLua
             if (!attachment.empty())
             {
                 const auto ptr = actor->ptrOrEmpty();
-                if (ptr.isEmpty() || !ptr.getClass().isNpc()) return false;
+                if (ptr.isEmpty() || !ptr.getClass().isActor() || !ptr.getClass().hasInventoryStore(ptr)) return false;
             }
             intensity = std::clamp(intensity, 0.1f, 3.f);
             const auto stats = MWBase::Environment::get().getWorld()->getBrutalImpactStats();
@@ -306,34 +310,54 @@ namespace MWLua
                 shieldPlacement->lastKind = kind;
                 shieldPlacement->lastExact = contactExact;
                 if (contactExact) ++shieldPlacement->exactContacts;
-                if (Settings::game().mBrutalEnabled
+                bool blockNonRedCreatureBlood = false;
+                if (kind == "blood" && actor)
+                {
+                    const auto ptr = actor->ptrOrEmpty();
+                    if (!ptr.isEmpty() && ptr.getType() == ESM::Creature::sRecordId
+                        && ptr.get<ESM::Creature>()->mBase->mBloodType != 0)
+                        blockNonRedCreatureBlood = true;
+                }
+                if (!blockNonRedCreatureBlood && Settings::game().mBrutalEnabled
                     && (kind == "blood" ? Settings::game().mBrutalBloodEffects : Settings::game().mBrutalSparkEffects))
                     world->spawnBrutalImpact(kind, actualPosition, direction, intensity, power);
-                if(Settings::game().mBrutalEnabled && Settings::game().mNpcBloodDecals && kind=="blood"&&actor)
+                if (!blockNonRedCreatureBlood && Settings::game().mBrutalEnabled && Settings::game().mNpcBloodDecals
+                    && kind == "blood" && actor)
                 {
-                    const auto ptr=actor->ptrOrEmpty();
-                    if(!ptr.isEmpty()&&ptr.isInCell()&&ptr.getRefData().isEnabled())
-                        if(auto* npc=dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(ptr)))
+                    const auto ptr = actor->ptrOrEmpty();
+                    if (!ptr.isEmpty() && ptr.isInCell() && ptr.getRefData().isEnabled())
+                        if (auto* anim = dynamic_cast<MWRender::ActorAnimation*>(world->getAnimation(ptr)))
                         {
-                            bool added = npc->addBloodDecal(actualPosition,decalDirection,woundKind,power,woundPart);
+                            bool added = anim->addBloodDecal(actualPosition, decalDirection, woundKind, power, woundPart);
                             if (!added && !contactExact)
+                            {
                                 // The stock random bounds point can lie between the
                                 // legs or outside the posed skin. Try real torso
                                 // surfaces rather than discarding a valid wound.
                                 for (const char* bone : { "Bip01 Spine1", "Bip01 Spine2", "Bip01 Pelvis" })
-                                    if (const auto anchor = npc->getBoneWorldMatrix(bone))
+                                    if (const auto anchor = anim->getBoneWorldMatrix(bone))
                                         if (projectBloodSurface(ptr, anchor->getTrans())
-                                            && npc->addBloodDecal(actualPosition,decalDirection,woundKind,power,woundPart))
+                                            && anim->addBloodDecal(actualPosition, decalDirection, woundKind, power, woundPart))
                                         {
                                             added = true;
                                             ++shieldPlacement->bloodProjectionFallbacks;
                                             break;
                                         }
+                                if (!added && ptr.getType() == ESM::Creature::sRecordId)
+                                {
+                                    const auto half = world->getHalfExtents(ptr);
+                                    const osg::Vec3f center = ptr.getRefData().getPosition().asVec3()
+                                        + osg::Vec3f(0.f, 0.f, half.z());
+                                    if (projectBloodSurface(ptr, center)
+                                        && anim->addBloodDecal(actualPosition, decalDirection, woundKind, power, -1))
+                                    {
+                                        added = true;
+                                        ++shieldPlacement->bloodProjectionFallbacks;
+                                    }
+                                }
+                            }
                             if (added)
-                                context.mLua->protectedCall([&](LuaUtil::LuaView& view){
-                                    sol::table receipt=view.newTable();receipt["data"]=npc->getBloodDecalData();receipt["restored"]=true;
-                                    context.mLuaManager->sendLocalEvent(ptr,"BrutalBloodDecalsStored",receipt);
-                                });
+                                context.mLuaManager->storeNpcBloodDecals(ptr, anim->getBloodDecalData());
                         }
                 }
             }, "SpawnBrutalImpact");
@@ -364,41 +388,137 @@ namespace MWLua
         api["getNpcBloodDecalStats"] = [context](const GObject& object) {
             sol::table result(context.mLua->unsafeState(),sol::create);
             const auto ptr=object.ptrOrEmpty();
-            if(!ptr.isEmpty())if(const auto* npc=dynamic_cast<const MWRender::NpcAnimation*>(
+            if(!ptr.isEmpty())if(const auto* anim=dynamic_cast<const MWRender::ActorAnimation*>(
                     MWBase::Environment::get().getWorld()->getAnimation(ptr)))
-                for(const auto& [key,value]:npc->getBloodDecalStats())result[key]=value;
+                for(const auto& [key,value]:anim->getBloodDecalStats())result[key]=value;
             return result;
         };
         api["getNpcBloodDecalData"] = [](const GObject& object) {
             const auto ptr=object.ptrOrEmpty();
-            if(!ptr.isEmpty())if(const auto* npc=dynamic_cast<const MWRender::NpcAnimation*>(
-                    MWBase::Environment::get().getWorld()->getAnimation(ptr)))return npc->getBloodDecalData();
+            if(!ptr.isEmpty())if(const auto* anim=dynamic_cast<const MWRender::ActorAnimation*>(
+                    MWBase::Environment::get().getWorld()->getAnimation(ptr)))return anim->getBloodDecalData();
             return std::string();
         };
-        api["restoreNpcBloodDecals"] = [context](const GObject& object,std::string data) {
+        api["restoreNpcBloodDecals"] = [context](const GObject& object, std::string data,
+                                           sol::optional<std::uint64_t> requestId) {
             if(data.size()>400000)throw std::runtime_error("NPC blood data exceeds bounded save size");
-            context.mLuaManager->addAction([context,object,data=std::move(data)] {
+            context.mLuaManager->addAction([context, object, data = std::move(data), requestId] {
                 const auto ptr=object.ptrOrEmpty();if(ptr.isEmpty()||!ptr.isInCell()||!ptr.getRefData().isEnabled())return;
-                if(auto* npc=dynamic_cast<MWRender::NpcAnimation*>(MWBase::Environment::get().getWorld()->getAnimation(ptr)))
+                if(auto* anim=dynamic_cast<MWRender::ActorAnimation*>(MWBase::Environment::get().getWorld()->getAnimation(ptr)))
                 {
-                    const bool restored=npc->restoreBloodDecals(data);
+                    const bool restored=anim->restoreBloodDecals(data, requestId.has_value());
                     context.mLua->protectedCall([&](LuaUtil::LuaView& view){
                         sol::table receipt=view.newTable();receipt["restored"]=restored;
-                        if(restored)receipt["data"]=npc->getBloodDecalData();
+                        if (requestId)
+                            receipt["requestId"] = *requestId;
+                        if(restored)receipt["data"]=anim->getBloodDecalData();
                         context.mLuaManager->sendLocalEvent(ptr,"BrutalBloodDecalsStored",receipt);
                     });
                 }
             },"RestoreNpcBloodDecals");
         };
+        // Mark the weapon item that made contact with living flesh.
+        api["addBrutalWeaponBlood"] = [context](const GObject& attacker, const GObject& victim,
+                                          Misc::FiniteVec3f position, sol::optional<sol::table> options) {
+            std::string kind;
+            bool power = false;
+            std::optional<GObject> weapon;
+            if (options)
+            {
+                kind = options->get<sol::optional<std::string>>("kind").value_or("");
+                power = options->get<sol::optional<bool>>("power").value_or(false);
+                if (const auto value = options->get<sol::optional<GObject>>("weapon"))
+                    weapon = *value;
+            }
+            if (!Settings::game().mBrutalEnabled || !Settings::game().mBrutalWeaponBlood)
+                return;
+            context.mLuaManager->addAction([attacker, victim, contact = osg::Vec3f(position), kind = std::move(kind),
+                                               power, weapon] {
+                auto* store = MWRender::BrutalBlood::get();
+                const auto source = attacker.ptrOrEmpty(), target = victim.ptrOrEmpty();
+                if (!store || source.isEmpty() || target.isEmpty() || !target.isInCell() || !source.isInCell())
+                    return;
+                // Only red blood stays: no skeleton dust or Dwemer sparks.
+                int bloodType = 0;
+                if (target.getType() == ESM::NPC::sRecordId)
+                    bloodType = target.get<ESM::NPC>()->mBase->mBloodType;
+                else if (target.getType() == ESM::Creature::sRecordId)
+                    bloodType = target.get<ESM::Creature>()->mBase->mBloodType;
+                else
+                    return;
+                if (bloodType != 0 || (contact - target.getRefData().getPosition().asVec3()).length() > 400.f)
+                    return;
+                const auto world = MWBase::Environment::get().getWorld();
+                if (auto* npc = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(source)))
+                {
+                    bool left = false;
+                    if (weapon && source.getClass().hasInventoryStore(source))
+                    {
+                        auto& inventory = source.getClass().getInventoryStore(source);
+                        const auto it = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+                        const auto item = weapon->ptrOrEmpty();
+                        left = it != inventory.end() && !item.isEmpty() && *it == item;
+                    }
+                    npc->addWeaponBlood(contact, kind, power, left);
+                }
+            });
+        };
+        api["getBrutalBloodStats"] = [context](sol::optional<GObject> object) {
+            sol::table result(context.mLua->unsafeState(), sol::create);
+            if (auto* store = MWRender::BrutalBlood::get())
+                for (const auto& [key, value] : store->stats())
+                    result[key] = value;
+            if (object)
+            {
+                const auto ptr = object->ptrOrEmpty();
+                if (!ptr.isEmpty())
+                    if (const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(
+                            MWBase::Environment::get().getWorld()->getAnimation(ptr)))
+                        for (const auto& [key, value] : npc->getWeaponBloodStats())
+                            result["weapon_" + key] = value;
+            }
+            return result;
+        };
+        api["_isLoadingSave"] = [context] { return context.mLuaManager->getGlobalSaveFileMapping() != nullptr; };
+        api["getBrutalBloodData"] = []() {
+            auto* store = MWRender::BrutalBlood::get();
+            return store ? store->save() : std::string();
+        };
+        api["setBrutalBloodData"] = [context](std::string data, sol::optional<bool> fromSave) {
+            const bool restoring = fromSave.value_or(false);
+            if (!restoring && data.size() > MWRender::BrutalBlood::MaxSaveBytes)
+                throw std::runtime_error("Blood data exceeds bounded save size");
+            const auto* mapping = restoring ? context.mLuaManager->getGlobalSaveFileMapping() : nullptr;
+            context.mLuaManager->addAction(
+                [data = std::move(data), mapping] {
+                    if (auto* store = MWRender::BrutalBlood::get())
+                        store->load(data, mapping);
+                },
+                "SetBrutalBloodData");
+        };
+        // Cleaning, as in water; used by repairs done by scripts.
+        api["clearBrutalWeaponBlood"] = [context](const GObject& item) {
+            context.mLuaManager->addAction([item] {
+                const auto ptr = item.ptrOrEmpty();
+                if (auto* store = MWRender::BrutalBlood::get(); store && !ptr.isEmpty())
+                    store->clearItem(ptr.getCellRef().getRefNum());
+            });
+        };
         api["applyNpcKick"] = [context](const GObject& object, Misc::FiniteVec3f value, const GObject& attacker,
-                                       sol::optional<bool> knockDown, sol::optional<bool> slideTrip) {
+                                       sol::optional<bool> knockDown, sol::optional<bool> slideTrip,
+                                       sol::optional<bool> strike) {
             const osg::Vec3f kick=value;
             if (kick.length2()>1000.f*1000.f) throw std::runtime_error("NPC kick velocity must be <=1000 units/s");
             context.mLuaManager->addAction([object,attacker,kick,knockDown=knockDown.value_or(false),
-                                              slideTrip=slideTrip.value_or(false)] {
+                                              slideTrip=slideTrip.value_or(false),strike=strike.value_or(false)] {
                 const auto ptr=object.ptrOrEmpty(), source=attacker.ptrOrEmpty();
-                if (!ptr.isEmpty() && ptr.isInCell() && !source.isEmpty())
-                    MWBase::Environment::get().getWorld()->applyNpcKick(ptr,kick,source,knockDown,slideTrip);
+                if (ptr.isEmpty() || !ptr.isInCell() || source.isEmpty())
+                    return;
+                // A kick or shield bash knocks a wounded NPC down three times in ten (WoundedFallChance).
+                bool fall=knockDown;
+                if (strike && !fall && MWMechanics::isBrutalWoundedNpc(ptr))
+                    fall=Misc::Rng::rollClosedProbability(MWBase::Environment::get().getWorld()->getPrng())<.3f;
+                MWBase::Environment::get().getWorld()->applyNpcKick(ptr,kick,source,fall,slideTrip);
             },"ApplyNpcKick");
         };
         // The receipt reports the completed native handoff, rather than queue acceptance.
@@ -435,49 +555,111 @@ namespace MWLua
             for (const auto& [key,value]:values) state[key]=value;
             return state;
         };
-        api["startNpcRagdoll"] = [context](const GObject& object, Misc::FiniteVec3f value) {
-            const osg::Vec3f kick = value;
-            if (kick.length2() > 1000.f * 1000.f)
-                throw std::runtime_error("Ragdoll velocity change must be <= 1000 units/s");
-            const auto initial = object.ptrOrEmpty();
-            if (initial.isEmpty() || !MWBase::Environment::get().getWorld()->canStartNpcRagdoll(initial))
-                return false;
-            context.mLuaManager->addAction([object, kick] {
-                const auto ptr = object.ptrOrEmpty();
-                if (!ptr.isEmpty())
-                    MWBase::Environment::get().getWorld()->startNpcRagdoll(ptr, kick);
-            }, "StartNpcRagdoll");
-            return true; // accepted for queueing; object/state is checked again by the action
-        };
-        api["startNpcDecapitation"] = [context](const GObject& object, Misc::FiniteVec3f value,
-                                          sol::optional<Misc::FiniteVec3f> direction) {
-            const osg::Vec3f kick = value;
-            const osg::Vec3f cutDirection = direction ? osg::Vec3f(*direction) : osg::Vec3f();
-            if (kick.length2() > 1000.f * 1000.f)
-                throw std::runtime_error("Decapitation velocity change must be <= 1000 units/s");
-            if (cutDirection.length2() > 1000.f * 1000.f)
-                throw std::runtime_error("Decapitation direction exceeds numeric safety bound");
-            context.mLuaManager->addAction([object, kick, cutDirection] {
-                const auto ptr = object.ptrOrEmpty();
-                if (!ptr.isEmpty())
-                    MWBase::Environment::get().getWorld()->startNpcDecapitation(ptr, kick, cutDirection);
-            }, "StartNpcDecapitation");
-        };
+        api["startNpcRagdoll"]
+            = [context](const GObject& object, Misc::FiniteVec3f value, sol::optional<std::string> savedPose,
+                  sol::optional<bool> fromSave, sol::optional<unsigned> reconnectLimbs) {
+                  const osg::Vec3f kick = value;
+                  if (kick.length2() > 1000.f * 1000.f)
+                      throw std::runtime_error("Ragdoll velocity change must be <= 1000 units/s");
+                  std::string pose = savedPose.value_or("");
+                  if (pose.size() > 2048)
+                      throw std::runtime_error("Ragdoll pose exceeds bounded save size");
+                  const bool restore = fromSave.value_or(false) || !pose.empty();
+                  const auto initial = object.ptrOrEmpty();
+                  if (initial.isEmpty() || !MWBase::Environment::get().getWorld()->canStartNpcRagdoll(initial))
+                      return false;
+                  const unsigned reconnect = restore ? reconnectLimbs.value_or(0) : 0;
+                  if (reconnect > 15)
+                      throw std::runtime_error("Invalid limb reconnect mask");
+                  context.mLuaManager->addAction(
+                      [object, kick, pose = std::move(pose), restore, reconnect] {
+                          const auto ptr = object.ptrOrEmpty();
+                          if (ptr.isEmpty())
+                              return;
+                          auto world = MWBase::Environment::get().getWorld();
+                          auto* animation = world->getAnimation(ptr);
+                          struct ConnectedBone
+                          {
+                              std::string bone, parent;
+                              osg::Matrixf local;
+                          };
+                          std::vector<ConnectedBone> connected;
+                          if (animation && reconnect && ptr.getType() == ESM::REC_NPC_)
+                          {
+                              const std::array<std::array<const char*, 4>, 4> chains{
+                                  { { "Bip01 Pelvis", "Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot" },
+                                      { "Bip01 Pelvis", "Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot" },
+                                      { "Bip01 Spine1", "Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand" },
+                                      { "Bip01 Spine1", "Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand" } }
+                              };
+                              for (unsigned bit = 0; bit < chains.size(); ++bit)
+                                  if (reconnect & (1u << bit))
+                                      // Knee cuts leave the thigh in the retained body.
+                                      for (unsigned joint = bit < 2 ? 2u : 1u; joint < chains[bit].size(); ++joint)
+                                      {
+                                          const auto child = animation->getBoneWorldMatrix(chains[bit][joint]);
+                                          const auto parent = animation->getBoneWorldMatrix(chains[bit][joint - 1]);
+                                          if (child && parent)
+                                              connected.push_back({ chains[bit][joint], chains[bit][joint - 1],
+                                                  *child * osg::Matrixf::inverse(*parent) });
+                                      }
+                          }
+                          if (world->startNpcRagdoll(ptr, kick, std::nullopt, pose, restore) && animation)
+                              // Clip limb meshes while their bone chains are still connected.
+                              // The queued limb restore then publishes the saved detached transforms.
+                              for (const auto& bone : connected)
+                                  if (const auto parent = animation->getBoneWorldMatrix(bone.parent))
+                                      animation->setBoneWorldMatrix(bone.bone, bone.local * *parent);
+                      },
+                      "StartNpcRagdoll");
+                  return true; // accepted for queueing; object/state is checked again by the action
+              };
+        api["startNpcDecapitation"] =
+            [context](const GObject& object, Misc::FiniteVec3f value, sol::optional<Misc::FiniteVec3f> direction,
+                sol::optional<bool> corpseCutValue, sol::optional<std::string> headCutPoseValue) {
+                const osg::Vec3f kick = value;
+                const osg::Vec3f cutDirection = direction ? osg::Vec3f(*direction) : osg::Vec3f();
+                const bool corpseCut = corpseCutValue.value_or(false);
+                if (kick.length2() > 1000.f * 1000.f)
+                    throw std::runtime_error("Decapitation velocity change must be <= 1000 units/s");
+                if (cutDirection.length2() > 1000.f * 1000.f)
+                    throw std::runtime_error("Decapitation direction exceeds numeric safety bound");
+                const std::string headCutPose = headCutPoseValue.value_or("");
+                if (headCutPose.size() > 68)
+                    throw std::runtime_error("Head cut pose exceeds size bound");
+                context.mLuaManager->addAction(
+                    [object, kick, cutDirection, corpseCut, headCutPose] {
+                        const auto ptr = object.ptrOrEmpty();
+                        if (!ptr.isEmpty())
+                        {
+                            auto world = MWBase::Environment::get().getWorld();
+                            if (!headCutPose.empty())
+                                if (auto* animation = dynamic_cast<MWRender::ActorAnimation*>(world->getAnimation(ptr)))
+                                    animation->restoreHeadCutPoseData(headCutPose);
+                            world->startNpcDecapitation(ptr, kick, cutDirection, corpseCut);
+                        }
+                    },
+                    "StartNpcDecapitation");
+            };
         api["startNpcBisection"] = [context](const GObject& object, Misc::FiniteVec3f value,
-                                       sol::optional<Misc::FiniteVec3f> direction, sol::optional<std::string> savedPose) {
+                                       sol::optional<Misc::FiniteVec3f> direction, sol::optional<std::string> savedPose,
+                                       sol::optional<bool> corpseCutValue) {
             const osg::Vec3f kick = value;
             const osg::Vec3f cutDirection = direction ? osg::Vec3f(*direction) : osg::Vec3f();
+            const bool corpseCut = corpseCutValue.value_or(false);
             if (kick.length2() > 1000.f * 1000.f || cutDirection.length2() > 1000.f * 1000.f)
                 throw std::runtime_error("Bisection velocity and direction must be <= 1000 units/s");
             std::string pose = savedPose.value_or("");
-            if (!pose.empty() && pose.size() != 60) pose = "!"; // Bounded invalid restore intent; never a fresh launch.
-            context.mLuaManager->addAction([object, kick, cutDirection, pose=std::move(pose)] {
+            if (!pose.empty() && pose.size() != 60)
+                pose = "!"; // Bounded invalid restore intent; never a fresh launch.
+            context.mLuaManager->addAction([object, kick, cutDirection, pose=std::move(pose), corpseCut] {
                 const auto ptr = object.ptrOrEmpty();
-                if (!ptr.isEmpty()) MWBase::Environment::get().getWorld()->startNpcBisection(ptr, kick, cutDirection, pose);
+                if (!ptr.isEmpty()) MWBase::Environment::get().getWorld()->startNpcBisection(ptr, kick, cutDirection, pose, corpseCut);
             }, "StartNpcBisection");
         };
         api["startNpcLimbSevering"] = [context](const GObject& object, unsigned mask, Misc::FiniteVec3f value,
-            sol::optional<Misc::FiniteVec3f> direction, sol::optional<std::string> savedPose) {
+            sol::optional<Misc::FiniteVec3f> direction, sol::optional<std::string> savedPose,
+            sol::optional<bool> corpse) {
             const osg::Vec3f kick = value;
             const osg::Vec3f cutDirection = direction ? osg::Vec3f(*direction) : osg::Vec3f();
             if (!mask || (mask & ~15u) || kick.length2() > 1000.f * 1000.f
@@ -485,10 +667,11 @@ namespace MWLua
                 throw std::runtime_error("Invalid severed-limb mask or velocity");
             std::string pose = savedPose.value_or("");
             if (pose.size() > 2048) throw std::runtime_error("Severed-limb pose exceeds bounded save size");
-            context.mLuaManager->addAction([object,mask,kick,cutDirection,pose=std::move(pose)] {
+            const bool corpseCut = corpse.value_or(false);
+            context.mLuaManager->addAction([object,mask,kick,cutDirection,pose=std::move(pose),corpseCut] {
                 const auto ptr = object.ptrOrEmpty();
                 if (!ptr.isEmpty()) MWBase::Environment::get().getWorld()->startNpcLimbSevering(
-                    ptr,mask,kick,cutDirection,pose);
+                    ptr,mask,kick,cutDirection,pose,corpseCut);
             }, "StartNpcLimbSevering");
         };
         api["getNpcRagdollEnhancementState"] = [lua=context.mLua](const GObject& object) -> sol::object {
@@ -536,6 +719,7 @@ namespace MWLua
             state["ignoredGripPairs"] = data[3].z();
             state["worldContacts"] = data[4].x();
             state["ragdollContacts"] = data[4].y();
+            state["mass"] = data[4].z();
             // Actual scene-graph pose, distinct from authoritative item.position
             // and Bullet COM; scripts may read this every rendered frame.
             if (const auto* root = ptr.getRefData().getBaseNode())
@@ -625,7 +809,7 @@ namespace MWLua
                 bones[(i+1)/2] = std::move(bone);
             }
             state["bones"] = std::move(bones);
-            if (const auto* animation = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(object.ptr())))
+            if (const auto* animation = dynamic_cast<MWRender::ActorAnimation*>(world->getAnimation(object.ptr())))
             {
                 sol::table geometry(lua->unsafeState(), sol::create);
                 for (const auto& [name, value] : animation->getDecapitationStats())
@@ -651,6 +835,15 @@ namespace MWLua
                 const auto control = world->getNpcRagdollEnhancementState(object.ptr());
                 const auto found = control.find("torsoDetached");
                 state["torsoDetached"] = found != control.end() && found->second != 0;
+                state["alpha"] = animation->getAlpha();
+                state["torsoAlpha"] = animation->getTorsoVisibilityAlpha();
+                sol::table fragAlpha(lua->unsafeState(), sol::create);
+                for (const auto& [frag, val] : animation->getDetachedVisibilityAlphas())
+                    fragAlpha[frag] = val;
+                state["detachedFragmentAlpha"] = std::move(fragAlpha);
+                state["detachedVisibilityValidNodes"] = animation->getDetachedVisibilityValidNodes();
+                if (const auto* baseNode = object.ptr().getRefData().getBaseNode())
+                    state["baseNodeMask"] = baseNode->getNodeMask();
             }
             return state;
         };
@@ -658,7 +851,8 @@ namespace MWLua
         // severed head. Physics changes run on the main thread; the struck corpse receives
         // the local event BrutalRagdollKicked {head, position, direction, part}.
         api["kickNpcRagdoll"] = [context](Misc::FiniteVec3f originValue, Misc::FiniteVec3f forwardValue,
-                                    Misc::FiniteFloat reachValue, Misc::FiniteVec3f velocityValue) {
+                                    Misc::FiniteFloat reachValue, Misc::FiniteVec3f velocityValue,
+                                    sol::optional<GObject> attackerValue, sol::optional<GObject> fallbackPropValue) {
             osg::Vec3f forward = forwardValue;
             forward.z() = 0.f;
             const float reach = reachValue;
@@ -666,7 +860,9 @@ namespace MWLua
             if (forward.normalize() < 1e-3f || reach <= 0.f || reach > 400.f || velocity.length() > 2000.f)
                 throw std::runtime_error("Ragdoll kick: horizontal direction, reach 0..400 and speed <= 2000 required");
             context.mLuaManager->addAction([lua = context.mLua, manager = context.mLuaManager,
-                                                origin = osg::Vec3f(originValue), forward, reach, velocity] {
+                                                origin = osg::Vec3f(originValue), forward, reach, velocity,
+                                                attacker = std::move(attackerValue),
+                                                fallbackProp = std::move(fallbackPropValue)] {
                 bool head = false;
                 osg::Vec3f point;
                 std::size_t part = 0;
@@ -674,7 +870,21 @@ namespace MWLua
                 const MWWorld::Ptr hit = MWBase::Environment::get().getWorld()->kickNpcRagdoll(
                     origin, forward, reach, .8f, velocity, head, point, part);
                 if (hit.isEmpty())
+                {
+                    if (attacker && fallbackProp)
+                    {
+                        const MWWorld::Ptr attackerPtr = attacker->ptrOrEmpty();
+                        const MWWorld::Ptr propPtr = fallbackProp->ptrOrEmpty();
+                        if (!attackerPtr.isEmpty() && !propPtr.isEmpty())
+                            lua->protectedCall([&](LuaUtil::LuaView& view) {
+                                sol::table data = view.newTable();
+                                data["item"] = *fallbackProp;
+                                data["direction"] = forward;
+                                manager->sendLocalEvent(attackerPtr, "BrutalRagdollKickMissed", data);
+                            });
+                    }
                     return;
+                }
                 lua->protectedCall([&](LuaUtil::LuaView& view) {
                     sol::table data = view.newTable();
                     data["head"] = head;
@@ -685,7 +895,10 @@ namespace MWLua
                 });
             }, "KickNpcRagdoll");
         };
-        api["applyObjectImpulse"] = [context](const GObject& object, Misc::FiniteVec3f value, Misc::FiniteFloat massValue) {
+        api["applyObjectImpulse"] = [context](const GObject& object, Misc::FiniteVec3f value, Misc::FiniteFloat massValue,
+            sol::optional<Misc::FiniteVec3f> originValue) {
+            const std::optional<osg::Vec3f> contactOrigin = originValue
+                ? std::optional<osg::Vec3f>(*originValue) : std::nullopt;
             const osg::Vec3f impulse = value;
             const float mass = massValue;
             if (mass < 0.05f || mass > 500.f || impulse.length2() > mass * mass * 2000.f * 2000.f)
@@ -693,14 +906,66 @@ namespace MWLua
             const auto type = object.ptr().getType();
             if (type != ESM::REC_MISC && type != ESM::REC_BOOK && type != ESM::REC_WEAP
                 && type != ESM::REC_ARMO && type != ESM::REC_CLOT && type != ESM::REC_ALCH
-                && type != ESM::REC_INGR && type != ESM::REC_LIGH && type != ESM::REC_LOCK
-                && type != ESM::REC_PROB && type != ESM::REC_REPA)
+                && type != ESM::REC_APPA && type != ESM::REC_INGR && type != ESM::REC_LIGH
+                && type != ESM::REC_LOCK && type != ESM::REC_PROB && type != ESM::REC_REPA)
                 throw std::runtime_error("Dynamic prop: a loose inventory object is required");
-            context.mLuaManager->addAction([object, impulse, mass] {
+            context.mLuaManager->addAction([object, impulse, mass, contactOrigin] {
                 const auto ptr = object.ptrOrEmpty();
                 if (!ptr.isEmpty())
-                    MWBase::Environment::get().getWorld()->applyObjectImpulse(ptr, impulse, mass);
+                    MWBase::Environment::get().getWorld()->applyObjectImpulse(ptr, impulse, mass, contactOrigin);
             }, "ApplyObjectImpulse");
+        };
+        api["canHoldObject"] = [](const GObject& object) {
+            const auto ptr = object.ptrOrEmpty();
+            return !ptr.isEmpty() && MWBase::Environment::get().getWorld()->canHoldObject(ptr);
+        };
+        api["holdObject"] = [context](const GObject& object, const GObject& holder, sol::optional<unsigned> part) {
+            context.mLuaManager->addAction([lua = context.mLua, manager = context.mLuaManager, object, holder,
+                                               fragment = part.value_or(0)] {
+                const auto itemPtr = object.ptrOrEmpty();
+                const auto actorPtr = holder.ptrOrEmpty();
+                MWPhysics::HeldObjectInfo info;
+                const bool ok = !itemPtr.isEmpty() && !actorPtr.isEmpty()
+                    && MWBase::Environment::get().getWorld()->holdObject(itemPtr, actorPtr, &info, fragment);
+                if (actorPtr.isEmpty())
+                    return;
+                lua->protectedCall([&](LuaUtil::LuaView& view) {
+                    sol::table data = view.newTable();
+                    data["object"] = object;
+                    if (ok)
+                    {
+                        data["dualGrip"] = info.dualGrip;
+                        data["radius"] = info.radius;
+                        data["mass"] = info.mass;
+                        data["halfExtents"] = info.halfExtents;
+                        data["fragment"] = fragment;
+                    }
+                    manager->sendLocalEvent(actorPtr, ok ? "BrutalObjectHeld" : "BrutalObjectHoldFailed", data);
+                });
+            }, "HoldObject");
+        };
+        api["releaseHeldObject"] = [context](const GObject& holder, Misc::FiniteVec3f eyePos,
+                                       Misc::FiniteVec3f throwDir, Misc::FiniteFloat throwSpeed, bool adrenaline,
+                                       sol::optional<std::uint64_t> throwId) {
+            const float speed = std::clamp(float(throwSpeed), 0.f, 2000.f);
+            context.mLuaManager->addAction([holder, eyePos, throwDir, speed, adrenaline, id = throwId.value_or(0)] {
+                const auto ptr = holder.ptrOrEmpty();
+                if (!ptr.isEmpty())
+                    MWBase::Environment::get().getWorld()->releaseHeldObject(ptr, eyePos, throwDir, speed, adrenaline, id);
+            }, "ReleaseHeldObject");
+        };
+        api["getHeldObject"] = []() -> sol::optional<GObject> {
+            const auto ptr = MWBase::Environment::get().getWorld()->getHeldObject();
+            if (ptr.isEmpty())
+                return sol::nullopt;
+            return GObject(ptr);
+        };
+        api["wakeDynamicProp"] = [context](const GObject& object) {
+            context.mLuaManager->addAction([object] {
+                const auto ptr = object.ptrOrEmpty();
+                if (!ptr.isEmpty())
+                    MWBase::Environment::get().getWorld()->wakeDynamicProp(ptr);
+            }, "WakeDynamicProp");
         };
 
         ObjectLists* objectLists = context.mObjectLists;

@@ -48,7 +48,8 @@ namespace MWRender
         bool spawnBrutalImpact(std::string_view kind, const osg::Vec3f& position,
             const osg::Vec3f& direction, float intensity, bool power);
         bool spawnBrutalDecapitation(const osg::Vec3f& lowerCenter, const osg::Vec3f& lowerNormal,
-            const osg::Vec3f& upperCenter, const osg::Vec3f& upperNormal, const osg::Vec3f& inheritedVelocity);
+            const osg::Vec3f& upperCenter, const osg::Vec3f& upperNormal, const osg::Vec3f& inheritedVelocity,
+            float intensityScale = 1.f);
         void queueCutBlood(std::string_view kind,const osg::Vec3f& position,const osg::Vec3f& direction,float intensity);
         std::map<std::string, double> getBrutalImpactStats() const;
 
@@ -61,6 +62,7 @@ namespace MWRender
 
     private:
         void prewarmBrutalImpacts();
+        void updateBrutalParticleBatches(float dt);
         // Immutable render templates only. Each spawned particle owns its colors.
         osg::ref_ptr<osg::Billboard> mBrutalImpactTemplates[6];
         std::vector<osg::ref_ptr<osg::StateSet>> mCutSprayFrames;
@@ -72,16 +74,26 @@ namespace MWRender
         osg::ref_ptr<osg::PositionAttitudeTransform> mBrutalWarmTransform;
         struct BrutalParticle
         {
-            osg::ref_ptr<osg::PositionAttitudeTransform> transform;
-            osg::ref_ptr<osg::Vec4Array> colors;
-            osg::ref_ptr<osg::Billboard> animatedBillboard;
-            osg::Vec3f position, velocity;
-            float age = 0.f, life = 0.5f, size = 1.f;
+            osg::Vec3f position, velocity, direction;
+            float age = 0.f, life = 0.5f, size = 1.f, endSize = 0.f;
+            float gravity = 180.f, drag = 0.f;
+            float roll = 0.f, rollRate = 0.f;
+            float aspect = 1.f;
             bool spark = false;
+            bool alignVelocity = false;
+            bool alignDirection = false;
             float opacity = 1.f;
-            int animationFrame = -1;
+            int variant = 0;
         };
         std::vector<BrutalParticle> mBrutalParticles;
+        struct ParticleBatch
+        {
+            osg::ref_ptr<osg::Group> node;
+            float idle = 0.f;
+            bool attached = false;
+        };
+        std::map<std::pair<int, int>, ParticleBatch> mBrutalParticleBatches;
+        std::uint64_t mBrutalBatchBuilds = 0;
         struct CutBloodRequest
         {
             std::string kind;

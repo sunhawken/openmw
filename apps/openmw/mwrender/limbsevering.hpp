@@ -37,6 +37,7 @@ namespace MWRender
         std::vector<osg::ref_ptr<Surface>> surfaces;
         std::size_t sourceTriangles = 0, resultTriangles = 0, capTriangles = 0, capLoops = 0;
         std::size_t articulatedSurfaces = 0, decalTriangles = 0, seamFallbacks = 0;
+        std::size_t openCutEdges = 0, seamTearEdges = 0, uncappedOpaqueMeshes = 0;
         float reconstructionError = 0;
         double preparationMilliseconds = 0;
         int failure = 0;
@@ -48,9 +49,19 @@ namespace MWRender
         bool build(const std::vector<DecapitationGeometry::Snapshot>& snapshots,
             std::vector<Cut> requestedCuts, const BoneWorld& posedBones, const BoneWorld& liveBones,
             const BoneRegion& boneRegion, const BoneTargets& boneTargets, const BoneTargets& distalTargets,
-            osg::StateSet* stumpCap, osg::StateSet* fragmentCap);
-        void addDecal(osg::Drawable* source, const SceneUtil::SurfaceDecals::PatchData& patch);
+            osg::StateSet* stumpCap, osg::StateSet* fragmentCap,
+            float scale = 1.f, std::string pelvisBone = "Bip01 Pelvis");
+        void bindDecalSource(osg::Drawable* source, int part, unsigned ordinal,
+            const std::string& model, std::uint64_t fingerprint);
+        void addDecal(int part, unsigned ordinal, const std::string& model, std::uint64_t fingerprint,
+            const SceneUtil::SurfaceDecals::PatchData& patch);
         void clearDecals();
+        struct FrozenBone
+        {
+            std::string parent;
+            osg::Matrixf relToParent;
+        };
+        void setFrozenBones(const std::map<std::string, FrozenBone, Misc::StringUtils::CiComp>& bones);
         void prepareDrawBuffers();
     };
 }

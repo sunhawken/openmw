@@ -1,13 +1,20 @@
+#include "camera.hpp"
+#include "griparms.hpp"
 #include "npcanimation.hpp"
+#include "rotatecontroller.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <ranges>
+#include <vector>
 
 #include <osg/FrameStamp>
 #include <osg/Geometry>
 #include <osg/MatrixTransform>
 #include <components/sceneutil/skeleton.hpp>
+#include <components/debug/debuglog.hpp>
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/world.hpp"
@@ -119,7 +126,12 @@ namespace MWRender
                 // Exclude pommel, grip, guard and the unstable tip. The interval
                 // scales with the actual equipped mesh, including short swords.
                 if (visitor.tip >= 8.f && visitor.tip <= 250.f)
-                    mClinchBladeRange = osg::Vec3f(std::max(3.f, visitor.tip * .25f), visitor.tip * .75f, visitor.tip);
+                {
+                    // The lower blade of a claymore is long enough to meet a
+                    // shortsword without bringing the hilt back into the body.
+                    const float start = mViewmodelSet == BrutalViewmodel_Paired ? .14f : .25f;
+                    mClinchBladeRange = osg::Vec3f(std::max(3.f, visitor.tip * start), visitor.tip * .75f, visitor.tip);
+                }
             }
         }
         return mClinchBladeRange;
@@ -136,8 +148,40 @@ namespace MWRender
 
     void NpcAnimation::restoreTransientPose()
     {
-        if (mClinchSourcePose.empty() && mSwordWallSourcePose.empty())
+        const auto restoreArmPitch = [this] {
+            bool restored = false;
+            for (const auto& controller : mFirstPersonArmPitchControllers)
+                if (controller && controller->restoreTransientPose())
+                    restored = true;
+            return restored;
+        };
+        restoreNpcGuardPose();
+        restoreNpcTwoHandGuardPose();
+        const bool wipeFitted = !mSwordWipeSourcePose.empty();
+        for (const auto& [node, source] : mSwordWipeSourcePose)
+            if (node.valid())
+                node->setMatrix(source);
+        mSwordWipeSourcePose.clear();
+        const bool bowArmFitted = !mBowArmSourcePose.empty();
+        for (const auto& [node, source] : mBowArmSourcePose | std::views::reverse)
+            if (node.valid())
+                node->setMatrix(source);
+        mBowArmSourcePose.clear();
+        if (!wipeFitted && !bowArmFitted && mClinchSourcePose.empty() && mSwordWallSourcePose.empty()
+            && mHeldGripSourcePose.empty() && mBackstabSourcePose.empty())
+        {
+            if (restoreArmPitch() && mSkeleton)
+                mSkeleton->markDirty();
             return;
+        }
+        for (const auto& [node, source] : mBackstabSourcePose | std::views::reverse)
+            if (node.valid())
+                node->setMatrix(source);
+        mBackstabSourcePose.clear();
+        for (const auto& [node, source] : mHeldGripSourcePose)
+            if (node.valid())
+                node->setMatrix(source);
+        mHeldGripSourcePose.clear();
         for (const auto& [node, source] : mSwordWallSourcePose)
             if (node.valid())
                 node->setMatrix(source);
@@ -146,8 +190,46 @@ namespace MWRender
             if (node.valid())
                 node->setMatrix(source);
         mClinchSourcePose.clear();
+        // The fitters captured the already aimed limbs. Remove their edits
+        // before restoring the pre-pitch source, otherwise the fit could put
+        // that additive rotation back on a bone with no animation track.
+        restoreArmPitch();
         if (mSkeleton)
             mSkeleton->markDirty();
+    }
+
+    std::optional<osg::Vec3f> NpcAnimation::groundFinisherStrikeOffset(std::string_view group, float pitch)
+    {
+        const float hit = getTextKeyTime(std::string(group) + ": hit");
+        const bool sweeping = hasPolearmViewmodel();
+        const bool dualDagger = mViewmodelSet == BrutalViewmodel_Dagger;
+        const auto mount = sampleBoneInModelSpace(
+            group, dualDagger ? "Brutal Left Weapon" : "Weapon Bone", hit + (sweeping ? .018f : 0.f));
+        const auto eye = sampleBoneInModelSpace(group, "Brutal Camera Pivot", hit);
+        const auto carrier = sampleBoneInModelSpace(group, "Brutal Camera Carrier", hit);
+        const auto root = nodeWorld(mObjectRoot);
+        if (hit < 0.f || !mount || !eye || !carrier || !root)
+            return std::nullopt;
+
+        float reach = getClinchBladeRange().z();
+        if (reach <= 0.f)
+            return std::nullopt;
+        if (sweeping)
+            reach = std::min(reach * .65f, 38.f);
+
+        const osg::Vec3f pivot = eye->getTrans() + carrier->getTrans();
+        const osg::Quat tilt(pitch, -osg::X_AXIS);
+        const osg::Vec3f strikingPoint = osg::Vec3f(0.f, reach, 0.f) * *mount;
+        const osg::Vec3f worldPoint = (pivot + tilt * (strikingPoint - pivot)) * *root;
+        const auto& actor = mPtr.getRefData().getPosition();
+        return osg::Quat(actor.rot[2], osg::Z_AXIS) * (worldPoint - actor.asVec3());
+    }
+
+    float NpcAnimation::groundFinisherCameraDrop(std::string_view group, float time) const
+    {
+        const auto carrier = sampleBoneInModelSpace(group, "Brutal Camera Carrier", time);
+        const auto root = nodeWorld(mObjectRoot);
+        return carrier && root ? -osg::Matrixf::transform3x3(osg::Vec3f(carrier->getTrans()), *root).z() : 0.f;
     }
 
     void NpcAnimation::fitSwordClinchPose(osg::NodeVisitor& visitor)
@@ -163,6 +245,8 @@ namespace MWRender
             mClinchWasContest = false;
             mClinchLastCorrection = {};
             mClinchExitCorrection = {};
+            mClinchShouldersActive = false;
+            mClinchShoulderWeight = mClinchShoulderExitWeight = 0.f;
             return;
         }
         auto& stats = mPtr.getClass().getCreatureStats(mPtr);
@@ -170,12 +254,14 @@ namespace MWRender
             return;
         const double now = visitor.getFrameStamp()->getSimulationTime();
         const bool contest = stats.mBrutalClinchActive && stats.mBrutalClinchPhase <= 2;
+        const bool polearm = hasPolearmViewmodel();
         auto world = MWBase::Environment::get().getWorld();
-        auto* opponent = stats.mBrutalClinchOpponent.isEmpty() ? nullptr
-            : dynamic_cast<NpcAnimation*>(world->getAnimation(stats.mBrutalClinchOpponent));
+        auto* opponent = stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty() ? nullptr
+            : dynamic_cast<NpcAnimation*>(world->getAnimation(stats.mBrutalClinchOpponent.ptrOrEmpty()));
         const auto playerMatrix = nodeWorld(getWeaponNode());
         const auto opponentMatrix = opponent ? nodeWorld(opponent->getWeaponNode()) : std::nullopt;
         osg::Vec3f correction;
+        float polearmExit = 0.f;
         audit.frame = visitor.getTraversalNumber();
         audit.phase = stats.mBrutalClinchPhase;
         audit.elapsed = stats.mBrutalClinchElapsed;
@@ -186,13 +272,10 @@ namespace MWRender
             if (mClinchPoseId != stats.mBrutalClinchId)
             {
                 mClinchPoseId = stats.mBrutalClinchId;
-                mClinchEntryTime = now;
                 mClinchExitCorrection = {};
             }
-            // The pair is placed while the guard pose still holds. Fitting that pose to the blade
-            // just placed would throw the arms at the camera, so the fit starts with the contest.
-            if (stats.mBrutalClinchPhase < 2)
-                mClinchEntryTime = now;
+            // Follow the running entry clip while the pair approaches. A separate
+            // alignment gate would snap the fit on after the arms have settled.
             audit.active = true;
             audit.playerHilt = playerMatrix->getTrans();
             audit.opponentHilt = opponentMatrix->getTrans();
@@ -210,7 +293,7 @@ namespace MWRender
             audit.clamped = correction.length2() > maximumCorrection * maximumCorrection;
             if (audit.clamped)
                 correction *= maximumCorrection / correction.length();
-            audit.weight = smooth(static_cast<float>(now - mClinchEntryTime) / blendTime);
+            audit.weight = smooth(audit.sourceElapsed / blendTime);
             correction *= audit.weight;
             mClinchLastCorrection = correction;
             mClinchWasContest = true;
@@ -228,9 +311,28 @@ namespace MWRender
             const float fade = 1.f - smooth(static_cast<float>(now - mClinchExitTime) / .2f);
             correction = mClinchExitCorrection * fade;
             audit.weight = fade;
+            if (polearm && stats.mBrutalClinchActive && stats.mBrutalClinchPhase >= 3)
+                polearmExit = 1.f - smooth(static_cast<float>(now - mClinchExitTime) / .55f);
         }
+        // Diagnostics only: compare the authored contest pose without any fit.
+        if (std::getenv("BRUTAL_CLINCH_FIT_DIAGNOSTICS_OFF"))
+            correction = {};
         audit.correction = correction;
-        if (correction.length2() < 1e-8f && !audit.active)
+        const bool daggerShoulders = mViewmodelSet == BrutalViewmodel_Dagger && mBodyAwarenessAnimation;
+        const bool shouldersActive = daggerShoulders && stats.mBrutalClinchActive;
+        if (!shouldersActive && mClinchShouldersActive)
+            mClinchShoulderExitWeight = mClinchShoulderWeight;
+        mClinchShouldersActive = shouldersActive;
+        const float shoulderWeight = !daggerShoulders ? 0.f
+            : shouldersActive ? (contest ? smooth(audit.sourceElapsed / blendTime) : 1.f)
+                              : mClinchShoulderExitWeight * smooth(stats.mBrutalClinchBlendOut / blendTime);
+        mClinchShoulderWeight = shoulderWeight;
+        if (std::getenv("BRUTAL_CLINCH_SHOULDER_AUDIT"))
+            Log(Debug::Info) << "ClinchShoulders frame=" << audit.frame << " active=" << shouldersActive
+                             << " source=" << audit.sourceElapsed << " weight=" << shoulderWeight
+                             << " exitFrom=" << mClinchShoulderExitWeight
+                             << " remaining=" << stats.mBrutalClinchBlendOut;
+        if (correction.length2() < 1e-8f && !audit.active && polearmExit <= 0.f && shoulderWeight <= 0.f)
             return;
 
         const auto cameraBefore = getBoneWorldMatrix("Camera");
@@ -238,25 +340,163 @@ namespace MWRender
             const auto found = getNodeMap().find(std::string(name));
             return found == getNodeMap().end() ? nullptr : found->second.get();
         };
-        std::array<osg::MatrixTransform*, 2> clavicles{
-            clavicleNode("Bip01 L Clavicle"), clavicleNode("Bip01 R Clavicle") };
+        std::array<osg::MatrixTransform*, 2> clavicles{ clavicleNode("Bip01 L Clavicle"),
+            clavicleNode("Bip01 R Clavicle") };
         if (!clavicles[0] || !clavicles[1])
             return;
-        for (auto* clavicle : clavicles)
+        // The fit shifts both clavicles rigidly. It must never bring the arms' own
+        // shoulder ends into the first-person view (a sloped stair, a spear held
+        // wide): shorten the shift until no more of the shoulders is on screen
+        // than in the authored pose.
+        audit.exposureScale = 1.f;
+        const bool pairedGrip = hasPairedViewmodel() || polearm;
+        if (auto* camera = world->getCamera(); camera && !pairedGrip)
         {
-            auto paths = clavicle->getParentalNodePaths();
-            if (paths.empty())
+            const osg::Matrixf view = camera->getViewMatrix();
+            double fov = mFirstPersonFieldOfView, aspect = 1., near = 1., far = 8192.;
+            camera->getProjectionMatrix().getPerspective(fov, aspect, near, far);
+            const float tanY = std::tan(osg::DegreesToRadians(float(mFirstPersonFieldOfView)) * .5f) * 1.05f;
+            const float tanX = tanY * float(aspect);
+            std::vector<osg::Vec3f> points;
+            for (const char* side : { "Bip01 L ", "Bip01 R " })
             {
-                restoreTransientPose();
-                return;
+                const auto clavicle = getBoneWorldMatrix(std::string(side) + "Clavicle");
+                const auto upper = getBoneWorldMatrix(std::string(side) + "UpperArm");
+                const auto fore = getBoneWorldMatrix(std::string(side) + "Forearm");
+                if (!clavicle || !upper || !fore)
+                    continue;
+                for (float t : { .5f, 1.f })
+                    points.push_back(clavicle->getTrans() * (1.f - t) + upper->getTrans() * t);
+                for (float t : { .25f, .5f, .75f })
+                    points.push_back(upper->getTrans() * (1.f - t) + fore->getTrans() * t);
             }
-            paths.front().pop_back();
-            const osg::Matrixf parentInverse = osg::Matrixf::inverse(osg::computeLocalToWorld(paths.front()));
-            const osg::Matrixf source = clavicle->getMatrix();
-            mClinchSourcePose.emplace_back(clavicle, source);
-            osg::Matrixf fitted = source;
-            fitted.setTrans(source.getTrans() + osg::Matrixf::transform3x3(correction, parentInverse));
-            clavicle->setMatrix(fitted);
+            // Sleeves and pauldrons are thicker than the bones: test spheres, not points.
+            constexpr float radius = 7.f;
+            const float slackX = radius * std::sqrt(1.f + tanX * tanX), slackY = radius * std::sqrt(1.f + tanY * tanY);
+            const auto visible = [&](const osg::Vec3f& shift) {
+                int count = 0;
+                for (const auto& point : points)
+                {
+                    const osg::Vec3f v = (point + shift) * view;
+                    const float depth = -v.z();
+                    if (depth > float(near) - radius && std::abs(v.x()) < depth * tanX + slackX
+                        && std::abs(v.y()) < depth * tanY + slackY)
+                        ++count;
+                }
+                return count;
+            };
+            const int authored = visible(osg::Vec3f());
+            float scale = 1.f;
+            while (scale > 0.f && visible(correction * scale) > authored)
+                scale = std::max(0.f, scale - .125f);
+            audit.exposureScale = scale;
+            correction *= scale;
+            audit.correction = correction;
+        }
+        if (pairedGrip)
+        {
+            std::array<GripArm, 2> arms;
+            osg::Matrixf fitted;
+            const auto local = [](osg::MatrixTransform* bone) { return osg::Matrixf(bone->getMatrix()); };
+            const float yaw = mPtr.getRefData().getPosition().rot[2];
+            // The high polearm grip brings the dominant elbow into view at
+            // the side. The close grip needs the same help on the support arm.
+            GripArmLimits limits;
+            limits.clavicleTurn = osg::DegreesToRadians(polearm ? 25.f : 33.f);
+            auto& elbow = limits.elbows[polearm ? 0 : 1];
+            elbow.guide.set(std::sin(yaw), std::cos(yaw), polearm ? -.4f : .6f);
+            elbow.turn = osg::DegreesToRadians(polearm ? 55.f : 42.f) * audit.weight;
+            if (polearmExit > 0.f)
+            {
+                // The release folds the dominant arm back toward the camera.
+                // Support its elbow longer than the fading blade correction.
+                elbow.guide -= osg::Vec3f(std::cos(yaw), -std::sin(yaw), 0.f) * (.35f * polearmExit);
+                elbow.turn = osg::DegreesToRadians(72.f) * polearmExit;
+            }
+            if (!solveSharedGripArms(
+                    getNodeMap(), osg::Matrixf::translate(correction), {}, local, arms, fitted, limits))
+                return;
+            for (const auto& arm : arms)
+            {
+                if (arm.clavicle)
+                {
+                    mClinchSourcePose.emplace_back(arm.clavicle, arm.clavicleSource);
+                    arm.clavicle->setMatrix(arm.clavicleResult);
+                }
+                for (std::size_t joint = 0; joint < arm.bones.size(); ++joint)
+                {
+                    mClinchSourcePose.emplace_back(arm.bones[joint], arm.source[joint]);
+                    arm.bones[joint]->setMatrix(arm.result[joint]);
+                }
+            }
+            audit.correction = fitted.getTrans();
+            if (contest)
+                mClinchLastCorrection = audit.correction;
+        }
+        else
+            for (auto* clavicle : clavicles)
+            {
+                auto paths = clavicle->getParentalNodePaths();
+                if (paths.empty())
+                {
+                    restoreTransientPose();
+                    return;
+                }
+                paths.front().pop_back();
+                const osg::Matrixf parentInverse = osg::Matrixf::inverse(osg::computeLocalToWorld(paths.front()));
+                const osg::Matrixf source = clavicle->getMatrix();
+                const auto wall = std::find_if(mSwordWallSourcePose.begin(), mSwordWallSourcePose.end(),
+                    [clavicle](const auto& entry) { return entry.first.get() == clavicle; });
+                mClinchSourcePose.emplace_back(clavicle, wall == mSwordWallSourcePose.end() ? source : wall->second);
+                osg::Matrixf fitted = source;
+                fitted.setTrans(source.getTrans() + osg::Matrixf::transform3x3(correction, parentInverse));
+                clavicle->setMatrix(fitted);
+            }
+        if (shoulderWeight > 0.f)
+        {
+            // The anatomical import preserves the palm and native segment
+            // lengths by translating the clavicle. In this high dagger pose
+            // that leaves the open sleeve ends in front of the eye. Attach the
+            // shoulders to the player's body and span only the upper arm to
+            // the existing elbow. Forearms, palms, grips and blades retain
+            // their evaluated world transforms, including the contact fit.
+            for (const char* prefix : { "Bip01 L ", "Bip01 R " })
+            {
+                auto* clavicle = clavicleNode(std::string(prefix) + "Clavicle");
+                auto* upper = clavicleNode(std::string(prefix) + "UpperArm");
+                auto* fore = clavicleNode(std::string(prefix) + "Forearm");
+                const auto bodyClavicle = mBodyAwarenessAnimation->getBoneWorldMatrix(std::string(prefix) + "Clavicle");
+                const auto bodyUpper = mBodyAwarenessAnimation->getBoneWorldMatrix(std::string(prefix) + "UpperArm");
+                const auto clavicleWorld = nodeWorld(clavicle), upperWorld = nodeWorld(upper), foreWorld = nodeWorld(fore);
+                if (!clavicle || !upper || !fore || !bodyClavicle || !bodyUpper || !clavicleWorld || !upperWorld || !foreWorld)
+                    continue;
+                const osg::Vec3f shoulder = upperWorld->getTrans();
+                const osg::Vec3f attached = shoulder * (1.f - shoulderWeight) + bodyUpper->getTrans() * shoulderWeight;
+                osg::Vec3f along = foreWorld->getTrans() - shoulder;
+                osg::Vec3f target = foreWorld->getTrans() - attached;
+                const float length = along.normalize(), span = target.normalize();
+                if (length < .001f || span < .001f)
+                    continue;
+                osg::Matrixf stretch;
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        stretch(row, col) += (span / length - 1.f) * along[row] * along[col];
+                osg::Quat turn;
+                turn.makeRotate(along, target);
+                const osg::Matrixf attachedUpper = *upperWorld * osg::Matrixf::translate(-shoulder) * stretch
+                    * osg::Matrixf::rotate(turn) * osg::Matrixf::translate(attached);
+                osg::Matrixf attachedClavicle = *clavicleWorld;
+                attachedClavicle.setTrans(
+                    clavicleWorld->getTrans() * (1.f - shoulderWeight) + bodyClavicle->getTrans() * shoulderWeight);
+                const osg::Matrixf parent = osg::Matrixf::inverse(clavicle->getMatrix()) * *clavicleWorld;
+                for (auto* bone : { clavicle, upper, fore })
+                    if (std::ranges::none_of(
+                            mClinchSourcePose, [bone](const auto& entry) { return entry.first.get() == bone; }))
+                        mClinchSourcePose.emplace_back(bone, bone->getMatrix());
+                clavicle->setMatrix(attachedClavicle * osg::Matrixf::inverse(parent));
+                upper->setMatrix(attachedUpper * osg::Matrixf::inverse(attachedClavicle));
+                fore->setMatrix(*foreWorld * osg::Matrixf::inverse(attachedUpper));
+            }
         }
         if (mSkeleton)
             mSkeleton->markDirty();
@@ -270,8 +510,8 @@ namespace MWRender
         mObjectRoot->accept(bounds);
 
         const auto cameraAfter = getBoneWorldMatrix("Camera");
-        audit.cameraError = cameraBefore && cameraAfter
-            ? (cameraAfter->getTrans() - cameraBefore->getTrans()).length() : 0.f;
+        audit.cameraError
+            = cameraBefore && cameraAfter ? (cameraAfter->getTrans() - cameraBefore->getTrans()).length() : 0.f;
         if (audit.active)
         {
             // Measure the final rendered matrices, not the requested offset.

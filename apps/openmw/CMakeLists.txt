@@ -18,8 +18,8 @@ set(OPENMW_HEADERS
 source_group(apps/openmw FILES main.cpp androidmain.cpp ${OPENMW_SOURCES} ${OPENMW_HEADERS} ${OPENMW_RESOURCES})
 
 add_openmw_dir (mwrender
-    actors objects renderingmanager animation rotatecontroller jigglebonecontroller jiggleglute verletclothcontroller jiggleautorig sky skyutil npcanimation clinchpose swordwallcontact npcblood bisection limbsevering esm4npcanimation clinchpose swordwallcontact npcblood bisection limbsevering vismask
-    creatureanimation effectmanager util renderinginterface pathgrid rendermode weaponanimation screenshotmanager
+    actors objects renderingmanager animation rotatecontroller jigglebonecontroller jiggleglute verletclothcontroller jiggleautorig sky skyutil npcanimation clinchpose npcguardpose npcguardtwopose swordwallcontact objectgrip npcblood brutalblood bisection limbsevering esm4npcanimation vismask
+    creatureanimation effectmanager util renderinginterface pathgrid rendermode weaponanimation projectilemodel screenshotmanager
     joltdebugdraw globalmap characterpreview camera localmap water terrainstorage ripplesimulation
     renderbin actoranimation landmanager navmesh actorspaths recastmesh fogmanager objectpaging groundcover
     postprocessor pingpongcull luminancecalculator pingpongcanvas transparentpass precipitationocclusion ripples
@@ -81,7 +81,7 @@ add_openmw_dir (mwworld
     worldmodel localscripts customdata inventorystore ptr actionopen actionread actionharvest
     actionequip timestamp actionalchemy cellstore actionapply actioneat
     store esmstore fallback actionrepair actionsoulgem livecellref actiondoor
-    contentloader esmloader actiontrap cellreflist cellref weather projectilemanager
+    contentloader esmloader actiontrap cellreflist cellref weather projectilemanager surfacematerial
     cellpreloader datetimemanager groundcoverstore magiceffects cell ptrregistry
     positioncellgrid
     )
@@ -90,7 +90,7 @@ add_openmw_dir (mwphysics
     physicssystem trace collisiontype actor convert object heightfield collisionshapeconfig
     stepper movementsolver projectile raycasting mtphysics water dynamicobject
     ragdollbuilder ragdollwrapper skeletonmapper
-    ragdoll creaturerig
+    ragdoll creaturerig brutalphysics
     )
 
 add_openmw_dir (mwclass

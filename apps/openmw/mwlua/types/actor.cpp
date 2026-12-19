@@ -1,6 +1,7 @@
 #include "../../mwphysics/collisiontype.hpp"
 #include <limits>
 #include "../../mwphysics/creaturerig.hpp"
+#include "../../mwphysics/ragdoll.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -9,6 +10,7 @@
 
 #include <components/detournavigator/agentbounds.hpp>
 #include <components/lua/luastate.hpp>
+#include <components/lua/serialization.hpp>
 #include <components/misc/finitevalues.hpp>
 #include <components/settings/values.hpp>
 
@@ -18,14 +20,19 @@
 #include "apps/openmw/mwbase/world.hpp"
 #include "apps/openmw/mwmechanics/actorutil.hpp"
 #include "apps/openmw/mwmechanics/brutaloptions.hpp"
+#include "apps/openmw/mwmechanics/combat.hpp"
 #include "apps/openmw/mwmechanics/weapontype.hpp"
 #include "apps/openmw/mwmechanics/creaturestats.hpp"
 #include "apps/openmw/mwmechanics/drawstate.hpp"
+#include "apps/openmw/mwmechanics/npcstats.hpp"
 #include "apps/openmw/mwphysics/raycasting.hpp"
 #include "apps/openmw/mwrender/animation.hpp"
+#include "apps/openmw/mwrender/brutalblood.hpp"
 #include "apps/openmw/mwrender/camera.hpp"
 #include "apps/openmw/mwrender/npcanimation.hpp"
+#include "apps/openmw/mwrender/npcblood.hpp"
 #include "apps/openmw/mwworld/class.hpp"
+#include "apps/openmw/mwworld/datetimemanager.hpp"
 #include "apps/openmw/mwworld/inventorystore.hpp"
 #include "apps/openmw/mwworld/worldmodel.hpp"
 
@@ -467,6 +474,39 @@ namespace MWLua
             const auto ptr = object.ptr();
             return ptr.getClass().isActor() && ptr.getClass().getCreatureStats(ptr).mBrutalAdrenalineEffectActive;
         };
+        actor["isPlayerInCombat"] = [](const Object& object) {
+            const auto ptr = object.ptr();
+            return ptr == MWMechanics::getPlayer() && MWMechanics::isPlayerInCombat();
+        };
+        actor["getBrutalActiveHealed"] = [](const Object& object) -> double {
+            const auto ptr = object.ptr();
+            return ptr.getClass().isActor() ? ptr.getClass().getCreatureStats(ptr).mBrutalActiveHealed : 0.0;
+        };
+        actor["isBrutalStrikeCommitted"] = [](const Object& object) -> bool {
+            const auto ptr = object.ptr();
+            return ptr.getClass().isActor() && ptr.getClass().getCreatureStats(ptr).mBrutalStrikeCommitted;
+        };
+        actor["isBrutalCombatAction"] = [](const Object& object) -> bool {
+            const auto ptr = object.ptr();
+            return ptr.getClass().isActor() && ptr.getClass().getCreatureStats(ptr).mBrutalCombatAction;
+        };
+        actor["getPlayerCombatEnemyCount"] = [](const Object& object) -> int {
+            const auto ptr = object.ptr();
+            if (ptr != MWMechanics::getPlayer())
+                return 0;
+            const auto enemies = MWBase::Environment::get().getMechanicsManager()->getActorsFighting(ptr);
+            const osg::Vec3f pos = ptr.getRefData().getPosition().asVec3();
+            int count = 0;
+            for (const auto& enemy : enemies)
+            {
+                if (enemy.isEmpty() || !enemy.getClass().isActor()
+                    || enemy.getClass().getCreatureStats(enemy).isDead())
+                    continue;
+                if ((enemy.getRefData().getPosition().asVec3() - pos).length2() <= 600.f * 600.f)
+                    ++count;
+            }
+            return count;
+        };
 
         // Keep requested values separately: a master toggle must not erase component preferences.
         // The permanent Lua section remains authoritative across loads.
@@ -477,37 +517,84 @@ namespace MWLua
             brutalOptions = {
                 {"enabled", g.mBrutalEnabled}, {"dualWield", MWMechanics::sBrutalDualWield}, {"adrenalineHud", g.mBrutalAdrenalineHud}, {"classicFirstPerson", g.mBrutalClassicFirstPerson},
                 {"classicNpcAnimations", g.mBrutalClassicNpcAnimations}, {"firstPersonBody", g.mBrutalFirstPersonBody},
+                {"firstPersonIdleHands", g.mBrutalFirstPersonIdleHands},
                 {"dismemberment", g.mBrutalDismemberment}, {"npcCombatTweaks", g.mDarkMessiahNpcCombat},
                 {"guaranteedHits", g.mMeleeContactAlwaysHits}, {"ragdoll", g.mBrutalRagdoll},
+                {"playerDeathScene", g.mBrutalPlayerDeathScene}, {"damageFlash", g.mBrutalDamageFlash},
+                {"lowHealthVignette", g.mBrutalLowHealthVignette},
+                {"groundFinisher", g.mBrutalGroundFinisher}, {"backstab", g.mBrutalBackstab},
                 {"ragdollEnhancements", g.mRagdollEnhancement}, {"npcStandup", g.mDarkMessiahStandUp},
                 {"ragdollSoftStops", g.mRagdollSoftStops}, {"ragdollNeutralPose", g.mRagdollNeutralPose},
                 {"ragdollLimbResponse", g.mRagdollLimbResponse}, {"ragdollSelfCollision", g.mRagdollSelfCollision}, {"dynamicProps", g.mBrutalDynamicProps},
                 {"equipmentPhysics", g.mBrutalEquipmentPhysics}, {"meleeGeometry", g.mBrutalMeleeGeometry},
                 {"impactEffects", g.mBrutalImpactEffects}, {"bloodDecals", g.mNpcBloodDecals},
+                {"weaponBlood", g.mBrutalWeaponBlood}, {"worldBlood", g.mBrutalWorldBlood},
                 {"kineticMovement", g.mKineticPlayerMovement}, {"activeBlocking", g.mPlayerActiveShieldBlock},
                 {"swordParry", g.mDarkMessiahSwordParry}, {"comboAttacks", g.mDarkMessiahComboAttacks},
                 {"npcStagger", g.mNpcHurtHealthFraction > 0.f}, {"hitRecovery", !g.mPlayerHitRecovery},
-                {"stamina", g.mBrutalStamina}, {"wallBounce", g.mBrutalWallBounce},
+                {"woundedNpcs", g.mBrutalWoundedNpcs}, {"npcFlee", g.mBrutalNpcFlee},
+                {"npcWeaponPickup", g.mBrutalNpcWeaponPickup},
+                {"stamina", g.mBrutalStamina}, {"staminaRegen", g.mBrutalStaminaRegen},
+                {"staminaCombat", g.mBrutalStaminaCombat}, {"staminaSprint", g.mBrutalStaminaSprint},
+                {"staminaVanillaMovement", g.mBrutalStaminaVanillaMovement}, {"wallBounce", g.mBrutalWallBounce},
                 {"controlsEnabled", g.mBrutalControlsEnabled}, {"slide", g.mBrutalSlide}, {"clinch", g.mBrutalClinch}, {"fastAttacks", g.mBrutalFastAttacks},
-                {"combatSounds", g.mBrutalCombatSounds}, {"bloodEffects", g.mBrutalBloodEffects},
-                {"sparkEffects", g.mBrutalSparkEffects}, {"kickAlwaysRagdoll", g.mBrutalKickAlwaysRagdoll}
+                {"combatSounds", g.mBrutalCombatSounds}, {"heroVoice", g.mBrutalHeroVoice},
+                {"deathVoiceInterrupt", g.mBrutalDeathVoiceInterrupt}, {"bloodEffects", g.mBrutalBloodEffects},
+                {"sparkEffects", g.mBrutalSparkEffects}, {"kickAlwaysRagdoll", g.mBrutalKickAlwaysRagdoll},
+                {"swapSideAttacks", g.mBrutalSwapSideAttacks},
+                {"objectGrab", g.mBrutalObjectGrab}
             };
         };
         actor["hasBrutalOption"] = [initialiseOptions](const std::string& name) {
             initialiseOptions();
             return brutalOptions.contains(name);
         };
+        actor["setBrutalRagdollWeaponDrop"] = [context](const SelfObject& self, float chance) {
+            if (self.ptr() != MWMechanics::getPlayer())
+                throw std::runtime_error("Brutal options require player SELF");
+            context.mLuaManager->addAction(
+                [chance] { Settings::game().mBrutalRagdollWeaponDrop.set(std::clamp(chance, 0.f, 1.f)); });
+        };
+        actor["getBrutalRagdollWeaponDrop"] = [] { return Settings::game().mBrutalRagdollWeaponDrop.get(); };
+        actor["setBrutalGroundFinisherHealth"] = [context](const SelfObject& self, int percentage) {
+            if (self.ptr() != MWMechanics::getPlayer())
+                throw std::runtime_error("Brutal options require player SELF");
+            context.mLuaManager->addAction(
+                [percentage] { Settings::game().mBrutalGroundFinisherHealth.set(percentage); });
+        };
+        actor["setBrutalStaminaJump"] = [context](const SelfObject& self, int mode) {
+            if (self.ptr() != MWMechanics::getPlayer())
+                throw std::runtime_error("Brutal options require player SELF");
+            context.mLuaManager->addAction(
+                [mode] { Settings::game().mBrutalStaminaJump.set(std::clamp(mode, 0, 2)); });
+        };
+        actor["getBrutalStaminaJump"] = [] {
+            const auto& g = Settings::game();
+            return (g.mBrutalEnabled && g.mBrutalStamina) ? g.mBrutalStaminaJump.get() : 2;
+        };
         actor["getBrutalOption"] = [initialiseOptions](std::string name) -> bool {
             initialiseOptions();
+            if (name == "physicalProjectiles")
+                name = "dynamicProps";
             if (!brutalOptions.contains(name)) throw std::runtime_error("Unknown Brutal option: " + name);
             if (name == "enabled") return brutalOptions.at(name);
-            if (!brutalOptions.at("enabled")) return name == "classicFirstPerson" || name == "classicNpcAnimations";
-            if (name == "kickAlwaysRagdoll") return brutalOptions.at("ragdoll") && brutalOptions.at(name);
+            if (!brutalOptions.at("enabled"))
+                return name == "classicFirstPerson" || name == "classicNpcAnimations" || name == "staminaVanillaMovement";
+            if (name == "firstPersonIdleHands")
+                return brutalOptions.at("firstPersonBody") && brutalOptions.at(name);
+            if (name == "kickAlwaysRagdoll" || name == "dismemberment")
+                return brutalOptions.at("ragdoll") && brutalOptions.at(name);
+            if (name == "staminaRegen" || name == "staminaCombat" || name == "staminaSprint")
+                return brutalOptions.at("stamina") && brutalOptions.at(name);
+            if (name == "staminaVanillaMovement")
+                return !brutalOptions.at("stamina") || brutalOptions.at(name);
             return brutalOptions.at(name);
         };
         actor["setBrutalOption"] = [context, initialiseOptions](const SelfObject& self, std::string name, bool value) {
             if (self.ptr() != MWMechanics::getPlayer())
                 throw std::runtime_error("Brutal options require player SELF");
+            if (name == "physicalProjectiles")
+                name = "dynamicProps";
             context.mLuaManager->addAction([name=std::move(name), value, initialiseOptions] {
                 initialiseOptions();
                 if (!brutalOptions.contains(name)) throw std::runtime_error("Unknown Brutal option: " + name);
@@ -532,11 +619,17 @@ namespace MWLua
                 g.mBrutalClassicFirstPerson.set(!enabled || brutalOptions.at("classicFirstPerson"));
                 g.mBrutalClassicNpcAnimations.set(!enabled || brutalOptions.at("classicNpcAnimations"));
                 g.mBrutalFirstPersonBody.set(on("firstPersonBody"));
+                g.mBrutalFirstPersonIdleHands.set(on("firstPersonBody") && on("firstPersonIdleHands"));
                 g.mFirstPersonFullBody.set(false); // Body awareness and arms have independent owners.
                 g.mBrutalDismemberment.set(on("dismemberment"));
                 g.mDarkMessiahNpcCombat.set(on("npcCombatTweaks"));
                 g.mMeleeContactAlwaysHits.set(on("guaranteedHits"));
                 g.mBrutalRagdoll.set(on("ragdoll"));
+                g.mBrutalPlayerDeathScene.set(on("playerDeathScene"));
+                g.mBrutalDamageFlash.set(on("damageFlash"));
+                g.mBrutalLowHealthVignette.set(on("lowHealthVignette"));
+                g.mBrutalGroundFinisher.set(on("groundFinisher"));
+                g.mBrutalBackstab.set(on("backstab"));
                 g.mRagdollEnhancement.set(on("ragdoll") && on("ragdollEnhancements"));
                 g.mBrutalKickAlwaysRagdoll.set(on("kickAlwaysRagdoll") && on("ragdoll"));
                 g.mDarkMessiahStandUp.set(on("npcStandup") && on("ragdoll") && !g.mBrutalClassicNpcAnimations);
@@ -545,26 +638,41 @@ namespace MWLua
                 g.mRagdollLimbResponse.set(on("ragdollLimbResponse"));
                 g.mRagdollSelfCollision.set(on("ragdollSelfCollision"));
                 g.mBrutalDynamicProps.set(on("dynamicProps"));
+                g.mBrutalObjectGrab.set(on("objectGrab"));
                 g.mBrutalEquipmentPhysics.set(on("equipmentPhysics"));
                 g.mBrutalMeleeGeometry.set(on("meleeGeometry"));
                 g.mBrutalImpactEffects.set(on("impactEffects"));
                 g.mBrutalBloodEffects.set(on("bloodEffects"));
                 g.mBrutalSparkEffects.set(on("sparkEffects"));
                 g.mNpcBloodDecals.set(on("bloodDecals"));
+                g.mBrutalWeaponBlood.set(on("weaponBlood"));
+                g.mBrutalWorldBlood.set(on("worldBlood"));
                 g.mKineticPlayerMovement.set(on("kineticMovement"));
                 g.mPlayerActiveShieldBlock.set(on("activeBlocking"));
                 g.mDarkMessiahSwordParry.set(on("swordParry"));
                 g.mDarkMessiahComboAttacks.set(on("comboAttacks"));
                 g.mNpcHurtHealthFraction.set(on("npcStagger") ? .001f : 0.f);
                 g.mPlayerHitRecovery.set(!on("hitRecovery"));
-                g.mBrutalStamina.set(on("stamina"));
-                g.mPlayerFatigueRegenFraction.set(on("stamina") ? 1.f/18.f : 0.f);
+                g.mBrutalWoundedNpcs.set(on("woundedNpcs"));
+                g.mBrutalNpcFlee.set(on("npcFlee"));
+                g.mBrutalNpcWeaponPickup.set(on("npcWeaponPickup"));
+                const bool staminaOn = on("stamina");
+                g.mBrutalStamina.set(staminaOn);
+                g.mBrutalStaminaRegen.set(staminaOn && on("staminaRegen"));
+                g.mBrutalStaminaCombat.set(staminaOn && on("staminaCombat"));
+                g.mBrutalStaminaSprint.set(staminaOn && on("staminaSprint"));
+                g.mBrutalStaminaVanillaMovement.set(!staminaOn || on("staminaVanillaMovement"));
+                g.mPlayerFatigueRegenFraction.set(
+                    staminaOn && on("staminaRegen") ? MWMechanics::BrutalStamina::PlayerRegenFraction : 0.f);
                 g.mBrutalWallBounce.set(on("wallBounce"));
                 g.mBrutalControlsEnabled.set(on("controlsEnabled"));
                 g.mBrutalSlide.set(on("slide"));
                 g.mBrutalClinch.set(on("clinch"));
                 g.mBrutalFastAttacks.set(on("fastAttacks"));
+                g.mBrutalSwapSideAttacks.set(on("swapSideAttacks"));
                 g.mBrutalCombatSounds.set(on("combatSounds"));
+                g.mBrutalHeroVoice.set(on("heroVoice") && on("combatSounds"));
+                g.mBrutalDeathVoiceInterrupt.set(on("deathVoiceInterrupt"));
                 MWBase::World* world = MWBase::Environment::get().getWorld();
                 const auto player = MWMechanics::getPlayer();
                 const auto mechanics = MWBase::Environment::get().getMechanicsManager();
@@ -587,6 +695,8 @@ namespace MWLua
                 const auto reload = [world](const MWWorld::Ptr& ptr) {
                     if (auto* animation = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(ptr)))
                         animation->reloadBrutalAnimations();
+                    else if (auto* creature = dynamic_cast<MWRender::ActorAnimation*>(world->getAnimation(ptr)))
+                        creature->refreshCreatureBloodDecals();
                 };
                 if (!MWMechanics::brutalDualWield())
                 {
@@ -606,9 +716,44 @@ namespace MWLua
                 {
                     std::vector<MWWorld::Ptr> actors;
                     mechanics->getActorsInRange(player.getRefData().getPosition().asVec3(), 1e7f, actors);
-                    for (const auto& ptr : actors) if (ptr != player && ptr.getClass().isNpc()) reload(ptr);
+                    for (const auto& ptr : actors)
+                        if (ptr != player && (ptr.getClass().isNpc() || oldBlood != g.mNpcBloodDecals))
+                            reload(ptr);
                 }
             }, "SetBrutalOption");
+        };
+        actor["canHoldObject"] = [](const Object& object) {
+            const auto ptr = object.ptrOrEmpty();
+            return !ptr.isEmpty() && MWBase::Environment::get().getWorld()->canHoldObject(ptr);
+        };
+        actor["findDetachedGrabFragment"] = [](const SelfObject& self, Misc::FiniteVec3f from, Misc::FiniteVec3f to)
+            -> std::tuple<sol::optional<LObject>, unsigned> {
+            const auto [corpse, fragment]
+                = MWBase::Environment::get().getWorld()->findDetachedGrabFragment(self.ptr(), from, to);
+            if (corpse.isEmpty())
+                return { sol::nullopt, 0 };
+            return { LObject(corpse), fragment };
+        };
+        actor["setBrutalCarryingObject"] = [context](const SelfObject& self, bool carrying) {
+            if (self.ptr() != MWMechanics::getPlayer())
+                throw std::runtime_error("setBrutalCarryingObject requires player SELF");
+            auto& immediateStats = self.ptr().getClass().getCreatureStats(self.ptr());
+            immediateStats.mBrutalCarryingObject = carrying;
+            if (carrying)
+            {
+                immediateStats.setDrawState(MWMechanics::DrawState::Nothing);
+                immediateStats.mBrutalBlockRequested = immediateStats.mBrutalBlockRaised
+                    = immediateStats.mBrutalParry = false;
+            }
+            context.mLuaManager->addAction([object = Object(self), carrying] {
+                const auto ptr = object.ptrOrEmpty();
+                if (ptr.isEmpty() || !ptr.getClass().isActor())
+                    return;
+                auto& stats = ptr.getClass().getCreatureStats(ptr);
+                if (stats.mBrutalCarryingObject != carrying)
+                    return;
+                MWBase::Environment::get().getMechanicsManager()->forceStateUpdate(ptr);
+            }, "SetBrutalCarryingObject");
         };
         actor["armPowerStrike"] = [context](const SelfObject& self, std::string token,
             sol::optional<Misc::FiniteFloat> multiplier, sol::optional<Misc::FiniteFloat> minimumStrength) {
@@ -625,12 +770,13 @@ namespace MWLua
                 const auto it = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
                 if (it == inv.end() || it->getType() != ESM::Weapon::sRecordId) return;
                 const int type = it->get<ESM::Weapon>()->mBase->mData.mType;
-                // Finishers work with every melee weapon, one- and two-handed.
-                if (MWMechanics::getWeaponType(type)->mWeaponClass != ESM::WeaponType::Melee) return;
+                if (MWMechanics::getWeaponType(type)->mWeaponClass != ESM::WeaponType::Melee
+                    && !(MWMechanics::physicalProjectiles() && MWMechanics::supportsRangedFinisher(type)))
+                    return;
                 auto& armed = ptr.getClass().getCreatureStats(ptr).mPowerStrike;
                 if (ptr.getClass().getCreatureStats(ptr).mLastConsumedPowerStrikeToken != token
                     && (armed.token.empty() || armed.token == token))
-                    armed = { token, *it, mult, minimum };
+                    armed = { token, MWWorld::SafePtr(*it), mult, minimum };
             }, "ArmPowerStrike");
         };
         actor["cancelPowerStrike"] = [context](const SelfObject& self, std::string token) {
@@ -642,23 +788,40 @@ namespace MWLua
                 if (armed.token == token) armed = {};
             }, "CancelPowerStrike");
         };
-        actor["getPowerStrikeToken"] = [](const SelfObject& self) {
-            if (self.ptr() != MWMechanics::getPlayer()) throw std::runtime_error("Power strike requires player SELF");
-            const auto& armed = self.ptr().getClass().getCreatureStats(self.ptr()).mPowerStrike;
-            return armed.token;
+        actor["getPowerStrikeToken"] = [](const SelfObject& self, sol::optional<bool> consumed) {
+            if (self.ptr() != MWMechanics::getPlayer())
+                throw std::runtime_error("Power strike requires player SELF");
+            const auto& stats = self.ptr().getClass().getCreatureStats(self.ptr());
+            return consumed.value_or(false) ? stats.mLastConsumedPowerStrikeToken : stats.mPowerStrike.token;
         };
 
-        actor["stagger"] = [context](const SelfObject& self) {
+        actor["isAttackExhausted"] = [](const SelfObject& self) {
+            return MWMechanics::isBrutalMeleeExhausted(self.ptr());
+        };
+
+        actor["stagger"] = [context](const SelfObject& self, sol::optional<bool> light, sol::optional<bool> charged) {
             const auto initial = self.ptr();
             if (!initial.getClass().isActor() || initial == MWMechanics::getPlayer())
                 throw std::runtime_error("Stagger requires a non-player actor SELF");
             if (!initial.isInCell() || !initial.getRefData().isEnabled()
                 || initial.getClass().getCreatureStats(initial).isDead())
                 return false;
-            context.mLuaManager->addAction([object = Object(self)] {
+            context.mLuaManager->addAction([object = Object(self), light = light.value_or(false),
+                charged = charged.value_or(false)] {
                 const auto ptr = object.ptrOrEmpty();
                 if (ptr.isEmpty() || !ptr.isInCell() || !ptr.getRefData().isEnabled()) return;
-                MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr);
+                auto& stats = ptr.getClass().getCreatureStats(ptr);
+                auto& reaction = stats.mBrutalHitReaction;
+                const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+                if (light && (now < reaction.mProtectedUntil || now < reaction.mReplyUntil
+                        || now < reaction.mCounterUntil)) return;
+                if (charged && now < reaction.mHeavyProtectedUntil) return;
+                if (MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr))
+                {
+                    if (light) reaction.mLightReaction = true;
+                    if (charged && stats.mBrutalHeavyPressure >= 2 && now - stats.mBrutalLastHeavyPressureAt <= 6.)
+                        reaction.mHeavyReaction = true;
+                }
             }, "StaggerNpc");
             return true; // Accepted for the main-thread controller; death/unload is rechecked there.
         };
@@ -670,27 +833,51 @@ namespace MWLua
             const int required = options["requiredClicks"].get_or(3);
             const float duration = options["duration"].get_or(1.4333333f);
             const float distance = options["distance"].get_or(81.07684f);
+            const float cooldownPerTarget = options["cooldownPerTarget"].get_or(0.f);
+            const float globalCooldown = options["globalCooldown"].get_or(0.f);
+            const float entryGrace = options["entryGrace"].get_or(0.f);
+            const float minStamina = options["minStamina"].get_or(0.f);
+            const float staminaCost = options["staminaCost"].get_or(0.f);
+            const bool scaleClicks = options["scaleClicks"].get_or(false);
+            const bool scaleLossDamage = options["scaleLossDamage"].get_or(false);
             if (required < 1 || required > 30 || !std::isfinite(duration) || duration < .5f || duration > 5.f
-                || !std::isfinite(distance) || distance < 55.f || distance > 125.f)
-                throw std::runtime_error("Invalid clinch clicks [1,30], duration [.5,5], or distance [55,125]");
-            context.mLuaManager->addAction([object = Object(self), enabled, required, duration, distance] {
-                const auto ptr = object.ptrOrEmpty();
-                if (ptr.isEmpty()) return;
-                auto& stats = ptr.getClass().getCreatureStats(ptr);
-                stats.mBrutalClinchEnabled = enabled;
-                stats.mBrutalClinchRequiredClicks = required;
-                stats.mBrutalClinchDuration = duration;
-                stats.mBrutalClinchDistance = distance;
-                if (!enabled)
-                    MWBase::Environment::get().getMechanicsManager()->cancelSwordClinch(ptr, "disabled");
-            }, "ConfigureSwordClinch");
+                || !std::isfinite(distance) || distance < 55.f || distance > 125.f
+                || !std::isfinite(cooldownPerTarget) || cooldownPerTarget < 0.f || cooldownPerTarget > 120.f
+                || !std::isfinite(globalCooldown) || globalCooldown < 0.f || globalCooldown > 60.f
+                || !std::isfinite(entryGrace) || entryGrace < 0.f || entryGrace > 0.8f
+                || !std::isfinite(minStamina) || minStamina < 0.f || minStamina > 0.8f
+                || !std::isfinite(staminaCost) || staminaCost < 0.f || staminaCost > 0.5f)
+                throw std::runtime_error("Invalid clinch configuration");
+            context.mLuaManager->addAction(
+                [object = Object(self), enabled, required, duration, distance, cooldownPerTarget, globalCooldown,
+                    entryGrace, minStamina, staminaCost, scaleClicks, scaleLossDamage] {
+                    const auto ptr = object.ptrOrEmpty();
+                    if (ptr.isEmpty()) return;
+                    auto& stats = ptr.getClass().getCreatureStats(ptr);
+                    stats.mBrutalClinchEnabled = enabled;
+                    stats.mBrutalClinchRequiredClicks = required;
+                    stats.mBrutalClinchDuration = duration;
+                    stats.mBrutalClinchDistance = distance;
+                    stats.mBrutalClinchCooldownPerTarget = cooldownPerTarget;
+                    stats.mBrutalClinchGlobalCooldown = globalCooldown;
+                    stats.mBrutalClinchEntryGrace = entryGrace;
+                    stats.mBrutalClinchMinStamina = minStamina;
+                    stats.mBrutalClinchStaminaCost = staminaCost;
+                    stats.mBrutalClinchScaleClicks = scaleClicks;
+                    stats.mBrutalClinchScaleLossDamage = scaleLossDamage;
+                    if (!enabled)
+                        MWBase::Environment::get().getMechanicsManager()->cancelSwordClinch(ptr, "disabled");
+                },
+                "ConfigureSwordClinch");
         };
         actor["getSwordClinchState"] = [lua = context.mLua](const Object& object) {
             const auto& ptr = object.ptr();
+            if (!ptr.getClass().isActor())
+                throw std::runtime_error("getSwordClinchState requires an actor");
             const auto& stats = ptr.getClass().getCreatureStats(ptr);
             sol::table result(lua->unsafeState(), sol::create);
             result["active"] = stats.mBrutalClinchActive;
-            result["pending"] = !stats.mBrutalClinchActive && !stats.mBrutalClinchOpponent.isEmpty();
+            result["pending"] = !stats.mBrutalClinchActive && !stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty();
             result["id"] = stats.mBrutalClinchId;
             static constexpr std::array<std::string_view, 5> phases{ "idle", "align", "contest", "win", "lose" };
             result["phase"] = phases.at(stats.mBrutalClinchPhase);
@@ -703,10 +890,12 @@ namespace MWLua
             result["group"] = stats.mBrutalClinchPhase == 3 ? "brutal_clinch_win"
                 : stats.mBrutalClinchPhase == 4 ? "brutal_clinch_lose"
                 : stats.mBrutalClinchActive ? "brutal_clinch" : "";
-            if (!stats.mBrutalClinchOpponent.isEmpty()) result["opponent"] = LObject(stats.mBrutalClinchOpponent);
+            if (!stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty()) result["opponent"] = LObject(stats.mBrutalClinchOpponent.ptrOrEmpty());
             result["lastResultId"] = stats.mBrutalClinchLastResultId;
             result["lastResult"] = stats.mBrutalClinchLastResult;
             result["lastReason"] = stats.mBrutalClinchLastReason;
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            result["cooldownRemaining"] = std::max(0.0, stats.mBrutalClinchCooldownUntil - now);
             return result;
         };
         actor["_getSwordClinchGeometryForAudit"] = [lua = context.mLua](const SelfObject& self) {
@@ -729,6 +918,7 @@ namespace MWLua
             result["rawGap"] = a.rawGap;
             result["finalGap"] = a.finalGap;
             result["cameraError"] = a.cameraError;
+            result["exposureScale"] = a.exposureScale;
             result["correction"] = a.correction;
             result["requestedCorrection"] = a.requestedCorrection;
             result["playerHilt"] = a.playerHilt;
@@ -784,20 +974,21 @@ namespace MWLua
                 throw std::runtime_error("requestKineticSlide requires player SELF");
             context.mLuaManager->addAction([object = Object(self)] {
                 const auto ptr = object.ptrOrEmpty();
-                if (!ptr.isEmpty())
+                if (!ptr.isEmpty() && (!ptr.getClass().isNpc() || !ptr.getClass().getNpcStats(ptr).isWerewolf()))
                     ptr.getClass().getCreatureStats(ptr).mBrutalSlideRequested = true;
             }, "KineticSlide");
         };
         actor["tripKineticSlideNpc"] = [context](const SelfObject& self, const Object& target,
-                                               Misc::FiniteVec3f value) {
+                                               Misc::FiniteVec3f value, sol::optional<bool> brake) {
             if (self.ptr() != MWMechanics::getPlayer())
                 throw std::runtime_error("tripKineticSlideNpc requires player SELF");
             const osg::Vec3f kick = value;
             if (kick.length2() < 1.f || kick.length2() > 1000.f * 1000.f)
                 throw std::runtime_error("Slide trip velocity must be 1..1000 units/s");
+            const bool stopOnImpact = brake.value_or(false);
             // Queue directly from SELF: an additional global-script relay can
             // leave the standing hull in the way for another low-FPS frame.
-            context.mLuaManager->addAction([sourceObject = Object(self), target, kick] {
+            context.mLuaManager->addAction([sourceObject = Object(self), target, kick, stopOnImpact] {
                 const auto source = sourceObject.ptrOrEmpty(), victim = target.ptrOrEmpty();
                 const auto world = MWBase::Environment::get().getWorld();
                 if (source.isEmpty() || victim.isEmpty() || source != world->getPlayerPtr()
@@ -805,9 +996,12 @@ namespace MWLua
                     || source == victim || !victim.getClass().isActor()
                     || !victim.getRefData().isEnabled() || !victim.getRefData().getBaseNode())
                     return;
-                const auto& stats = source.getClass().getCreatureStats(source);
-                if (stats.isDead() || stats.isParalyzed() || stats.mBrutalSlidePhase == 0
-                    || !stats.mBrutalSlideLow || victim.getClass().getCreatureStats(victim).isDead())
+                auto& stats = source.getClass().getCreatureStats(source);
+                if (stats.isDead() || stats.isParalyzed()
+                    || (source.getClass().isNpc() && source.getClass().getNpcStats(source).isWerewolf())
+                    || stats.mBrutalSlidePhase == 0 || stats.mBrutalSlidePhase == 3
+                    || !stats.mBrutalSliding || !stats.mBrutalSlideLow
+                    || victim.getClass().getCreatureStats(victim).isDead())
                     return;
                 const auto sourcePosition = source.getRefData().getPosition().asVec3();
                 const auto targetPosition = victim.getRefData().getPosition().asVec3();
@@ -823,11 +1017,19 @@ namespace MWLua
                 // This handoff neither deals damage nor consumes a sword/kick
                 // charge. The existing knockdown owns physics and equipment.
                 world->applyNpcKick(victim, kick, source, true, true);
+                if (stopOnImpact)
+                {
+                    stats.mBrutalSlideImpactStop = true;
+                    stats.mBrutalSlideBrakeScale = std::min(stats.mBrutalSlideBrakeScale, .30f);
+                }
             }, "KineticSlideTrip");
             return true; // Request queued; the action revalidates current contact conditions.
         };
         actor["getKineticSlide"] = [context](const Object& object) {
-            const auto& stats = object.ptr().getClass().getCreatureStats(object.ptr());
+            const auto& ptr = object.ptr();
+            if (!ptr.getClass().isActor())
+                throw std::runtime_error("getKineticSlide requires an actor");
+            const auto& stats = ptr.getClass().getCreatureStats(ptr);
             sol::table result(context.mLua->unsafeState(), sol::create);
             result["phase"] = stats.mBrutalSlidePhase;
             result["moving"] = stats.mBrutalSliding;
@@ -841,16 +1043,28 @@ namespace MWLua
             return result;
         };
         // Read-only diagnosis of perceived player height against ordinary actors.
+        actor["canBrutalDismember"] = [](const Object& object) {
+            const auto& ptr = object.ptr();
+            if (ptr.isEmpty() || !ptr.getClass().isActor())
+                return false;
+            const auto* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr);
+            return MWPhysics::classifyHumanoidDismemberment(ptr, animation).allowed;
+        };
         actor["isHeadSevered"] = [](const Object& object) {
             const auto& ptr=object.ptr();
-            if(!ptr.getClass().isNpc())return false;
-            const auto* animation=dynamic_cast<const MWRender::NpcAnimation*>(
+            if(!ptr.getClass().isActor())return false;
+            const auto* animation=dynamic_cast<const MWRender::ActorAnimation*>(
                 MWBase::Environment::get().getWorld()->getAnimation(ptr));
             return animation&&animation->getDecapitationStats().at("severed")!=0;
         };
+        actor["getHeadCutPoseData"] = [](const Object& object) {
+            const auto* animation = dynamic_cast<const MWRender::ActorAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(object.ptr()));
+            return animation ? animation->getHeadCutPoseData() : std::string();
+        };
         actor["getTorsoSeveredPoseData"] = [](const Object& object) {
             const auto& ptr = object.ptr();
-            return ptr.getClass().isNpc()
+            return ptr.getClass().isActor()
                 ? MWBase::Environment::get().getWorld()->getNpcBisectionPoseData(ptr) : std::string();
         };
         actor["getSeveredLimbsMask"] = [](const Object& object) {
@@ -859,12 +1073,43 @@ namespace MWLua
         actor["getLimbSeveringPoseData"] = [](const Object& object) {
             return MWBase::Environment::get().getWorld()->getNpcLimbSeveringPoseData(object.ptr());
         };
+        actor["getRagdollPoseData"] = [](const Object& object) {
+            return MWBase::Environment::get().getWorld()->getNpcRagdollPoseData(object.ptr());
+        };
         actor["isTorsoSevered"] = [](const Object& object) {
             const auto& ptr = object.ptr();
-            if (!ptr.getClass().isNpc()) return false;
-            const auto* animation = dynamic_cast<const MWRender::NpcAnimation*>(
+            if (!ptr.getClass().isActor()) return false;
+            const auto* animation = dynamic_cast<const MWRender::ActorAnimation*>(
                 MWBase::Environment::get().getWorld()->getAnimation(ptr));
             return animation && animation->isTorsoSevered();
+        };
+        actor["_getDeathCameraClearanceForAudit"] = [lua = context.mLua](const SelfObject& self, const osg::Vec3f& eye,
+                                                     const osg::Vec3f& forward, const osg::Vec3f& right) {
+            if (self.ptr() != MWMechanics::getPlayer())
+                throw std::runtime_error("_getDeathCameraClearanceForAudit requires player SELF");
+            const auto* animation = dynamic_cast<const MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(self.ptr()));
+            sol::table state(lua->unsafeState(), sol::create);
+            if (animation)
+            {
+                for (const auto& [name, value] : animation->getDeathCameraClearanceForAudit(eye))
+                    state[name] = value;
+                if (const auto head = animation->getBoneWorldMatrix("Bip01 Head"))
+                {
+                    osg::Vec3f position, scale;
+                    osg::Quat orientation, stretch;
+                    head->decompose(position, orientation, scale, stretch);
+                    state["forwardInHead"] = orientation.inverse() * forward;
+                    state["rightInHead"] = orientation.inverse() * right;
+                }
+                if (const auto neck = animation->getBoneWorldMatrix("Bip01 Neck"))
+                {
+                    osg::Vec3f towardNeck = osg::Vec3f(neck->getTrans()) - eye;
+                    if (towardNeck.normalize() > .001f)
+                        state["neckAngle"] = osg::RadiansToDegrees(std::acos(std::clamp(towardNeck * forward, -1.f, 1.f)));
+                }
+            }
+            return state;
         };
         actor["_getHeightStateForAudit"] = [lua = context.mLua](const Object& object) {
             const auto& ptr = object.ptr();
@@ -879,10 +1124,16 @@ namespace MWLua
             state["renderScale"] = scale;
             state["collisionHalfExtents"] = world->getHalfExtents(ptr);
             state["visualHalfExtents"] = world->getHalfExtents(ptr, true);
+            state["onGround"] = world->isOnGround(ptr);
             const auto* animation = world->getAnimation(ptr);
             state["hasAnimation"] = animation != nullptr;
             if (!animation)
                 return state;
+            state["legsYawRadians"] = animation->getLegsYawRadians();
+            state["upperBodyYawRadians"] = animation->getUpperBodyYawRadians();
+            state["hasRootRotationController"] = animation->hasRootRotationControllerForAudit();
+            if (const auto root = animation->getBoneWorldMatrix("Bip01"))
+                state["rootForward"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), *root);
             for (const auto& [field, bone] : std::array<std::pair<const char*, const char*>, 16>{ {
                 { "head", "Bip01 Head" }, { "neck", "Bip01 Neck" }, { "pelvis", "Bip01 Pelvis" },
                 { "waist", "Bip01 Spine1" },
@@ -948,6 +1199,7 @@ namespace MWLua
             result["models"] = std::move(models);
             result["roots"] = std::move(roots);
             result["triangles"] = std::move(triangles);
+            result["leftItemVisible"] = snapshot.leftItemVisible;
             return result;
         };
 
@@ -963,6 +1215,22 @@ namespace MWLua
             if (!animation)
                 return state;
             state["armsMask"] = animation->getObjectRoot()->getNodeMask();
+            state["idleHandsHidden"] = animation->isFirstPersonIdleHandsHidden();
+            state["heldGripHidden"] = animation->isHeldGripHidden();
+            state["heldGripOpacity"] = animation->getHeldGripOpacity();
+            {
+                const auto& fit = animation->getHeldGripPoseForAudit();
+                sol::table pose(lua->unsafeState(), sol::create);
+                pose["frame"] = fit.frame;
+                pose["time"] = fit.time;
+                pose["picking"] = fit.picking;
+                pose["offset"] = fit.offset;
+                pose["retreat"] = fit.retreat;
+                pose["rightHand"] = fit.rightHand;
+                pose["leftHand"] = fit.leftHand;
+                pose["item"] = fit.item;
+                state["heldGripPose"] = std::move(pose);
+            }
             {
                 sol::table bones(lua->unsafeState(), sol::create);
                 for (const auto& [name, bone] : { std::pair{ "rightHand", "Bip01 R Hand" },
@@ -983,21 +1251,23 @@ namespace MWLua
                         pose["z"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 0, 1), *matrix);
                         bones[name] = std::move(pose);
                     }
-                for (int finger = 0; finger < 5; ++finger)
-                    for (int joint = 0; joint < 3; ++joint)
-                    {
-                        const std::string suffix = std::to_string(finger)
-                            + (joint ? std::to_string(joint) : "");
-                        if (const auto matrix = animation->getBoneWorldMatrix("Bip01 L Finger" + suffix))
+                for (const auto& [side, prefix] : { std::pair{ "left", "Bip01 L Finger" },
+                         std::pair{ "right", "Bip01 R Finger" } })
+                    for (int finger = 0; finger < 5; ++finger)
+                        for (int joint = 0; joint < 3; ++joint)
                         {
-                            sol::table pose(lua->unsafeState(), sol::create);
-                            pose["position"] = osg::Vec3f(matrix->getTrans());
-                            pose["x"] = osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), *matrix);
-                            pose["y"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), *matrix);
-                            pose["z"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 0, 1), *matrix);
-                            bones["leftFinger" + suffix] = std::move(pose);
+                            const std::string suffix = std::to_string(finger)
+                                + (joint ? std::to_string(joint) : "");
+                            if (const auto matrix = animation->getBoneWorldMatrix(prefix + suffix))
+                            {
+                                sol::table pose(lua->unsafeState(), sol::create);
+                                pose["position"] = osg::Vec3f(matrix->getTrans());
+                                pose["x"] = osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), *matrix);
+                                pose["y"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), *matrix);
+                                pose["z"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 0, 1), *matrix);
+                                bones[std::string(side) + "Finger" + suffix] = std::move(pose);
+                            }
                         }
-                    }
                 state["weaponCycleBones"] = std::move(bones);
                 const auto& audit = animation->getWeaponCycleForAudit();
                 sol::table cycle(lua->unsafeState(), sol::create);
@@ -1048,6 +1318,8 @@ namespace MWLua
             }
             state["bodyMask"] = animation->getBodyAwarenessVisibilityMask();
             state["bodyHiddenForClinch"] = animation->isBodyAwarenessHiddenForClinch();
+            state["swimBodyLegsActive"] = animation->isSwimBodyLegsActive();
+            state["swimBodyTrailBlend"] = animation->getSwimBodyTrailBlend();
             state["primaryCarriedLeftShown"] = animation->getCarriedLeftShown();
             if (const auto matrix = animation->getBoneWorldMatrix("Camera"))
                 state["primaryCameraPosition"] = osg::Vec3f(matrix->getTrans());
@@ -1091,6 +1363,10 @@ namespace MWLua
                     state["bodyPelvisPosition"] = osg::Vec3f(pelvis->getTrans());
                 if (const auto spine = body->getBoneWorldMatrix("Bip01 Spine2"))
                     state["bodySpinePosition"] = osg::Vec3f(spine->getTrans());
+                if (const auto neck = animation->getBodyNeckPositionForAudit())
+                    state["bodyNeckPosition"] = *neck;
+                state["bodyEyeFollowActive"] = animation->hasBodyEyeFollow();
+                state["bodyEyeFollow"] = animation->getBodyEyeFollow();
                 for (const auto& [key, bone] : { std::pair{ "leftHip", "Bip01 L Thigh" },
                          std::pair{ "rightHip", "Bip01 R Thigh" }, std::pair{ "leftKnee", "Bip01 L Calf" },
                          std::pair{ "rightKnee", "Bip01 R Calf" } })
@@ -1101,6 +1377,38 @@ namespace MWLua
                     normal = animation->getBodyGroundUp();
                 for (const auto& [key, value] : body->getFootGeometryForAudit(normal))
                     state[key] = value;
+                if (const auto pelvis = body->getBoneWorldMatrix("Bip01 Pelvis"))
+                {
+                    state["bodyPelvisX"] = osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), *pelvis);
+                    state["bodyPelvisY"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), *pelvis);
+                }
+                if (const auto spine = body->getBoneWorldMatrix("Bip01 Spine2"))
+                {
+                    state["bodySpineX"] = osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), *spine);
+                    state["bodySpineY"] = osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), *spine);
+                }
+            }
+            {
+                const auto dm = animation->getDmBodyAudit();
+                sol::table dmTable(lua->unsafeState(), sol::create);
+                dmTable["active"] = dm.active;
+                dmTable["moving"] = dm.moving;
+                dmTable["halfStepTail"] = dm.halfStepTail;
+                dmTable["turningInPlace"] = dm.turningInPlace;
+                dmTable["turnRight"] = dm.turnRight;
+                dmTable["gait"] = dm.gait;
+                dmTable["sector"] = dm.sector;
+                dmTable["idleFoot"] = dm.idleFoot;
+                dmTable["cycle"] = dm.cycle;
+                dmTable["savedCycle"] = dm.savedCycle;
+                dmTable["stopTargetCycle"] = dm.stopTargetCycle;
+                dmTable["moveYawDeg"] = dm.moveYawDeg;
+                dmTable["legsYawDeg"] = dm.legsYawDeg;
+                dmTable["bodyYawDeg"] = dm.bodyYawDeg;
+                dmTable["armYawDeg"] = dm.armYawDeg;
+                dmTable["turnCycle"] = dm.turnCycle;
+                dmTable["chosenGroup"] = dm.chosenGroup;
+                state["dmBody"] = std::move(dmTable);
             }
             return state;
         };
@@ -1119,6 +1427,297 @@ namespace MWLua
             const auto& ptr = object.ptr();
             return ptr.getClass().isActor() && ptr.getClass().getCreatureStats(ptr).mBrutalBlockRaised;
         };
+        actor["_getBrutalCombatStateForAudit"] = [lua = context.mLua](const Object& object) {
+            const auto& ptr = object.ptr();
+            if (!ptr.getClass().isActor())
+                throw std::runtime_error("_getBrutalCombatStateForAudit requires an actor");
+            const auto& stats = ptr.getClass().getCreatureStats(ptr);
+            sol::table result(lua->unsafeState(), sol::create);
+            result["blockRequested"] = stats.mBrutalBlockRequested;
+            result["blockRaised"] = stats.mBrutalBlockRaised;
+            result["parry"] = stats.mBrutalParry;
+            result["blockRaisedAt"] = stats.mBrutalBlockRaisedAt;
+            result["blockLoweredAt"] = stats.mBrutalBlockLoweredAt;
+            result["fastStrike"] = stats.mBrutalFastStrike;
+            result["attacking"] = stats.getAttackingOrSpell();
+            result["hitRecovery"] = stats.getHitRecovery();
+            result["inCombat"] = stats.getAiSequence().isInCombat();
+            result["knockedDown"] = stats.getKnockedDown();
+            result["groundFinisherVictim"] = stats.mBrutalGroundFinisherVictim;
+            result["rushing"] = stats.mBrutalRushing;
+            result["kineticGait"] = stats.mBrutalGait;
+            result["runStance"] = stats.getStance(MWMechanics::CreatureStats::Stance_Run);
+            result["fatigue"] = stats.getFatigue().getCurrent();
+            result["maximumFatigue"] = stats.getFatigue().getModified();
+            result["fastPressure"] = stats.mBrutalFastPressure;
+            result["persistentPressure"] = stats.mBrutalNpcCombat.mLightPressure;
+            result["recoveringReserve"] = stats.mBrutalNpcCombat.mRecovering;
+            result["freeIdle"] = stats.mBrutalNpcCombat.mFreeIdle;
+            result["woundedEscapeUsed"] = stats.mBrutalNpcCombat.mWoundedEscapeUsed;
+            result["lowReserveCounterUsed"] = stats.mBrutalNpcCombat.mLowReserveCounterUsed;
+            result["kicksObserved"] = stats.mBrutalKicksTaken;
+            result["kickAttempt"] = stats.mBrutalKickAttempt;
+            result["counterPoiseUntil"] = stats.mBrutalHitReaction.mCounterUntil;
+            result["heavyProtectedUntil"] = stats.mBrutalHitReaction.mHeavyProtectedUntil;
+            result["guardRequested"] = stats.mBrutalNpcGuardRequested;
+            result["missileAimed"] = stats.mBrutalMissileAimed;
+            result["missileGuard"] = stats.mBrutalMissileGuard;
+            result["missileReadyAt"] = stats.mBrutalMissileReadyAt;
+            result["guardUntil"] = stats.mBrutalGuardUntil;
+            result["guardCooldownUntil"] = stats.mBrutalGuardCooldownUntil;
+            result["guardBrokenUntil"] = stats.mBrutalGuardBrokenUntil;
+            result["guardBreakingAttack"] = stats.mBrutalGuardBreakingAttack;
+            result["guardBlocks"] = stats.mBrutalGuardBlocks;
+            result["blockAttackBracing"] = stats.mBrutalBlockAttackBracing;
+            result["blockedFastSeries"] = stats.mBrutalStamina.mBlockedFastSeries;
+            result["fastSwingSeries"] = stats.mBrutalStamina.mFastSeries;
+            result["ordinarySwingCost"] = stats.mBrutalStamina.mSwingCost;
+            result["lastBlockedFastAt"] = stats.mBrutalStamina.mLastBlockedFastAt;
+            result["attackRecoveryUntil"] = stats.mBrutalStamina.mRecoveryUntil;
+            result["attackExhausted"] = stats.mBrutalStamina.mExhausted;
+            result["weakMeleeStrike"] = stats.mBrutalStamina.mExhaustedStrike;
+            result["lightHitProtectedUntil"] = stats.mBrutalHitReaction.mProtectedUntil;
+            result["lightReplyProtectedUntil"] = stats.mBrutalHitReaction.mReplyUntil;
+            result["counterPhase"] = stats.mBrutalCounterPhase;
+            result["counterRequests"] = stats.mBrutalCounterRequests;
+            result["counterStarts"] = stats.mBrutalCounterStarts;
+            result["counterCancellations"] = stats.mBrutalCounterCancellations;
+            result["targetPassive"] = stats.mBrutalTargetPassive;
+            result["pickupPhase"] = stats.mBrutalPickupPhase;
+            result["pickupTarget"] = stats.mBrutalPickupTarget.serializeText();
+            result["pickups"] = stats.mBrutalPickups;
+            result["pickupTable"] = stats.mBrutalPickupTable;
+            result["backstabPhase"] = stats.mBrutalBackstabPhase;
+            result["backstabVictim"] = stats.mBrutalBackstabVictim;
+            result["silentBackstab"] = stats.mBrutalSilentBackstab;
+            result["backstabLastDamage"] = stats.mBrutalBackstabLastDamage;
+            result["backstabKills"] = stats.mBrutalBackstabKills;
+            result["attackKind"] = stats.mBrutalAttackKind;
+            result["wounded"] = MWMechanics::isBrutalWoundedNpc(ptr);
+            const MWRender::Animation* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr);
+            result["weaponsShown"] = animation && animation->getWeaponsShown();
+            result["carriedLeftShown"] = animation && animation->getCarriedLeftShown();
+            if (const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(animation))
+                result["weaponAttached"] = npc->getPartNode(ESM::PRT_Weapon) != nullptr;
+            result["woundedClips"] = animation && animation->isBrutalWounded();
+            result["fleeing"] = stats.getAiSequence().isFleeing();
+            result["brutalFleeing"] = stats.getAiSequence().isBrutalFleeing();
+            result["externalControlLock"] = stats.mBrutalExternalControlLock;
+            result["fullBodyRecovery"] = stats.mBrutalFullBodyRecovery;
+            if (const auto* controls = MWBase::Environment::get().getLuaManager()->getActorControls(ptr))
+            {
+                result["aiDisabled"] = controls->mDisableAI;
+                result["externalAiSuppressed"] = controls->mBrutalExternalAiSuppress;
+            }
+            return result;
+        };
+        actor["_getNpcGuardGeometryForAudit"] = [lua = context.mLua](const Object& object) {
+            sol::table result(lua->unsafeState(), sol::create);
+            const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(object.ptr()));
+            if (!npc)
+                return result;
+            const auto& a = npc->getNpcGuardGeometryForAudit();
+            result["enabled"] = a.enabled;
+            result["active"] = a.active;
+            result["shield"] = a.shield;
+            result["fitted"] = a.fitted;
+            result["clamped"] = a.clamped;
+            result["jointLimited"] = a.jointLimited;
+            result["releasing"] = a.releasing;
+            result["recovering"] = a.recovering;
+            result["cacheUsed"] = a.cacheUsed;
+            result["cacheNegative"] = a.cacheNegative;
+            result["fullSearch"] = a.fullSearch;
+            result["meshAvailable"] = a.meshAvailable;
+            result["sourceGroupMatches"] = a.sourceGroupMatches;
+            result["sourceBlendActive"] = a.sourceBlendActive;
+            result["sourceHoldReached"] = a.sourceHoldReached;
+            result["referenceReady"] = a.referenceReady;
+            result["sourceTime"] = a.sourceTime;
+            result["sourceHoldTime"] = a.sourceHoldTime;
+            result["searchCandidates"] = a.searchCandidates;
+            result["frame"] = a.frame;
+            result["weight"] = a.weight;
+            result["contactError"] = a.contactError;
+            result["reachClamp"] = a.reachClamp;
+            result["shoulderError"] = a.shoulderError;
+            result["gripError"] = a.gripError;
+            result["wristSwingDegrees"] = a.wristSwingDegrees;
+            result["wristTwistDegrees"] = a.wristTwistDegrees;
+            result["palmFlexDegrees"] = a.palmFlexDegrees;
+            result["palmSideDegrees"] = a.palmSideDegrees;
+            result["forearmTwistDegrees"] = a.forearmTwistDegrees;
+            result["upperSwingDegrees"] = a.upperSwingDegrees;
+            result["upperTwistDegrees"] = a.upperTwistDegrees;
+            result["signedElbowFlexDegrees"] = a.signedElbowFlexDegrees;
+            result["elbowHingeErrorDegrees"] = a.elbowHingeErrorDegrees;
+            result["totalPronationDegrees"] = a.totalPronationDegrees;
+            result["releaseTimeLeft"] = a.releaseTimeLeft;
+            result["overlayCorrectionDegrees"] = a.overlayCorrectionDegrees;
+            result["goalNatural"] = a.goalNatural;
+            result["goalWorking"] = a.goalWorking;
+            result["goalFromSafe"] = a.goalFromSafe;
+            result["pathAccepted"] = a.pathAccepted;
+            result["goalContactError"] = a.goalContactError;
+            result["goalTargetError"] = a.goalTargetError;
+            result["goalReachClamp"] = a.goalReachClamp;
+            result["pathFraction"] = a.pathFraction;
+            result["goalWristSwingDegrees"] = a.goalWristSwingDegrees;
+            result["goalWristTwistDegrees"] = a.goalWristTwistDegrees;
+            result["goalPalmFlexDegrees"] = a.goalPalmFlexDegrees;
+            result["goalPalmSideDegrees"] = a.goalPalmSideDegrees;
+            result["goalForearmTwistDegrees"] = a.goalForearmTwistDegrees;
+            result["goalUpperSwingDegrees"] = a.goalUpperSwingDegrees;
+            result["goalUpperTwistDegrees"] = a.goalUpperTwistDegrees;
+            result["goalSignedElbowFlexDegrees"] = a.goalSignedElbowFlexDegrees;
+            result["goalElbowHingeErrorDegrees"] = a.goalElbowHingeErrorDegrees;
+            result["goalBodyClearance"] = a.goalBodyClearance;
+            result["goalInwardError"] = a.goalInwardError;
+            result["goalStanceMargin"] = a.goalStanceMargin;
+            result["goalWrist"] = a.goalWrist;
+            result["goalContact"] = a.goalContact;
+            result["elbowFlexDegrees"] = a.elbowFlexDegrees;
+            result["upperLocalOrthoError"] = a.upperLocalOrthoError;
+            result["foreLocalOrthoError"] = a.foreLocalOrthoError;
+            result["handLocalOrthoError"] = a.handLocalOrthoError;
+            result["shieldCenterAbovePelvis"] = a.shieldCenterAbovePelvis;
+            result["shieldForwardDistance"] = a.shieldForwardDistance;
+            result["shieldTiltDegrees"] = a.shieldTiltDegrees;
+            result["sourceUpperLengthUnscaled"] = a.sourceUpperLengthUnscaled;
+            result["sourceForeLengthUnscaled"] = a.sourceForeLengthUnscaled;
+            result["finalUpperLengthUnscaled"] = a.finalUpperLengthUnscaled;
+            result["finalForeLengthUnscaled"] = a.finalForeLengthUnscaled;
+            result["maxLocalOrthoError"] = a.maxLocalOrthoError;
+            result["maxLocalTranslationError"] = a.maxLocalTranslationError;
+            result["bodyClearance"] = a.bodyClearance;
+            result["sourceUpperLength"] = a.sourceUpperLength;
+            result["sourceForeLength"] = a.sourceForeLength;
+            result["finalUpperLength"] = a.finalUpperLength;
+            result["finalForeLength"] = a.finalForeLength;
+            result["requestedTarget"] = a.requestedTarget;
+            result["interceptPoint"] = a.interceptPoint;
+            result["sourceContact"] = a.sourceContact;
+            result["itemContact"] = a.itemContact;
+            result["itemAxis"] = a.itemAxis;
+            result["requestedAxis"] = a.requestedAxis;
+            result["materialPoint"] = a.materialPoint;
+            result["palmForward"] = a.palmForward;
+            result["palmLateral"] = a.palmLateral;
+            result["palmNormal"] = a.palmNormal;
+            result["skeletonShoulder"] = a.skeletonShoulder;
+            result["skeletonElbow"] = a.skeletonElbow;
+            result["skeletonWrist"] = a.skeletonWrist;
+            result["shieldCenter"] = a.shieldCenter;
+            result["guardPelvis"] = a.guardPelvis;
+            result["guardTorso"] = a.guardTorso;
+            result["shieldBottom"] = a.shieldBottom;
+            result["shieldTop"] = a.shieldTop;
+            result["shieldBackPoint"] = a.shieldBackPoint;
+            result["shieldFrontPoint"] = a.shieldFrontPoint;
+            result["handTarget"] = a.handTarget;
+            result["sourceWrist"] = a.sourceWrist;
+            result["wrist"] = a.wrist;
+            result["shoulder"] = a.shoulder;
+            result["elbow"] = a.elbow;
+            result["renderActorOrigin"] = a.renderActorOrigin;
+            result["renderActorRight"] = a.renderActorRight;
+            result["renderActorForward"] = a.renderActorForward;
+            result["renderActorUp"] = a.renderActorUp;
+            result["twoHanded"] = a.twoHanded;
+            result["leftNatural"] = a.leftNatural;
+            result["leftGripError"] = a.leftGripError;
+            result["leftShoulderError"] = a.leftShoulderError;
+            result["leftSourceUpperLengthUnscaled"] = a.leftSourceUpperLengthUnscaled;
+            result["leftSourceForeLengthUnscaled"] = a.leftSourceForeLengthUnscaled;
+            result["leftFinalUpperLengthUnscaled"] = a.leftFinalUpperLengthUnscaled;
+            result["leftFinalForeLengthUnscaled"] = a.leftFinalForeLengthUnscaled;
+            result["leftMaxLocalOrthoError"] = a.leftMaxLocalOrthoError;
+            result["leftMaxLocalTranslationError"] = a.leftMaxLocalTranslationError;
+            result["leftWristSwingDegrees"] = a.leftWristSwingDegrees;
+            result["leftWristTwistDegrees"] = a.leftWristTwistDegrees;
+            result["leftPalmFlexDegrees"] = a.leftPalmFlexDegrees;
+            result["leftPalmSideDegrees"] = a.leftPalmSideDegrees;
+            result["leftForearmTwistDegrees"] = a.leftForearmTwistDegrees;
+            result["leftUpperSwingDegrees"] = a.leftUpperSwingDegrees;
+            result["leftUpperTwistDegrees"] = a.leftUpperTwistDegrees;
+            result["leftSignedElbowFlexDegrees"] = a.leftSignedElbowFlexDegrees;
+            result["leftElbowHingeErrorDegrees"] = a.leftElbowHingeErrorDegrees;
+            result["leftBodyClearance"] = a.leftBodyClearance;
+            result["leftSourceWrist"] = a.leftSourceWrist;
+            result["leftShoulder"] = a.leftShoulder;
+            result["leftElbow"] = a.leftElbow;
+            result["leftWrist"] = a.leftWrist;
+            return result;
+        };
+        actor["_requestNpcGuardRigForAudit"] = [](const Object& object) {
+            auto* npc = dynamic_cast<MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(object.ptr()));
+            if (!npc)
+                return false;
+            npc->requestNpcGuardRigAudit();
+            return true;
+        };
+        actor["_getNpcGuardRigForAudit"] = [lua = context.mLua](const Object& object) {
+            sol::table result(lua->unsafeState(), sol::create);
+            result["valid"] = false;
+            const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(object.ptr()));
+            if (!npc)
+                return result;
+            const auto snapshot = npc->getNpcGuardRigForAudit();
+            if (!snapshot)
+                return result;
+            sol::table matrices(lua->unsafeState(), sol::create);
+            for (const auto& [name, matrix] : snapshot->matrices)
+            {
+                sol::table values(lua->unsafeState(), sol::create);
+                for (unsigned i = 0; i < 16; ++i)
+                    values[i + 1] = matrix.ptr()[i];
+                matrices[name] = values;
+            }
+            sol::table vectors(lua->unsafeState(), sol::create);
+            for (const auto& [name, value] : snapshot->vectors)
+                vectors[name] = value;
+            sol::table scalars(lua->unsafeState(), sol::create);
+            for (const auto& [name, value] : snapshot->scalars)
+                scalars[name] = value;
+            result["valid"] = true;
+            result["frame"] = snapshot->frame;
+            result["matrixLayout"] = "row-major";
+            result["vectorConvention"] = "row-vector";
+            result["matrices"] = matrices;
+            result["vectors"] = vectors;
+            result["scalars"] = scalars;
+            return result;
+        };
+        actor["_traceNpcGuardMeshForAudit"] = [lua = context.mLua](
+                                                  const Object& object, Misc::FiniteVec3f origin, Misc::FiniteVec3f end) {
+            sol::table result(lua->unsafeState(), sol::create);
+            result["valid"] = false;
+            const auto* npc = dynamic_cast<const MWRender::NpcAnimation*>(
+                MWBase::Environment::get().getWorld()->getAnimation(object.ptr()));
+            if (npc)
+                if (const auto trace = npc->traceNpcGuardMeshForAudit(origin, end))
+                {
+                    result["valid"] = true;
+                    result["frame"] = trace->frame;
+                    result["hit"] = trace->hit;
+                    result["gap"] = trace->gap;
+                    result["point"] = trace->point;
+                }
+            return result;
+        };
+        actor["_getMeleeAimForAudit"] = [lua = context.mLua](const Object& object) {
+            const auto& ptr = object.ptr();
+            if (!ptr.getClass().isActor())
+                throw std::runtime_error("_getMeleeAimForAudit requires an actor");
+            const auto [origin, direction] = MWMechanics::getMeleeAim(ptr);
+            sol::table result(lua->unsafeState(), sol::create);
+            result["origin"] = origin;
+            result["direction"] = direction;
+            return result;
+        };
 
         actor["addExternalVelocity"] = [context](const SelfObject& self, Misc::FiniteVec3f value) {
             const osg::Vec3f delta = value;
@@ -1133,6 +1732,8 @@ namespace MWLua
                 MWBase::Environment::get().getWorld()->addActorExternalVelocity(ptr, delta);
             }, "AddExternalVelocity");
         };
+
+        actor["_mergeBloodDecalData"] = &MWRender::mergeNpcBloodDecalData;
 
         actor["_onHit"] = [context](const SelfObject& self, const sol::table& options) {
             std::optional<osg::Vec3f> lethalVelocity;
@@ -1163,6 +1764,17 @@ namespace MWLua
                 sourceType = MWMechanics::DamageSourceType::Ranged;
             else if (sourceTypeStr == "magic")
                 sourceType = MWMechanics::DamageSourceType::Magical;
+            const bool physical = sourceType == MWMechanics::DamageSourceType::Melee
+                || sourceType == MWMechanics::DamageSourceType::Ranged;
+            const auto kind = options.get_or<std::string_view>("brutalAttackType", {});
+            using Impact = MWRender::BrutalBlood::Impact;
+            const Impact impact = sourceType == MWMechanics::DamageSourceType::Ranged || kind == "thrust"
+                ? Impact::Puncture : kind == "slash" ? Impact::Slash : Impact::Chop;
+            osg::Vec3f impactDirection;
+            if (const auto value = options.get<sol::optional<Misc::FiniteVec3f>>("brutalImpactDirection"))
+                impactDirection = *value;
+            else if (const auto aim = options.get<sol::optional<Misc::FiniteVec3f>>("brutalAimDirection"))
+                impactDirection = *aim;
             std::string_view ammoId = options.get_or<std::string_view>("ammo", {});
             ESM::RefId weaponId = ESM::RefId::deserializeText(ammoId);
             if (weaponId.empty())
@@ -1175,24 +1787,191 @@ namespace MWLua
                 }
             }
 
+            const auto attackId = options.get_or<uint64_t>("brutalAttackId", 0);
+            const bool headHit = options.get_or("brutalHeadHit", false);
+            const bool waistHit = options.get_or("brutalWaistHit", false);
+            const bool legHit = options.get_or("brutalLegHit", false);
+            const bool legsAllowed = options.get_or("brutalLegsAllowed", false);
+            const bool armHit = options.get_or("brutalArmHit", false);
+            const bool slideAttack = options.get_or("brutalSlideAttack", false);
+            const int closestArm = options.get_or("brutalClosestArm", 0);
+            const bool werewolfAttacker = [&] {
+                if (sol::optional<Object> att = options.get<sol::optional<Object>>("attacker"))
+                {
+                    const MWWorld::Ptr p = att->ptrOrEmpty();
+                    return !p.isEmpty() && p.getClass().isNpc() && p.getClass().getNpcStats(p).isWerewolf();
+                }
+                return false;
+            }();
+            const bool cutCandidate = (kind == "slash"
+                    && (headHit || waistHit || (slideAttack && !legHit) || (legHit && legsAllowed)))
+                || (kind == "chop" && (closestArm == 4 || closestArm == 8))
+                || (werewolfAttacker && (headHit || waistHit || (legHit && legsAllowed)
+                        || (armHit && (closestArm == 4 || closestArm == 8))));
+            LuaUtil::BinaryData receiptAttack;
+            if (attackId != 0 && physical)
+            {
+                // Save the input to the receipt along with its result. A quicksave can
+                // apply this action before the resulting Lua event has been delivered.
+                sol::table attack = context.sol().create_table();
+                for (const char* field : { "attacker", "weapon", "sourceType", "successful", "strength", "brutalAttackId",
+                         "brutalGroundFinisher", "brutalPowered", "brutalBlocked", "brutalAttackType", "brutalWeak", "brutalCharged",
+                         "brutalFast", "brutalRushStrike", "brutalFallStrike", "brutalRangedZone",
+                         "brutalPreDifficultyDamage", "brutalKick", "brutalBash",
+                         "brutalShieldRush", "brutalHeadHit", "brutalWaistHit", "brutalSlideAttack", "brutalLegHit",
+                         "brutalLegsAllowed", "brutalArmHit", "brutalClosestArm", "brutalImpactDirection", "brutalAimDirection" })
+                    attack[field] = options.get<sol::object>(field);
+                receiptAttack = LuaUtil::serialize(attack, context.mSerializer);
+            }
             context.mLuaManager->addAction(
                 [self = Object(self), damages = std::move(damageCpp),
                     attacker = options.get<sol::optional<Object>>("attacker"), weaponId,
                     successful = options.get<bool>("successful"), sourceType = sourceType, lethalVelocity, lethalPoint,
-                    attackId = options.get_or<uint64_t>("brutalAttackId", 0),
-                    lua = context.mLua, manager = context.mLuaManager] {
+                    worldBlood = physical && !options.get_or("brutalBlocked", false), impact, impactDirection,
+                    powered = options.get_or("brutalPowered", false),
+                    blocked = options.get_or("brutalBlocked", false),
+                    onStrikeMagic = options.get_or("brutalOnStrikeMagic", false),
+                    brutalSlide = options.get_or("brutalSlide", false),
+                    brutalSuperKick = options.get_or("brutalSuperKick", false),
+                    groundFinisher = options.get_or("brutalGroundFinisher", false),
+                    ordinaryKick = options.get_or("brutalKick", false) && !options.get_or("brutalSuperKick", false)
+                        && !options.get_or("brutalSlide", false),
+                    attackId, charged = options.get_or("brutalCharged", false), weak = options.get_or("brutalWeak", false),
+                    cutCandidate,
+                    specialMelee = options.get_or("brutalKick", false)
+                        || options.get<sol::optional<std::string>>("brutalBash").has_value(),
+                    physical,
+                    receiptAttack = std::move(receiptAttack),
+                    serializer = context.mSerializer, lua = context.mLua, manager = context.mLuaManager] {
                     MWWorld::Ptr attackerPtr;
-                    MWWorld::Ptr weaponPtr;
                     if (attacker)
                         attackerPtr = attacker->ptrOrEmpty();
                     const auto target = self.ptrOrEmpty();
                     if (target.isEmpty()) return;
-                    const auto& stats = target.getClass().getCreatureStats(target);
+                    auto& stats = target.getClass().getCreatureStats(target);
                     const bool aliveBefore = !stats.isDead();
-                    const float healthBefore = stats.getHealth().getCurrent();
-                    target.getClass().onHit(target, damages, weaponId, attackerPtr, successful, sourceType);
-                    if (lethalVelocity && aliveBefore && stats.isDead()
-                        && healthBefore > stats.getHealth().getCurrent()
+                    if ((ordinaryKick || brutalSuperKick) && aliveBefore && target.getClass().isNpc()
+                        && target != MWMechanics::getPlayer() && attackerPtr == MWMechanics::getPlayer())
+                    {
+                        const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+                        const auto attempt = attackerPtr.getClass().getCreatureStats(attackerPtr).mBrutalKickAttempt;
+                        if (brutalSuperKick || attempt == 0 || stats.mBrutalNpcCombat.observeKick(attempt))
+                        {
+                            stats.mBrutalKicksTaken = (now - stats.mBrutalLastKickTakenAt <= 20.0)
+                                ? std::min(8, stats.mBrutalKicksTaken + 1) : 1;
+                            stats.mBrutalLastKickTakenAt = now;
+                        }
+                    }
+                    const MWWorld::Ptr pendingAttacker = stats.mBrutalDeferredOnStrikeAttacker.ptrOrEmpty();
+                    const bool deferredOnStrikeKill = stats.mBrutalDeferredOnStrikeKill
+                        && physical && successful && onStrikeMagic && !pendingAttacker.isEmpty()
+                        && attackerPtr == pendingAttacker;
+                    const bool foreignPendingKill = stats.mBrutalDeferredOnStrikeKill && !deferredOnStrikeKill;
+                    float deferredOnStrikeHealth = 0.f;
+                    MWWorld::Ptr deferredAttacker;
+                    if (deferredOnStrikeKill)
+                    {
+                        stats.mBrutalDeferredOnStrikeKill = false;
+                        stats.mBrutalDeferredOnStrikeTicks = 0;
+                        deferredOnStrikeHealth = std::exchange(stats.mBrutalDeferredOnStrikeHealth, 0.f);
+                        deferredAttacker = std::exchange(stats.mBrutalDeferredOnStrikeAttacker, {}).ptrOrEmpty();
+                    }
+                    const float healthNowBeforeOnHit = stats.getHealth().getCurrent();
+                    const float healthBefore = deferredOnStrikeKill
+                        ? std::max(healthNowBeforeOnHit, deferredOnStrikeHealth)
+                        : healthNowBeforeOnHit;
+                    const float fatigueBefore = stats.getFatigue().getCurrent();
+                    const float maximumHealth = stats.getHealth().getModified();
+                    const bool light = target.getClass().isNpc() && target != MWMechanics::getPlayer()
+                        && Settings::game().mBrutalEnabled && attackerPtr == MWMechanics::getPlayer()
+                        && sourceType == MWMechanics::DamageSourceType::Melee && !charged && !specialMelee;
+                    // This gate authenticates physical ledge pushes, not repeat-stagger poise.
+                    const bool allowReaction = !weak && (!light || stats.mBrutalHitReaction.allows(weak, true,
+                        MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime()));
+                    struct KillAttributionGuard
+                    {
+                        MWMechanics::CreatureStats& stats;
+                        bool prevPowered;
+                        bool prevGround;
+                        ~KillAttributionGuard()
+                        {
+                            stats.mBrutalKillFromPowered = prevPowered;
+                            stats.mBrutalKillFromGroundFinisher = prevGround;
+                        }
+                    } killGuard{ stats, stats.mBrutalKillFromPowered, stats.mBrutalKillFromGroundFinisher };
+                    stats.mBrutalKillFromPowered = powered || brutalSuperKick;
+                    stats.mBrutalKillFromGroundFinisher = groundFinisher;
+                    {
+                        struct PendingKillGuard
+                        {
+                            MWMechanics::CreatureStats& stats;
+                            bool previous;
+                            ~PendingKillGuard() { stats.mBrutalDeferOnStrikeLethal = previous; }
+                        } guard{ stats, stats.mBrutalDeferOnStrikeLethal };
+                        // An older queued hit must not steal the 1-HP holder
+                        // from another attacker's native enchantment receipt.
+                        if (foreignPendingKill)
+                            stats.mBrutalDeferOnStrikeLethal = true;
+                        auto appliedDamage = damages;
+                        if (ordinaryKick && target.getClass().isNpc() && target != MWMechanics::getPlayer()
+                            && Settings::game().mDarkMessiahNpcCombat && Settings::game().mBrutalStamina
+                            && Settings::game().mBrutalStaminaCombat)
+                        {
+                            if (auto fatigue = appliedDamage.find("fatigue"); fatigue != appliedDamage.end())
+                                fatigue->second = std::min(fatigue->second, std::max(0.f, stats.getFatigue().getCurrent()));
+                        }
+                        target.getClass().onHit(target, appliedDamage, weaponId, attackerPtr,
+                            successful, sourceType, charged, weak, specialMelee);
+                    }
+                    if (aliveBefore && attackerPtr == MWMechanics::getPlayer() && target != attackerPtr
+                        && target.getClass().isActor() && (specialMelee || brutalSlide || brutalSuperKick))
+                    {
+                        MWBase::Environment::get().getWindowManager()->setEnemy(target);
+                    }
+                    const float physicalHealthDamage
+                        = std::max(0.f, healthNowBeforeOnHit - stats.getHealth().getCurrent());
+                    if (aliveBefore && !stats.isDead() && !foreignPendingKill)
+                    {
+                        if (deferredOnStrikeKill)
+                        {
+                            auto health = stats.getHealth();
+                            health.setCurrent(0.f);
+                            stats.setHealth(health);
+                            MWMechanics::attributeLethalMagicKill(
+                                target, !deferredAttacker.isEmpty() ? deferredAttacker : attackerPtr, true);
+                        }
+                        else if (physical && successful && (!blocked || onStrikeMagic)
+                            && !specialMelee && !brutalSlide && !brutalSuperKick
+                            && (physicalHealthDamage > 0.f || onStrikeMagic))
+                        {
+                            MWMechanics::compressLethalMagicDamage(
+                                target, MWMechanics::sBrutalLethalMagicWindow, attackerPtr);
+                        }
+                    }
+                    const float healthDamage = std::max(0.f, healthBefore - stats.getHealth().getCurrent());
+                    if (Settings::game().mBrutalEnabled && aliveBefore && !stats.isDead() && allowReaction
+                        && physicalHealthDamage > 0.f && successful && !blocked && charged && !weak
+                        && !powered && !groundFinisher && !specialMelee && !brutalSlide && !brutalSuperKick
+                        && sourceType == MWMechanics::DamageSourceType::Melee && lethalVelocity
+                        && !attackerPtr.isEmpty() && target.getClass().isNpc() && target != MWMechanics::getPlayer())
+                    {
+                        // The same authored impulse as a lethal charged hit: slash side,
+                        // diagonal chop or forward thrust. Only a clear drop in that
+                        // direction can hand a surviving NPC to the kick's physical fall.
+                        MWBase::Environment::get().getWorld()->applyNpcMeleeLedgePush(
+                            target, *lethalVelocity, attackerPtr);
+                    }
+                    if (worldBlood && successful && aliveBefore && physicalHealthDamage > 0.f)
+                    {
+                        if (auto* blood = MWRender::BrutalBlood::get())
+                        {
+                            const auto point = lethalPoint.value_or(
+                                target.getRefData().getPosition().asVec3() + osg::Vec3f(0.f, 0.f, 50.f));
+                            blood->hit(target, attackerPtr, point, impactDirection, impact, powered, stats.isDead(),
+                                healthDamage);
+                        }
+                    }
+                    if (lethalVelocity && aliveBefore && stats.isDead() && healthDamage > 0.f
                         && (target.getType() == ESM::REC_NPC_ || MWPhysics::findCreatureRig(target))
                         && target != MWMechanics::getPlayer())
                     {
@@ -1202,7 +1981,55 @@ namespace MWLua
                         try
                         {
                             auto world = MWBase::Environment::get().getWorld();
-                            if (Settings::game().mRagdollEnhancement && lethalPoint)
+                            // Lethal kicks, ordinary charged melee strikes, and non-severing
+                            // adrenaline melee finishers enter the mass-scaled contact profile so
+                            // heavy directional swings deliver full body momentum without joint tear.
+                            // Cut-eligible adrenaline finishers retain their single-point pre-cut
+                            // impulse before decapitation/bisection/limb-severing launches fragments.
+                            const bool poweredNonCutMelee = sourceType == MWMechanics::DamageSourceType::Melee
+                                && powered && !specialMelee && !brutalSlide && !groundFinisher
+                                && !(Settings::game().mBrutalDismemberment && cutCandidate);
+                            const bool chargedMelee = sourceType == MWMechanics::DamageSourceType::Melee
+                                && !groundFinisher
+                                && ((charged && !powered && !weak && !specialMelee && !brutalSlide)
+                                    || poweredNonCutMelee);
+                            bool skipFreshPushRagdoll = false;
+                            if (chargedMelee && lethalPoint)
+                            {
+                                const auto dynamics = world->getNpcRagdollDynamics(target);
+                                // brutalComboHit's synchronous applyNpcKick can already start a
+                                // ledge/knockdown ragdoll on this same frame; avoid stacking twice.
+                                if (dynamics.size() > 7 && dynamics[7].x() != 0.f && dynamics[7].y() < 0.05f)
+                                    skipFreshPushRagdoll = true;
+                            }
+                            osg::Vec3f launchVelocity = *lethalVelocity;
+                            if (poweredNonCutMelee)
+                            {
+                                osg::Vec3f horiz(launchVelocity.x(), launchVelocity.y(), 0.f);
+                                const float hlen = horiz.length();
+                                if (hlen > 395.f)
+                                    horiz *= 395.f / hlen;
+                                launchVelocity = horiz + osg::Vec3f(0.f, 0.f, std::max(launchVelocity.z(), 105.f));
+                            }
+                            const bool kickApplied = (ordinaryKick || (chargedMelee && !skipFreshPushRagdoll))
+                                && lethalPoint && world->startNpcRagdoll(target, launchVelocity, lethalPoint);
+                            if (groundFinisher)
+                            {
+                                // Keep a prone victim pinned beneath the finisher blade instead of pushing it away,
+                                // while jolting the head and limbs in place so the body reacts to the impale.
+                                if (world->getNpcRagdollState(target).empty())
+                                    world->startNpcRagdoll(target, osg::Vec3f());
+                                const osg::Vec3f point = lethalPoint.value_or(
+                                    target.getRefData().getPosition().asVec3() + osg::Vec3f(0.f, 0.f, 12.f));
+                                float finisherStrength = 1.f;
+                                if (!weaponId.empty())
+                                    if (const auto* w = world->getStore().get<ESM::Weapon>().search(weaponId))
+                                        if (w->mData.mType == ESM::Weapon::BluntTwoWide
+                                            || w->mData.mType == ESM::Weapon::SpearTwoWide)
+                                            finisherStrength = 1.25f;
+                                world->applyNpcRagdollGroundFinisherImpulse(target, point, finisherStrength, false);
+                            }
+                            else if (!kickApplied && !skipFreshPushRagdoll && Settings::game().mRagdollEnhancement && lethalPoint)
                             {
                                 // The hit owns one primary point impulse. Starting
                                 // with zero kick avoids stacking the old launch.
@@ -1213,20 +2040,61 @@ namespace MWLua
                                     world->applyNpcRagdollImpact(target, std::numeric_limits<std::size_t>::max(),
                                         *lethalPoint, *lethalVelocity * 15.f, attackId);
                             }
-                            else world->startNpcRagdoll(target, *lethalVelocity);
+                            else if (!kickApplied && !skipFreshPushRagdoll) world->startNpcRagdoll(target, *lethalVelocity);
                         }
                         catch (const std::exception& error)
                         {
                             Log(Debug::Warning) << "Immediate lethal ragdoll unavailable: " << error.what();
                         }
                     }
+                    else if (!lethalVelocity && onStrikeMagic && aliveBefore && stats.isDead() && healthDamage > 0.f)
+                    {
+                        // Rigged creatures and actors without the Brutal local
+                        // ragdoll handler still need a native weapon-sized launch.
+                        // On-strike magic must not acquire a spell/AoE explosion.
+                        osg::Vec3f forward;
+                        if (!attackerPtr.isEmpty())
+                            forward = target.getRefData().getPosition().asVec3()
+                                - attackerPtr.getRefData().getPosition().asVec3();
+                        forward.z() = 0.f;
+                        if (forward.normalize() < 1e-3f)
+                            forward = osg::Vec3f(0.f, 1.f, 0.f);
+                        MWMechanics::startMagicLethalRagdoll(target,
+                            forward * (charged ? 265.f : 180.f) + osg::Vec3f(0.f, 0.f, charged ? 85.f : 60.f),
+                            lethalPoint.value_or(MWMechanics::getMeleeTorsoPosition(target)));
+                    }
+                    else if (ordinaryKick && lethalVelocity && successful && aliveBefore && !stats.isDead()
+                        && Settings::game().mBrutalEnabled && Settings::game().mBrutalRagdoll
+                        && target.getType() == ESM::REC_NPC_ && target != MWMechanics::getPlayer() && fatigueBefore >= 0.f
+                        && stats.getFatigue().getCurrent() < 0.f)
+                    {
+                        // Own the fatigue knockout in the hit action. Mechanics'
+                        // generic exhaustion slump would otherwise create a body
+                        // before the delayed kick event and discard the boot's impulse.
+                        // The living ragdoll keeps the usual fatigue recovery lease;
+                        // the later kick cannot apply its impulse a second time.
+                        auto world = MWBase::Environment::get().getWorld();
+                        auto* animation = world->getAnimation(target);
+                        bool complete = animation && !animation->isRagdollPose() && !world->isSwimming(target);
+                        if (complete)
+                            for (const auto& bone : MWPhysics::Ragdoll::getRequiredBones())
+                                if (!animation->getBoneWorldMatrix(bone)) { complete = false; break; }
+                        // A missing rig must retain the delayed recoil, rather than
+                        // adding that ordinary push here and again in its event.
+                        if (complete) world->applyNpcKick(target, *lethalVelocity, attackerPtr, true);
+                    }
                     if (attackId != 0)
                         lua->protectedCall([&](LuaUtil::LuaView& view) {
                             sol::table receipt = view.newTable();
                             receipt["attackId"] = attackId;
+                            receipt["allowHitReaction"] = allowReaction;
                             receipt["aliveBefore"] = aliveBefore;
                             receipt["deadAfter"] = stats.isDead();
-                            receipt["actualHealthDamage"] = std::max(0.f, healthBefore-stats.getHealth().getCurrent());
+                            receipt["actualHealthDamage"] = healthDamage;
+                            receipt["healthBefore"] = healthBefore;
+                            receipt["maximumHealth"] = maximumHealth;
+                            if (!receiptAttack.empty())
+                                receipt["attack"] = LuaUtil::deserialize(view.sol(), receiptAttack, serializer);
                             manager->sendLocalEvent(target, "BrutalHitApplied", receipt);
                         });
                 },

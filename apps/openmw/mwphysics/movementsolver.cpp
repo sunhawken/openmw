@@ -59,14 +59,13 @@ namespace MWPhysics
         if (body.GetObjectLayer() != Layers::DYNAMIC_WORLD)
             return;
 
-        // Safety check: ensure UserData is valid before casting
-        uintptr_t userData = body.GetUserData();
-        if (userData == 0)
-            return;
-
-        // The UserData is a DynamicObject* since we verified the layer is DYNAMIC_WORLD
-        DynamicObject* dynObj = reinterpret_cast<DynamicObject*>(userData);
-        if (!dynObj)
+        // Props and ragdoll parts (Kurenai's corpses) share this layer, with different owners in their user data:
+        // push the body itself. Walking nudges a body according to its mass (Bru 0.5.2 corpse contacts): the
+        // velocity change stays below the actor's own speed, so a light ragdoll part is nudged, never launched.
+        const float bodyMass = body.GetMotionPropertiesUnchecked() && body.GetMotionPropertiesUnchecked()->GetInverseMass() > 0.f
+            ? 1.f / body.GetMotionPropertiesUnchecked()->GetInverseMass()
+            : 0.f;
+        if (bodyMass <= 0.f)
             return;
 
         // Calculate impulse based on actor velocity and mass
@@ -88,12 +87,16 @@ namespace MWPhysics
             // Clamp to maximum impulse
             impulse = impulse * (maxImpulse / impulseMagnitude);
         }
+        const float maxDeltaV = std::max(velocity.length() * 0.6f, 20.f);
+        if (impulse.length() > bodyMass * maxDeltaV)
+            impulse *= bodyMass * maxDeltaV / impulse.length();
 
         if (impulse.length2() > 0.01f)
         {
-            // Release lock before calling applyImpulse as it will acquire its own lock
+            // Release the read lock first: the body interface takes its own write lock
             lock.ReleaseLock();
-            dynObj->applyImpulse(impulse);
+            const_cast<JPH::PhysicsSystem*>(physicsSystem)->GetBodyInterface().AddImpulse(
+                hitBodyID, Misc::Convert::toJolt<JPH::Vec3>(impulse));
         }
     }
 

@@ -65,7 +65,7 @@ ENDIF()
 
 if (APPLE)
     set(CMAKE_FIND_FRAMEWORK LAST) # prefer dylibs over frameworks
-    set(APP_BUNDLE_NAME "${CMAKE_PROJECT_NAME}.app")
+    set(APP_BUNDLE_NAME "BrutalMorrowind.app")
 
     set(APP_BUNDLE_DIR "${OpenMW_BINARY_DIR}/${APP_BUNDLE_NAME}")
 endif (APPLE)
@@ -91,9 +91,17 @@ set(OPENMW_VERSION_COMMITDATE "")
 
 # Brutal Morrowind product version; the engine base stays OPENMW_VERSION.
 set(BRUTAL_VERSION_MAJOR 0)
-set(BRUTAL_VERSION_MINOR 2)
-set(BRUTAL_VERSION_RELEASE 1)
+set(BRUTAL_VERSION_MINOR 5)
+set(BRUTAL_VERSION_RELEASE 2)
+set(BRUTAL_VERSION_RC 0)
 set(BRUTAL_VERSION "${BRUTAL_VERSION_MAJOR}.${BRUTAL_VERSION_MINOR}.${BRUTAL_VERSION_RELEASE}")
+set(BRUTAL_VERSION_BASE "${BRUTAL_VERSION}")
+set(BRUTAL_VERSION_DISPLAY "${BRUTAL_VERSION}")
+if(BRUTAL_VERSION_RC)
+    set(BRUTAL_VERSION_DISPLAY "${BRUTAL_VERSION_MAJOR}.${BRUTAL_VERSION_MINOR} RC${BRUTAL_VERSION_RC}")
+    string(APPEND BRUTAL_VERSION "-rc${BRUTAL_VERSION_RC}")
+endif()
+file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/brutal-version.txt" CONTENT "${BRUTAL_VERSION}\n")
 
 set(OPENMW_VERSION "${OPENMW_VERSION_MAJOR}.${OPENMW_VERSION_MINOR}.${OPENMW_VERSION_RELEASE}")
 
@@ -553,7 +561,22 @@ endif (APPLE)
 
 # Other files
 
-pack_resource_file(${OpenMW_SOURCE_DIR}/files/settings-default.cfg
+set(SETTINGS_DEFAULT_CFG "${OpenMW_SOURCE_DIR}/files/settings-default.cfg")
+if (APPLE)
+    # Apple's OpenGL driver gets per-vertex lighting wrong (red-tinted actors, black
+    # inventory character), so macOS lights per pixel by default.
+    # https://gitlab.com/OpenMW/openmw/-/issues/8464
+    file(READ "${SETTINGS_DEFAULT_CFG}" SETTINGS_DEFAULT)
+    string(REPLACE "force per pixel lighting = false" "force per pixel lighting = true"
+        SETTINGS_DEFAULT_MACOS "${SETTINGS_DEFAULT}")
+    if (SETTINGS_DEFAULT_MACOS STREQUAL SETTINGS_DEFAULT)
+        message(FATAL_ERROR "settings-default.cfg no longer has 'force per pixel lighting = false'")
+    endif ()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SETTINGS_DEFAULT_CFG}")
+    set(SETTINGS_DEFAULT_CFG "${OpenMW_BINARY_DIR}/settings-default-macos.cfg")
+    file(WRITE "${SETTINGS_DEFAULT_CFG}" "${SETTINGS_DEFAULT_MACOS}")
+endif ()
+pack_resource_file(${SETTINGS_DEFAULT_CFG}
     "${OpenMW_BINARY_DIR}" "defaults.bin")
 
 configure_resource_file(${OpenMW_SOURCE_DIR}/files/openmw.appdata.xml
@@ -944,12 +967,20 @@ if (OPENMW_OSX_DEPLOYMENT AND APPLE)
     endfunction (install_plugins_for_bundle)
 
     install_plugins_for_bundle("${APP_BUNDLE_NAME}" PLUGINS)
-    install_plugins_for_bundle("${OPENCS_BUNDLE_NAME}" OPENCS_PLUGINS)
+    if (BUILD_OPENCS)
+        install_plugins_for_bundle("${OPENCS_BUNDLE_NAME}" OPENCS_PLUGINS)
+    endif ()
 
     set(PLUGINS ${PLUGINS} "${INSTALLED_OPENMW_APP}/Contents/PlugIns/${QT_COCOA_PLUGIN_GROUP}/${QT_COCOA_PLUGIN_NAME}")
     set(PLUGINS ${PLUGINS} "${INSTALLED_OPENMW_APP}/Contents/PlugIns/${QT_QMACSTYLE_PLUGIN_GROUP}/${QT_QMACSTYLE_PLUGIN_NAME}")
+    set(PLUGINS ${PLUGINS} "${INSTALLED_OPENMW_APP}/Contents/PlugIns/${QT_QSVG_PLUGIN_GROUP}/${QT_QSVG_PLUGIN_NAME}")
+    set(PLUGINS ${PLUGINS} "${INSTALLED_OPENMW_APP}/Contents/PlugIns/${QT_QSVG_ICON_PLUGIN_GROUP}/${QT_QSVG_ICON_PLUGIN_NAME}")
     set(OPENCS_PLUGINS ${OPENCS_PLUGINS} "${INSTALLED_OPENCS_APP}/Contents/PlugIns/${QT_COCOA_PLUGIN_GROUP}/${QT_COCOA_PLUGIN_NAME}")
     set(OPENCS_PLUGINS ${OPENCS_PLUGINS} "${INSTALLED_OPENCS_APP}/Contents/PlugIns/${QT_QMACSTYLE_PLUGIN_GROUP}/${QT_QMACSTYLE_PLUGIN_NAME}")
+
+    if (BUILD_OPENCS)
+        set(FIXUP_OPENCS_APP "fixup_bundle(\"${INSTALLED_OPENCS_APP}\" \"${OPENCS_PLUGINS}\" \"\")")
+    endif ()
 
     install(CODE "
         function(gp_item_default_embedded_path_override item  default_embedded_path_var)
@@ -960,7 +991,7 @@ if (OPENMW_OSX_DEPLOYMENT AND APPLE)
         endfunction()
 
         fixup_bundle(\"${INSTALLED_OPENMW_APP}\" \"${PLUGINS}\" \"\")
-        fixup_bundle(\"${INSTALLED_OPENCS_APP}\" \"${OPENCS_PLUGINS}\" \"\")
+        ${FIXUP_OPENCS_APP}
         " COMPONENT Runtime)
 
     set(CPACK_PRE_BUILD_SCRIPTS ${CMAKE_SOURCE_DIR}/cmake/SignMacApplications.cmake)
@@ -1035,10 +1066,12 @@ elseif(NOT APPLE)
         SET(CPACK_RESOURCE_FILE_README "${OpenMW_SOURCE_DIR}/README.md")
         SET(CPACK_PACKAGE_DESCRIPTION_FILE "${OpenMW_SOURCE_DIR}/README.md")
         SET(CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
-        SET(CPACK_NSIS_DISPLAY_NAME "Brutal Morrowind ${BRUTAL_VERSION}")
+        SET(CPACK_NSIS_DISPLAY_NAME "Brutal Morrowind ${BRUTAL_VERSION_DISPLAY}")
         SET(CPACK_PACKAGE_INSTALL_DIRECTORY "Brutal Morrowind")
-        SET(CPACK_NSIS_PACKAGE_NAME "Brutal Morrowind ${BRUTAL_VERSION}")
+        SET(CPACK_NSIS_PACKAGE_NAME "Brutal Morrowind")
         SET(CPACK_PACKAGE_INSTALL_REGISTRY_KEY "Brutal Morrowind")
+        SET(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+        SET(CPACK_NSIS_DEFINES "InstallDirRegKey HKLM 'Software\\\\${CPACK_PACKAGE_VENDOR}\\\\${CPACK_PACKAGE_INSTALL_REGISTRY_KEY}' ''")
         SET(CPACK_NSIS_HELP_LINK "https:\\\\\\\\www.openmw.org")
         SET(CPACK_NSIS_URL_INFO_ABOUT "https:\\\\\\\\www.openmw.org")
         SET(CPACK_NSIS_INSTALLED_ICON_NAME "brutalmorrowind-launcher.exe")

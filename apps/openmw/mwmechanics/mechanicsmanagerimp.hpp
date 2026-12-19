@@ -106,7 +106,8 @@ namespace MWMechanics
 
         /// Makes \a ptr fight \a target. Also shouts a combat taunt.
         void startCombat(
-            const MWWorld::Ptr& ptr, const MWWorld::Ptr& target, const std::set<MWWorld::Ptr>* targetAllies) override;
+            const MWWorld::Ptr& ptr, const MWWorld::Ptr& target, const std::set<MWWorld::Ptr>* targetAllies,
+            bool temporaryArrestCombat = false) override;
 
         void stopCombat(const MWWorld::Ptr& ptr) override;
 
@@ -204,6 +205,8 @@ namespace MWMechanics
         bool isReadyToBlock(const MWWorld::Ptr& ptr) const override;
         /// Is \a ptr casting spell or using weapon now?
         bool isAttackingOrSpell(const MWWorld::Ptr& ptr) const override;
+        bool isMeleeAttackActive(const MWWorld::Ptr& ptr) const override;
+        bool isMissileAttackActive(const MWWorld::Ptr& ptr) const override;
 
         void castSpell(const MWWorld::Ptr& ptr, const ESM::RefId& spellId, bool scriptedSpell = false) override;
 
@@ -233,6 +236,8 @@ namespace MWMechanics
         void applyWerewolfAcrobatics(const MWWorld::Ptr& actor) override;
 
         void cleanupSummonedCreature(ESM::RefNum creature) override;
+
+        bool isSummonedCreature(const MWWorld::Ptr& ptr) const override;
 
         void confiscateStolenItemToOwner(
             const MWWorld::Ptr& player, const MWWorld::Ptr& item, const MWWorld::Ptr& victim, int count) override;

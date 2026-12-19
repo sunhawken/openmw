@@ -69,7 +69,7 @@ namespace MWMechanics
 
         void castSpell(const MWWorld::Ptr& ptr, const ESM::RefId& spellId, bool scriptedSpell = false) const;
 
-        void updateActor(const MWWorld::Ptr& old, const MWWorld::Ptr& ptr) const;
+        void updateActor(const MWWorld::Ptr& old, const MWWorld::Ptr& ptr);
         ///< Updates an actor with a new Ptr
 
         void dropActors(const MWWorld::CellStore* cellStore, const MWWorld::Ptr& ignore);
@@ -78,7 +78,7 @@ namespace MWMechanics
         void update(float duration, bool paused);
         ///< Update actor stats and store desired velocity vectors in \a movement
 
-        void updateActor(const MWWorld::Ptr& ptr, float duration) const;
+        void updateActor(const MWWorld::Ptr& ptr, float duration, bool deferFatigue = false) const;
         ///< This function is normally called automatically during the update process, but it can
         /// also be called explicitly at any time to force an update.
 
@@ -118,6 +118,7 @@ namespace MWMechanics
 
         bool staggerActor(const MWWorld::Ptr& ptr, std::string_view group = {}) const;
         void cancelPlayerAttackForKick(const MWWorld::Ptr& player) const;
+        void cancelBrutalActionsForFormChange(const MWWorld::Ptr& ptr) const;
 
         bool playAnimationGroup(const MWWorld::Ptr& ptr, std::string_view groupName, int mode, uint32_t number,
             bool scripted = false) const;
@@ -135,6 +136,8 @@ namespace MWMechanics
         bool isAnyObjectInRange(const osg::Vec3f& position, float radius) const;
 
         void cleanupSummonedCreature(ESM::RefNum creature) const;
+
+        bool isSummonedCreature(const MWWorld::Ptr& ptr) const;
 
         /// Returns the list of actors which are siding with the given actor in fights
         /**ie AiFollow or AiEscort is active and the target is the actor **/
@@ -167,6 +170,8 @@ namespace MWMechanics
         bool isCastingSpell(const MWWorld::Ptr& ptr) const;
         bool isReadyToBlock(const MWWorld::Ptr& ptr) const;
         bool isAttackingOrSpell(const MWWorld::Ptr& ptr) const;
+        bool isMeleeAttackActive(const MWWorld::Ptr& ptr) const;
+        bool isMissileAttackActive(const MWWorld::Ptr& ptr) const;
 
         int getGreetingTimer(const MWWorld::Ptr& ptr) const;
         float getAngleToPlayer(const MWWorld::Ptr& ptr) const;
@@ -183,7 +188,7 @@ namespace MWMechanics
             uint64_t id = 0;
             int phase = 0; // Pending until outside the melee text-key callback.
             int clicks = 0, requiredClicks = 3, settledFrames = 0;
-            float age = 0.f, duration = 1.4333333f, distance = 81.07684f, settledTime = 0.f;
+            float age = 0.f, duration = 1.4333333f, distance = 81.07684f, settledTime = 0.f, entryGrace = 0.f;
             bool resolved = false, waitingRelease = false;
         };
         std::optional<SwordClinch> mSwordClinch;
@@ -210,8 +215,9 @@ namespace MWMechanics
 
         void adjustMagicEffects(const MWWorld::Ptr& creature, float duration) const;
 
-        void calculateRestoration(const MWWorld::Ptr& ptr, float duration) const;
+        void updateFatigue(const MWWorld::Ptr& ptr, float duration, bool sprinting, bool attacksPaused = false) const;
 
+        void updateBrutalAdrenalineArrest(const MWWorld::Ptr& guard, SidingCache& cachedAllies) const;
         void updateCrimePursuit(const MWWorld::Ptr& ptr, float duration, SidingCache& cachedAllies) const;
 
         void killDeadActors();

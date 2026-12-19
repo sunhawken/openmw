@@ -1,6 +1,7 @@
 // Bru's eleven-part body and fragment ownership, simulated by Jolt.
 // Derived from sunhawken/bru (GPL-3.0); see CREDITS.md.
 #include "ragdoll.hpp"
+#include <osg/PositionAttitudeTransform>
 #include "../mwworld/livecellref.hpp"
 #include "creaturerig.hpp"
 #include "joltlayers.hpp"
@@ -11,6 +12,7 @@
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <algorithm>
 #include <atomic>
@@ -18,6 +20,7 @@
 #include <cmath>
 #include <components/misc/brutalconstants.hpp>
 #include <components/misc/convert.hpp>
+#include <components/misc/strings/lower.hpp>
 #include <components/sceneutil/positionattitudetransform.hpp>
 #include <components/settings/values.hpp>
 #include <limits>
@@ -196,9 +199,19 @@ namespace MWPhysics
             auto inverse = osg::Matrixf::inverse(bones.at(d.bone));
             auto axis = osg::Matrixf::transform3x3(end - start, inverse);
             axis.normalize();
-            rig.mParts.push_back({ d.bone, d.parent, ((start + end) * .5f) * inverse, axis,
-                std::max(.05f, (end - start).length() * .5f - d.radius), d.radius, d.mass, d.swing1, d.swing2,
-                d.twist });
+            CreatureRigPart part;
+            part.mBone = d.bone;
+            part.mParent = d.parent;
+            part.mBindWorld = bones.at(d.bone);
+            part.mCenter = ((start + end) * .5f) * inverse;
+            part.mAxis = axis;
+            part.mHalfLength = std::max(.05f, (end - start).length() * .5f - d.radius);
+            part.mRadius = d.radius;
+            part.mMass = d.mass;
+            part.mSwing1 = d.swing1;
+            part.mSwing2 = d.swing2;
+            part.mTwist = d.twist;
+            rig.mParts.push_back(std::move(part));
         }
         build(ptr, rig, bones, velocity, motion, surfaces);
         if (kick.length2() > 0)
@@ -287,6 +300,49 @@ namespace MWPhysics
                         if (!result.HasError())
                             p->shape = result.Get();
                     }
+                }
+            }
+            // Creatures: the part's real geometry (convex hulls from the visible mesh, Bru 0.5) in the body frame
+            if (mCreature && !r.mHulls.empty())
+            {
+                const auto toBody = bone
+                    * osg::Matrixf::inverse(osg::Matrixf::rotate(rotation) * osg::Matrixf::translate(center));
+                JPH::Ref<JPH::StaticCompoundShapeSettings> compound = new JPH::StaticCompoundShapeSettings;
+                std::size_t hulls = 0;
+                JPH::Ref<JPH::Shape> single;
+                for (const auto& h : r.mHulls)
+                {
+                    if (h.mVertices.size() < 4)
+                        continue;
+                    JPH::ConvexHullShapeSettings hull;
+                    hull.mMaxConvexRadius = std::clamp(h.mMinThickness * .25f, .05f, .5f);
+                    bool valid = true;
+                    for (const auto& vertex : h.mVertices)
+                    {
+                        const osg::Vec3f local = vertex * toBody;
+                        if (!finite(local))
+                        {
+                            valid = false;
+                            break;
+                        }
+                        hull.mPoints.push_back(Misc::Convert::toJolt<JPH::Vec3>(local));
+                    }
+                    if (!valid)
+                        continue;
+                    const auto result = hull.Create();
+                    if (result.HasError())
+                        continue;
+                    single = result.Get();
+                    compound->AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), single);
+                    ++hulls;
+                }
+                if (hulls == 1)
+                    p->shape = single;
+                else if (hulls > 1)
+                {
+                    const auto result = compound->Create();
+                    if (!result.HasError())
+                        p->shape = result.Get();
                 }
             }
             p->renderFromBody
@@ -450,7 +506,7 @@ namespace MWPhysics
         mRagdoll->Activate();
         return true;
     }
-    bool Ragdoll::detachHead(const osg::Vec3f& velocity, const osg::Vec3f& angularImpulse)
+    bool Ragdoll::detachHead(const osg::Vec3f& velocity, const osg::Vec3f& angularImpulse, bool)
     {
         if (mCreature || mTorsoDetached || mSeveredLimbsMask || !finite(velocity) || !finite(angularImpulse))
             return false;
@@ -483,7 +539,8 @@ namespace MWPhysics
         updateFragmentCollisions();
         return true;
     }
-    bool Ragdoll::detachTorso(const osg::Vec3f& velocity, const osg::Vec3f& separation, const std::string& saved)
+    bool Ragdoll::detachTorso(
+        const osg::Vec3f& velocity, const osg::Vec3f& separation, const std::string& saved, bool)
     {
         if (mCreature || mHeadDetached || mSeveredLimbsMask || !finite(velocity) || !finite(separation))
             return false;
@@ -955,5 +1012,396 @@ namespace MWPhysics
             }
         }
         return best;
+    }
+
+    namespace
+    {
+        // Actor scene-root frame for pose payloads (position + attitude of the base node)
+        std::optional<osg::Matrixf> actorPoseFrame(const MWWorld::Ptr& ptr)
+        {
+            const auto* root = ptr.getRefData().getBaseNode();
+            if (!root)
+                return {};
+            const osg::Vec3f p = root->getPosition();
+            osg::Quat q = root->getAttitude();
+            if (!finite(p) || !std::isfinite(q.x()) || !std::isfinite(q.y()) || !std::isfinite(q.z())
+                || !std::isfinite(q.w()) || q.length2() < 1e-12)
+                return {};
+            q /= q.length();
+            return osg::Matrixf::rotate(q) * osg::Matrixf::translate(p);
+        }
+
+        void appendPoseU32(std::string& out, std::uint32_t bits)
+        {
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                out.push_back(static_cast<char>((bits >> shift) & 0xff));
+        }
+
+        // A count alone cannot identify a generated creature rig (two guar layouts both have 18 parts):
+        // non-biped creature payloads carry a hash of the ordered bone names and parents.
+        std::string creaturePoseTag(const MWWorld::Ptr& actor)
+        {
+            const auto* rig = findCreatureRig(actor);
+            if (!rig || rig->mArchetype == CreatureArchetype::Biped)
+                return {};
+            std::uint32_t hash = 2166136261u;
+            for (const auto& part : rig->mParts)
+            {
+                for (unsigned char c : part.mBone)
+                    hash = (hash ^ c) * 16777619u;
+                hash = (hash ^ static_cast<std::uint32_t>(part.mParent + 1)) * 16777619u;
+            }
+            std::string tag;
+            appendPoseU32(tag, hash);
+            return tag;
+        }
+
+        constexpr float sPoseMaximumOffset = 131072;
+    }
+
+    std::string Ragdoll::encodeBonePose(
+        const MWWorld::Ptr& actor, const std::vector<std::string>& boneNames, const BoneMatrices& bones)
+    {
+        const auto frame = actorPoseFrame(actor);
+        if (!frame || boneNames.empty() || boneNames.size() > 64)
+            return {};
+        const osg::Matrixf inverse = osg::Matrixf::inverse(*frame);
+        std::string bytes("RGB1");
+        bytes.reserve(8 + boneNames.size() * 7 * sizeof(float));
+        appendPoseU32(bytes, static_cast<std::uint32_t>(boneNames.size()));
+        for (const auto& name : boneNames)
+        {
+            const auto it = bones.find(name);
+            if (it == bones.end() || !finite(it->second))
+                return {};
+            osg::Vec3f p, scale;
+            osg::Quat rot, so;
+            it->second.decompose(p, rot, scale, so);
+            if (rot.length2() < 1e-12)
+                return {};
+            rot /= rot.length();
+            const osg::Matrixf relative = osg::Matrixf::rotate(rot) * osg::Matrixf::translate(p) * inverse;
+            const osg::Vec3f rp = relative.getTrans();
+            osg::Quat rq = relative.getRotate();
+            if (!finite(rp) || std::abs(rp.x()) > sPoseMaximumOffset || std::abs(rp.y()) > sPoseMaximumOffset
+                || std::abs(rp.z()) > sPoseMaximumOffset || rq.length2() < 1e-12)
+                return {};
+            rq /= rq.length();
+            for (float value : { rp.x(), rp.y(), rp.z(), float(rq.x()), float(rq.y()), float(rq.z()), float(rq.w()) })
+                appendPoseU32(bytes, std::bit_cast<std::uint32_t>(value));
+        }
+        return bytes + creaturePoseTag(actor);
+    }
+
+    bool Ragdoll::decodeBonePose(const MWWorld::Ptr& actor, const std::vector<std::string>& boneNames,
+        std::string_view savedPose, BoneMatrices& bones)
+    {
+        const auto frame = actorPoseFrame(actor);
+        const std::string tag = creaturePoseTag(actor);
+        if (!frame || !savedPose.ends_with(tag))
+            return false;
+        savedPose.remove_suffix(tag.size());
+        const std::size_t expected = boneNames.size();
+        if (expected == 0 || expected > 64 || savedPose.size() != 8 + expected * 7 * sizeof(float)
+            || savedPose.substr(0, 4) != "RGB1")
+            return false;
+        std::size_t cursor = 4;
+        const auto readU32 = [&] {
+            std::uint32_t bits = 0;
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                bits |= std::uint32_t(static_cast<unsigned char>(savedPose[cursor++])) << shift;
+            return bits;
+        };
+        if (readU32() != expected)
+            return false;
+        const auto readFloat = [&] { return std::bit_cast<float>(readU32()); };
+        std::vector<osg::Matrixf> decoded;
+        decoded.reserve(expected);
+        for (std::size_t i = 0; i < expected; ++i)
+        {
+            const float x = readFloat(), y = readFloat(), z = readFloat();
+            const float qx = readFloat(), qy = readFloat(), qz = readFloat(), qw = readFloat();
+            osg::Quat q(qx, qy, qz, qw);
+            const osg::Vec3f p(x, y, z);
+            if (!finite(p) || !std::isfinite(q.length2()) || std::abs(q.length2() - 1) > .001)
+                return false;
+            q /= q.length();
+            decoded.push_back(osg::Matrixf::rotate(q) * osg::Matrixf::translate(p) * *frame);
+        }
+        for (std::size_t i = 0; i < expected; ++i)
+        {
+            auto it = bones.find(boneNames[i]);
+            if (it == bones.end())
+                return false;
+            osg::Vec3f oldPos, scale;
+            osg::Quat oldRot, so;
+            it->second.decompose(oldPos, oldRot, scale, so);
+            if (!finite(scale) || scale.x() <= 1e-4f || scale.y() <= 1e-4f || scale.z() <= 1e-4f)
+                scale.set(1.f, 1.f, 1.f);
+            it->second = osg::Matrixf::scale(scale) * osg::Matrixf::rotate(decoded[i].getRotate())
+                * osg::Matrixf::translate(decoded[i].getTrans());
+        }
+        return true;
+    }
+
+    unsigned Ragdoll::fragmentIndex(std::size_t part) const
+    {
+        if (part >= mBodies.size())
+            return 0;
+        if (mHeadDetached && part == 2)
+            return HeadFragment;
+        if (mTorsoDetached && part >= 1 && part <= 6)
+            return BisectionFragment;
+        const unsigned limb = limbFragment(static_cast<unsigned>(part), mSeveredLimbsMask);
+        return limb ? 1u << (limb - 1) : 0u;
+    }
+
+    std::vector<std::size_t> Ragdoll::detachedParts(unsigned fragment) const
+    {
+        std::vector<std::size_t> out;
+        if (!fragment)
+            return out;
+        for (std::size_t i = 0; i < mBodies.size(); ++i)
+            if (fragmentIndex(i) == fragment)
+                out.push_back(i);
+        // The grip body first: the head itself, the distal end of an arm or leg
+        if (fragment != HeadFragment && out.size() > 1)
+            std::reverse(out.begin(), out.end());
+        return out;
+    }
+
+    std::vector<JPH::BodyID> Ragdoll::detachedBodies(unsigned fragment) const
+    {
+        std::vector<JPH::BodyID> out;
+        for (std::size_t i : detachedParts(fragment))
+            out.push_back(mBodies[i]);
+        return out;
+    }
+
+    unsigned Ragdoll::detachedFragment(JPH::BodyID body) const
+    {
+        for (std::size_t i = 0; i < mBodies.size(); ++i)
+            if (mBodies[i] == body)
+                return fragmentIndex(i);
+        return 0;
+    }
+
+    float Ragdoll::minDetachedFragmentDistance(const osg::Vec3f& from) const
+    {
+        if (!hasDetachedFragments())
+            return std::numeric_limits<float>::infinity();
+        refresh();
+        float best = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0; i < mTransforms.size(); ++i)
+            if (fragmentIndex(i))
+                best = std::min(best, static_cast<float>((mTransforms[i].getTrans() - from).length2()));
+        return std::isfinite(best) ? std::sqrt(best) : best;
+    }
+
+    MWWorld::DetachedFragmentValues Ragdoll::detachedFragmentDistances(const osg::Vec3f& from) const
+    {
+        MWWorld::DetachedFragmentValues result;
+        if (!hasDetachedFragments())
+            return result;
+        refresh();
+        for (std::size_t i = 0; i < mTransforms.size(); ++i)
+        {
+            const unsigned id = fragmentIndex(i);
+            if (!id)
+                continue;
+            const float d2 = static_cast<float>((mTransforms[i].getTrans() - from).length2());
+            auto it = std::find_if(result.begin(), result.end(), [id](const auto& e) { return e.fragment == id; });
+            if (it == result.end())
+                result.push_back({ id, d2 });
+            else
+                it->value = std::min(it->value, d2);
+        }
+        for (auto& entry : result)
+            entry.value = std::sqrt(entry.value);
+        return result;
+    }
+
+    bool Ragdoll::canGrabDetachedFragment(unsigned fragment, float* outMass, float* outMaxExtent) const
+    {
+        const auto parts = detachedParts(fragment);
+        if (parts.empty())
+            return false;
+        auto& locks = mSystem->GetBodyLockInterface();
+        JPH::AABox box;
+        float mass = 0;
+        for (std::size_t i : parts)
+        {
+            JPH::BodyLockRead lock(locks, mBodies[i]);
+            if (!lock.Succeeded())
+                return false;
+            box.Encapsulate(lock.GetBody().GetWorldSpaceBounds());
+            mass += mParts[i]->mass;
+        }
+        const JPH::Vec3 ext = box.GetSize();
+        const float maxExtent = ext.ReduceMax();
+        if (outMass)
+            *outMass = mass;
+        if (outMaxExtent)
+            *outMaxExtent = maxExtent;
+        if (!mCreature)
+            return true;
+        // Reject oversized or heavy creature fragments (horned skulls, giant limbs) that would fill the view
+        return mass <= 22.f && maxExtent <= 54.f && ext.Length() * .5f <= 34.f;
+    }
+
+    osg::Matrixf Ragdoll::getHeadBoneFromBody() const
+    {
+        return mParts.size() > 2 ? mParts[2]->renderFromBody : osg::Matrixf();
+    }
+
+    bool Ragdoll::applyGroundFinisherImpulse(const osg::Vec3f& point, float strength, bool pullOut)
+    {
+        if (mBodies.empty() || !finite(point) || !std::isfinite(strength))
+            return false;
+        mTaskScheduler->syncSimulation();
+        refresh();
+        std::size_t best = mBodies.size();
+        float bestDist2 = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < mTransforms.size(); ++i)
+        {
+            const float d2 = static_cast<float>((mTransforms[i].getTrans() - point).length2());
+            if (d2 < bestDist2)
+            {
+                bestDist2 = d2;
+                best = i;
+            }
+        }
+        if (best >= mBodies.size())
+            return false;
+        const unsigned group = fragment(static_cast<unsigned>(best));
+        const float s = std::clamp(strength * mKickScale, .5f, 1.6f);
+        // The blade drives the struck fragment into the floor; pulling it out lifts it slightly towards the
+        // blade. A small deterministic spin keeps repeated stabs from looking identical.
+        std::uint64_t rng = (static_cast<std::uint64_t>(++mKickCount) * 0x9e3779b97f4a7c15ULL)
+            ^ (pullOut ? 0x94d049bb133111ebULL : 0ULL);
+        const auto signedUnit = [&] {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return float(rng & 0xffff) / 65535.f * 2.f - 1.f;
+        };
+        auto& bi = mSystem->GetBodyInterface();
+        const osg::Vec3f spin(signedUnit() * .8f, signedUnit() * .8f, signedUnit() * .4f);
+        for (unsigned i = 0; i < mBodies.size(); ++i)
+        {
+            if (fragment(i) != group)
+                continue;
+            const float near = 1.f / (1.f + (mTransforms[i].getTrans() - point).length() / 20.f);
+            const osg::Vec3f dv(0.f, 0.f, (pullOut ? 35.f : -70.f) * s * near);
+            bi.AddLinearVelocity(mBodies[i], Misc::Convert::toJolt<JPH::Vec3>(dv));
+            if (i == best)
+                bi.AddAngularImpulse(mBodies[i], Misc::Convert::toJolt<JPH::Vec3>(spin * (mParts[i]->mass * s)));
+            bi.ActivateBody(mBodies[i]);
+        }
+        return true;
+    }
+
+    std::string_view Ragdoll::classifyCorpseHitZone(std::size_t part, const osg::Vec3f& hitPoint) const
+    {
+        if (part >= mParts.size() || fragmentIndex(part) != 0)
+            return {};
+        const auto lower = [](std::string_view name) { return Misc::StringUtils::lowerCase(name); };
+        // Walk up the part chain: the first limb root found names the zone
+        for (int i = static_cast<int>(part); i >= 0; i = mParts[i]->parent)
+        {
+            const std::string bone = lower(mParts[i]->bone);
+            if (bone.find("head") != std::string::npos)
+                return "head";
+            if (bone.find("l upperarm") != std::string::npos)
+                return "leftArm";
+            if (bone.find("r upperarm") != std::string::npos)
+                return "rightArm";
+            if (bone.find("l thigh") != std::string::npos || bone.find("l calf") != std::string::npos)
+                return "leftLeg";
+            if (bone.find("r thigh") != std::string::npos || bone.find("r calf") != std::string::npos)
+                return "rightLeg";
+            if (mParts[i]->parent < 0)
+                break;
+        }
+        const std::string bone = lower(mParts[part]->bone);
+        if (bone.find("pelvis") != std::string::npos || bone.find("spine1") != std::string::npos
+            || bone.find("spine") != std::string::npos)
+        {
+            // A downward cut aimed at the neck base can hit the top of the spine body
+            if (!mHeadDetached && !mCreature && mBodies.size() > 2)
+            {
+                refresh();
+                if ((hitPoint - mTransforms[2].getTrans()).length2() < (hitPoint - mTransforms[part].getTrans()).length2())
+                    return "head";
+            }
+            return "waist";
+        }
+        return {};
+    }
+
+    bool Ragdoll::applyCorpseImpulse(std::size_t part, const osg::Vec3f& point, const osg::Vec3f& localDeltaV,
+        const osg::Vec3f& carryDeltaV, bool isMelee)
+    {
+        if (part >= mBodies.size() || !finite(point) || !finite(localDeltaV) || !finite(carryDeltaV))
+            return false;
+        mTaskScheduler->syncSimulation();
+        refresh();
+        const unsigned group = fragment(static_cast<unsigned>(part));
+        auto& bi = mSystem->GetBodyInterface();
+        const osg::Vec3f local = localDeltaV * mKickScale, carry = carryDeltaV * mKickScale;
+        for (unsigned i = 0; i < mBodies.size(); ++i)
+        {
+            if (fragment(i) != group)
+                continue;
+            osg::Vec3f dv = i == part ? local : carry;
+            // Direct neighbours of the struck part share some of its jolt so the joints carry it
+            if (i != part && (mParts[i]->parent == int(part) || mParts[part]->parent == int(i)))
+                dv = (local + carry) * .5f;
+            bi.AddLinearVelocity(mBodies[i], Misc::Convert::toJolt<JPH::Vec3>(dv));
+            if (i == part)
+            {
+                // Off-centre blows also spin the struck part
+                const osg::Vec3f arm = point - mTransforms[i].getTrans();
+                osg::Vec3f torque = (arm ^ (local * mParts[i]->mass)) * (isMelee ? .35f : .2f);
+                if (torque.length() > 2000.f)
+                    torque *= 2000.f / torque.length();
+                bi.AddAngularImpulse(mBodies[i], Misc::Convert::toJolt<JPH::Vec3>(torque));
+            }
+            bi.ActivateBody(mBodies[i]);
+        }
+        ++mKickCount;
+        return true;
+    }
+
+    bool Ragdoll::applyCorpseImpulseAtPoint(const osg::Vec3f& point, const osg::Vec3f& localDeltaV,
+        const osg::Vec3f& carryDeltaV, bool isMelee, unsigned ignoredFragmentMask)
+    {
+        if (mBodies.empty() || !finite(point))
+            return false;
+        refresh();
+        std::size_t best = mBodies.size();
+        float bestDist2 = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < mTransforms.size(); ++i)
+        {
+            if (const unsigned id = fragmentIndex(i); id && (id & ignoredFragmentMask))
+                continue;
+            const float d2 = static_cast<float>((mTransforms[i].getTrans() - point).length2());
+            if (d2 < bestDist2)
+            {
+                bestDist2 = d2;
+                best = i;
+            }
+        }
+        return best < mBodies.size() && applyCorpseImpulse(best, point, localDeltaV, carryDeltaV, isMelee);
+    }
+
+    void Ragdoll::sleep()
+    {
+        auto& bi = mSystem->GetBodyInterface();
+        for (JPH::BodyID id : mBodies)
+        {
+            bi.SetLinearAndAngularVelocity(id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+            bi.DeactivateBody(id);
+        }
     }
 }

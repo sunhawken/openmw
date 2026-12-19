@@ -1,9 +1,14 @@
 #ifndef GAME_RENDER_ACTORANIMATION_H
 #define GAME_RENDER_ACTORANIMATION_H
 
+#include "../mwworld/detachedfragment.hpp"
 #include <map>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
+#include <osg/StateSet>
 #include <osg/ref_ptr>
 
 #include <components/vfs/pathutil.hpp>
@@ -11,10 +16,17 @@
 #include "../mwworld/containerstore.hpp"
 
 #include "animation.hpp"
+#include "npcblood.hpp"
 
 namespace osg
 {
     class Node;
+    class NodeVisitor;
+}
+
+namespace ESM
+{
+    struct ReleasedEquipmentState;
 }
 
 namespace MWWorld
@@ -30,6 +42,9 @@ namespace SceneUtil
 
 namespace MWRender
 {
+    struct DecapitationGeometry;
+    struct BisectionGeometry;
+    struct LimbSeveringGeometry;
 
     class ActorAnimation : public Animation, public MWWorld::ContainerStoreListener
     {
@@ -44,9 +59,88 @@ namespace MWRender
         bool useShieldAnimations() const override;
         bool updateCarriedLeftVisible(const int weaptype) const override;
 
+        osg::Vec3f runAnimation(float duration) override;
         void removeFromScene() override;
 
+        virtual bool canSeverLegs() const;
+        std::string getHeadCutPoseData() const;
+        bool restoreHeadCutPoseData(std::string_view data);
+        virtual bool setHeadSevered(bool severed);
+        virtual bool setTorsoSevered(bool severed);
+        virtual bool setLimbsSevered(unsigned mask);
+        unsigned getSeveredLimbsMask() const;
+        bool isHeadSevered() const { return bool(mDecapitation); }
+        bool isTorsoSevered() const { return bool(mBisection); }
+        std::map<std::string, double> getDecapitationStats() const;
+        std::map<std::string, osg::Vec3f> getDecapitationSurfacesForAudit() const;
+        std::map<std::string, double> getBisectionStats() const;
+        std::map<std::string, osg::Vec3f> getBisectionSurfacesForAudit() const;
+        std::map<std::string, double> getLimbSeveringStats() const;
+        std::map<std::string, osg::Vec3f> getLimbSeveringSurfacesForAudit() const;
+        std::vector<osg::Node*> getDetachedFragmentNodes(unsigned fragment) const;
+        void setDetachedVisibility(float torsoAlpha, const MWWorld::DetachedFragmentValues& fragmentAlphas);
+        void clearDetachedVisibility();
+        float getTorsoVisibilityAlpha() const;
+        std::map<unsigned, float> getDetachedVisibilityAlphas() const;
+        std::size_t getDetachedVisibilityValidNodes() const;
+        void startCutBloodFlow(float intensityScale = 1.f);
+        void startBisectionBloodFlow(float intensityScale = 1.f);
+        void startLimbSeveringBloodFlow(float intensityScale = 1.f);
+        std::optional<CutPoolPoint> getCutPoolPoint(BloodPoolOutlet outlet) const;
+        virtual bool addBloodDecal(const osg::Vec3f& position, const osg::Vec3f& outward,
+            std::string_view kind, bool power, int hitPart = -1);
+        virtual std::string getBloodDecalData() const;
+        void refreshCreatureBloodDecals();
+        virtual bool restoreBloodDecals(std::string_view data, bool merge = false);
+        virtual std::map<std::string, double> getBloodDecalStats() const;
+        virtual std::shared_ptr<const ESM::ReleasedEquipmentState> captureReleasedEquipment(
+            int slot, const osg::Matrixf& itemRoot, float mass, float& maxWorldVertexError) const
+        {
+            return {};
+        }
+        virtual osg::Matrixf getShieldReleaseTransform(const osg::Matrixf& releasedRoot) const { return {}; }
+        virtual bool getReleasedEquipmentOwnerIsLeft(int slot) const { return false; }
+
     protected:
+        struct CutBloodFlow;
+        std::shared_ptr<CutBloodFlow> mCutBloodFlow;
+        class DismemberedVisibilityCallback;
+        osg::ref_ptr<DismemberedVisibilityCallback> mDismemberedVisibility;
+        struct CreatureBloodDecals;
+        std::shared_ptr<CreatureBloodDecals> mCreatureBloodDecals;
+        void prewarmCreatureBloodDecals();
+        void rebuildCreatureBloodDecals();
+        void transferCreatureBloodDecalsToHead(DecapitationGeometry& target, bool bindSources = false);
+        void transferCreatureBloodDecalsToTorso(BisectionGeometry& target, bool bindSources = false);
+        void transferCreatureBloodDecalsToLimbs(LimbSeveringGeometry& target, bool bindSources = false);
+        void updateCutBloodFlow(float dt);
+        void emitCutBloodFlow(osg::NodeVisitor& visitor);
+        void clearCutBloodFlow();
+        void updateDismembermentState(float dt);
+
+        std::optional<osg::Matrixf> mRestoredHeadInNeck;
+        std::unique_ptr<DecapitationGeometry> mDecapitation;
+        std::unique_ptr<BisectionGeometry> mBisection;
+        std::unique_ptr<LimbSeveringGeometry> mLimbSevering;
+        int mDecapitationFailure = 0;
+        int mBisectionFailure = 0;
+        int mLimbSeveringFailure = 0;
+        osg::ref_ptr<osg::StateSet> mDecapitationCapState;
+        osg::ref_ptr<osg::StateSet> mDecapitationHeadCapState;
+        std::size_t mDecapitationPrewarmQueued = 0;
+        std::size_t mDecapitationWarmDrawn = 0, mDecapitationWarmTimedOut = 0, mDecapitationWarmDrawables = 0;
+
+        bool prewarmDecapitationMaterial();
+        virtual bool canPrewarmDecapitationMaterial() const;
+        virtual bool hasPendingDecapitationWarm() const { return false; }
+        virtual unsigned getLimbReplacedPartMask() const { return 0; }
+        virtual std::vector<const osg::Node*> getDismembermentExcludedRoots() const;
+        virtual bool rebuildSeveredHead(bool prewarmOnly = false);
+        virtual bool rebuildSeveredTorso();
+        virtual bool rebuildSeveredLimbs(unsigned mask);
+        void syncDismembermentBoneOverrides();
+        void refreshDetachedVisibilityNodes();
+
         osg::Group* getBoneByName(std::string_view boneName) const;
         void updateHolsteredWeapon(bool showHolsteredWeapons);
         void updateHolsteredShield(bool showCarriedLeft);
@@ -58,8 +152,8 @@ namespace MWRender
         PartHolderPtr attachMesh(
             VFS::Path::NormalizedView model, std::string_view bonename, const osg::Vec4f* glowColor = nullptr);
 
-        osg::ref_ptr<osg::Node> attach(
-            VFS::Path::NormalizedView model, std::string_view bonename, std::string_view bonefilter, bool isLight);
+        osg::ref_ptr<osg::Node> attach(VFS::Path::NormalizedView model, std::string_view bonename,
+            std::string_view bonefilter, bool isLight, bool allowLeftMirror = true);
 
         /// Removes the custom bones (Verlet cloth chains) an equipment part injected into the skeleton once no worn
         /// mesh is skinned to them any more, so an unequipped cape or coat stops being simulated. Call after the

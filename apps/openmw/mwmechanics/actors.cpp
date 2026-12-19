@@ -1,6 +1,8 @@
 #include "actors.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <optional>
 
 #include <components/esm3/esmreader.hpp>
@@ -37,6 +39,8 @@
 #include "../mwbase/world.hpp"
 
 #include "../mwmechanics/aibreathe.hpp"
+#include "../mwmechanics/difficultyscaling.hpp"
+
 
 #include "../mwrender/vismask.hpp"
 
@@ -44,6 +48,8 @@
 
 #include "actor.hpp"
 #include "actorutil.hpp"
+#include "aicombat.hpp"
+#include "combat.hpp"
 #include "aicombataction.hpp"
 #include "aifollow.hpp"
 #include "aipursue.hpp"
@@ -358,7 +364,8 @@ namespace MWMechanics
             ctrl.setHeadTrackTarget(headTrackTarget);
         }
 
-        void updateLuaControls(const MWWorld::Ptr& ptr, bool isPlayer, MWBase::LuaManager::ActorControls& controls)
+        void updateLuaControls(const MWWorld::Ptr& ptr, bool isPlayer, MWBase::LuaManager::ActorControls& controls,
+            int externalControlLock = 0)
         {
             Movement& mov = ptr.getClass().getMovementSettings(ptr);
             CreatureStats& stats = ptr.getClass().getCreatureStats(ptr);
@@ -372,19 +379,29 @@ namespace MWMechanics
             const bool attackingOrSpell = stats.getAttackingOrSpell();
             if (controls.mChanged)
             {
-                mov.mPosition[0] = controls.mSideMovement;
-                mov.mPosition[1] = controls.mMovement;
-                if (controls.mJump)
-                    mov.mPosition[2] = 1;
-                mov.mRotation[0] = controls.mPitchChange;
-                mov.mRotation[1] = 0;
-                mov.mRotation[2] = controls.mYawChange;
-                mov.mSpeedFactor = osg::Vec2(controls.mMovement, controls.mSideMovement).length();
-                stats.setMovementFlag(MWMechanics::CreatureStats::Flag_Run, controls.mRun);
-                stats.setMovementFlag(MWMechanics::CreatureStats::Flag_Sneak, controls.mSneak);
+                if (externalControlLock < 2)
+                {
+                    mov.mPosition[0] = controls.mSideMovement;
+                    mov.mPosition[1] = controls.mMovement;
+                    if (controls.mJump)
+                        mov.mPosition[2] = 1;
+                    mov.mRotation[0] = controls.mPitchChange;
+                    mov.mRotation[1] = 0;
+                    mov.mRotation[2] = controls.mYawChange;
+                    mov.mSpeedFactor = osg::Vec2(controls.mMovement, controls.mSideMovement).length();
+                    stats.setMovementFlag(MWMechanics::CreatureStats::Flag_Run, controls.mRun);
+                    stats.setMovementFlag(MWMechanics::CreatureStats::Flag_Sneak, controls.mSneak);
+                }
 
-                stats.setAttackingOrSpell(controls.mUse != AttackType::NoAttack);
-                stats.setAttackType(attackTypeName(controls.mUse));
+                if (externalControlLock == 0)
+                {
+                    stats.setAttackingOrSpell(controls.mUse != AttackType::NoAttack);
+                    stats.setAttackType(attackTypeName(controls.mUse));
+                }
+                else
+                {
+                    stats.setAttackingOrSpell(false);
+                }
 
                 controls.mChanged = false;
             }
@@ -408,14 +425,48 @@ namespace MWMechanics
         }
     }
 
-    void Actors::updateActor(const MWWorld::Ptr& ptr, float duration) const
+    void Actors::updateActor(const MWWorld::Ptr& ptr, float duration, bool deferFatigue) const
     {
-        ptr.getClass().getCreatureStats(ptr).updateAwareness(duration);
+        auto& stats = ptr.getClass().getCreatureStats(ptr);
+        if (!stats.isDead() && stats.mBrutalDeferredOnStrikeKill)
+        {
+            // Allow one full frame for Lua HitAction to consume the deferred
+            // instant on-strike kill before finalizing it as a safety net.
+            if (stats.mBrutalDeferredOnStrikeTicks > 1)
+                --stats.mBrutalDeferredOnStrikeTicks;
+            else
+            {
+                stats.mBrutalDeferredOnStrikeKill = false;
+                stats.mBrutalDeferredOnStrikeTicks = 0;
+                stats.mBrutalDeferredOnStrikeHealth = 0.f;
+                const MWWorld::Ptr attacker = std::exchange(stats.mBrutalDeferredOnStrikeAttacker, {}).ptrOrEmpty();
+                auto health = stats.getHealth();
+                health.setCurrent(0.f);
+                stats.setHealth(health);
+                attributeLethalMagicKill(ptr, attacker, true);
+                // Creatures without a local combat script have no HitAction to
+                // attach its melee launch. The deferred kill still needs a
+                // native ragdoll after the same two-frame safety interval.
+                osg::Vec3f forward(0.f, 1.f, 0.f);
+                if (!attacker.isEmpty())
+                {
+                    const osg::Vec3f delta = ptr.getRefData().getPosition().asVec3()
+                        - attacker.getRefData().getPosition().asVec3();
+                    forward.set(delta.x(), delta.y(), 0.f);
+                    if (forward.normalize() < 1e-3f)
+                        forward.set(0.f, 1.f, 0.f);
+                }
+                startMagicLethalRagdoll(ptr, forward * 180.f + osg::Vec3f(0.f, 0.f, 60.f),
+                    getMeleeTorsoPosition(ptr));
+                return;
+            }
+        }
+        stats.updateAwareness(duration);
         // magic effects
         adjustMagicEffects(ptr, duration);
 
-        // fatigue restoration
-        calculateRestoration(ptr, duration);
+        if (!deferFatigue)
+            updateFatigue(ptr, duration, false);
     }
 
     void Actors::playIdleDialogue(const MWWorld::Ptr& actor) const
@@ -910,24 +961,121 @@ namespace MWMechanics
         stats.setFatigue(fatigue);
     }
 
-    void Actors::calculateRestoration(const MWWorld::Ptr& ptr, float duration) const
+    void Actors::updateFatigue(const MWWorld::Ptr& ptr, float duration, bool sprinting, bool attacksPaused) const
     {
-        if (ptr.getClass().getCreatureStats(ptr).isDead())
+        const auto& cls = ptr.getClass();
+        CreatureStats& stats = cls.getCreatureStats(ptr);
+        if (stats.isDead())
             return;
 
-        MWMechanics::CreatureStats& stats = ptr.getClass().getCreatureStats(ptr);
-
-        // Current fatigue can be above base value due to a fortify effect.
-        // In that case stop here and don't try to restore.
         DynamicStat<float> fatigue = stats.getFatigue();
-        if (fatigue.getCurrent() >= fatigue.getBase())
+        const auto& game = Settings::game();
+        const bool player = ptr == getPlayer();
+        const bool sliding = player && stats.mBrutalSlidePhase != 0;
+        const bool brutalStamina = game.mBrutalEnabled && game.mBrutalStamina;
+        const bool brutalCombat = brutalStamina && game.mBrutalStaminaCombat;
+        const bool brutalRegen = player && brutalStamina && game.mBrutalStaminaRegen;
+        const bool npcBrutalRegen = !player && ptr.getClass().isNpc() && brutalStamina && game.mBrutalStaminaRegen
+            && game.mDarkMessiahNpcCombat && fatigue.getCurrent() >= 0.f;
+        const bool brutalSprint = player && brutalStamina && game.mBrutalStaminaSprint;
+        const bool spendingSprintFatigue = sprinting && !sliding && brutalSprint && game.mKineticPlayerMovement
+            && !MWBase::Environment::get().getWorld()->getGodModeState();
+
+        float recoveryDuration = duration;
+        if (brutalCombat || brutalRegen || npcBrutalRegen)
+        {
+            const auto actor = mIndex.find(ptr.mRef);
+            const bool attacking = !attacksPaused && actor != mIndex.end()
+                && actor->second->getCharacterController().isBrutalMeleeAttackActive();
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            if (npcBrutalRegen)
+            {
+                if (attacking)
+                {
+                    BrutalStamina::delayNpcRecovery(stats.mBrutalStamina, now, BrutalStamina::NpcAttackRecoveryDelay);
+                    recoveryDuration = 0.f;
+                }
+                else
+                    recoveryDuration = static_cast<float>(
+                        std::clamp(now - stats.mBrutalStamina.mRecoveryUntil, 0., static_cast<double>(duration)));
+            }
+            else
+            {
+                const float gatedDuration = BrutalStamina::recoveryDuration(stats.mBrutalStamina, attacking, now, duration);
+                if (brutalRegen)
+                {
+                    recoveryDuration = gatedDuration;
+                    if (sliding)
+                    {
+                        stats.mBrutalStamina.mRecoveryUntil
+                            = std::max(stats.mBrutalStamina.mRecoveryUntil, now + BrutalStamina::RecoveryDelay);
+                        recoveryDuration = 0.f;
+                    }
+                }
+            }
+            if (player && brutalCombat && !MWBase::Environment::get().getWorld()->getGodModeState())
+                BrutalStamina::updateExhaustion(stats.mBrutalStamina, fatigue.getCurrent(), fatigue.getBase());
+            else if (!brutalCombat)
+                stats.mBrutalStamina.mExhausted = stats.mBrutalStamina.mExhaustedStrike = false;
+        }
+        else
+        {
+            const double lastJumpAt = stats.mBrutalStamina.mLastJumpAt;
+            stats.mBrutalStamina = {};
+            stats.mBrutalStamina.mLastJumpAt = lastJumpAt;
+        }
+
+        // A fortify effect can raise current fatigue above its base value.
+        if (!spendingSprintFatigue && fatigue.getCurrent() >= fatigue.getBase())
             return;
 
-        const float regenFraction = Settings::game().mPlayerFatigueRegenFraction;
-        if (regenFraction > 0.f && ptr == getPlayer())
+        const float athleticsBonus = (brutalSprint || brutalRegen)
+            ? (std::clamp(cls.getSkill(ptr, ESM::Skill::Athletics), 0.f, 100.f) - 50.f) * (0.20f / 50.f)
+            : 0.f;
+        if (spendingSprintFatigue)
         {
-            fatigue.setCurrent(std::min(fatigue.getModified(),
-                fatigue.getCurrent() + regenFraction * fatigue.getModified() * duration));
+            const float cost = fatigue.getBase() * (1.f - athleticsBonus) * duration / 6.f;
+            if (fatigue.getCurrent() > 0.f)
+            {
+                fatigue.setCurrent(std::max(0.f, fatigue.getCurrent() - cost));
+                stats.setFatigue(fatigue);
+            }
+            // Leave exhaustion visible until the sprint input controller selects a new gait.
+            return;
+        }
+
+        if (sliding && (brutalCombat || brutalRegen))
+            return;
+
+        duration = recoveryDuration;
+        if (duration <= 0.f)
+            return;
+
+        if (brutalRegen && stats.mBrutalBlockRequested && stats.mBrutalBlockRaised)
+        {
+            const float blockSkill = std::clamp(cls.getSkill(ptr, ESM::Skill::Block), 0.f, 100.f);
+            duration *= .25f + blockSkill / 600.f;
+        }
+        else if (npcBrutalRegen && stats.mBrutalNpcGuardRequested && stats.mBrutalBlockRaised)
+        {
+            duration *= BrutalStamina::npcGuardHoldRegenMultiplier(cls.getSkill(ptr, ESM::Skill::Block));
+        }
+
+        const float regenFraction = game.mPlayerFatigueRegenFraction;
+        if (regenFraction > 0.f && player && (!brutalStamina || game.mBrutalStaminaRegen))
+        {
+            const float regenBonus = brutalRegen ? athleticsBonus : 0.f;
+            const float recovered = regenFraction * (1.f + regenBonus) * fatigue.getModified() * duration;
+            fatigue.setCurrent(std::min(fatigue.getModified(), fatigue.getCurrent() + recovered));
+            stats.setFatigue(fatigue);
+            return;
+        }
+
+        if (npcBrutalRegen)
+        {
+            const float recovered = BrutalStamina::NpcRegenFraction * BrutalDifficulty::aiStaminaRegenScale()
+                * fatigue.getModified() * duration;
+            fatigue.setCurrent(std::min(fatigue.getModified(), fatigue.getCurrent() + recovered));
             stats.setFatigue(fatigue);
             return;
         }
@@ -1015,7 +1163,8 @@ namespace MWMechanics
                 static const float fSuffocationDamage
                     = world->getStore().get<ESM::GameSetting>().find("fSuffocationDamage")->mValue.getFloat();
                 DynamicStat<float> health = stats.getHealth();
-                health.setCurrent(health.getCurrent() - fSuffocationDamage * duration);
+                const float damage = fSuffocationDamage * duration;
+                health.setCurrent(health.getCurrent() - damage);
                 stats.setHealth(health);
 
                 // Play a drowning sound
@@ -1025,7 +1174,7 @@ namespace MWMechanics
                     sndmgr->playSound3D(ptr, soundDrown, 1.0f, 1.0f);
 
                 if (isPlayer)
-                    MWBase::Environment::get().getWindowManager()->activateHitOverlay(false);
+                    MWBase::Environment::get().getWindowManager()->activateHitOverlay(damage, false);
             }
         }
         else
@@ -1129,6 +1278,54 @@ namespace MWMechanics
         }
     }
 
+    void Actors::updateBrutalAdrenalineArrest(const MWWorld::Ptr& guard, SidingCache& cachedAllies) const
+    {
+        const MWWorld::Ptr player = getPlayer();
+        auto& stats = guard.getClass().getCreatureStats(guard);
+        auto& sequence = stats.getAiSequence();
+        const auto& playerStats = player.getClass().getNpcStats(player);
+        const bool charged = Settings::game().mBrutalEnabled && playerStats.mBrutalAdrenalineEffectActive
+            && !playerStats.isDead();
+        if (stats.mBrutalAdrenalineArrestCombat)
+        {
+            if (!sequence.isInCombat(player))
+            {
+                stats.mBrutalAdrenalineArrestCombat = false;
+                return;
+            }
+            if (charged)
+                return;
+            // The adrenaline has faded: the guard goes back to the arrest, unless the
+            // bounty has meanwhile reached the level guards attack on sight.
+            stats.mBrutalAdrenalineArrestCombat = false;
+            const auto& gmst = MWBase::Environment::get().getESMStore()->get<ESM::GameSetting>();
+            static const int cutoff = gmst.find("iCrimeThreshold")->mValue.getInteger();
+            static const int multiplier = gmst.find("iCrimeThresholdMultiplier")->mValue.getInteger();
+            const int bounty = playerStats.getBounty();
+            if (bounty < cutoff * multiplier)
+            {
+                sequence.stopCombat({ player });
+                if (stats.getHitAttemptActor() == player.getCellRef().getRefNum())
+                    stats.setHitAttemptActor({});
+                if (bounty > 0)
+                    sequence.stack(AiPursue(player), guard);
+            }
+            return;
+        }
+        if (!charged || playerStats.mBrutalClinchActive || !sequence.isInPursuit() || sequence.isInCombat(player))
+            return;
+        // A player charged with adrenaline who is already fighting someone else is not
+        // stopped for a conversation: the pursuing guard joins the fight.
+        bool fighting = false;
+        for (const MWWorld::Ptr& enemy : getActorsFighting(player))
+            fighting = fighting || enemy != guard;
+        if (!fighting)
+            return;
+        sequence.stopPursuit();
+        MWBase::Environment::get().getMechanicsManager()->startCombat(
+            guard, player, &cachedAllies.getActorsSidingWith(player), true);
+    }
+
     void Actors::updateCrimePursuit(const MWWorld::Ptr& ptr, float duration, SidingCache& cachedAllies) const
     {
         const MWWorld::Ptr player = getPlayer();
@@ -1150,6 +1347,10 @@ namespace MWMechanics
 
         const auto mechanicsManager = MWBase::Environment::get().getMechanicsManager();
         const auto world = MWBase::Environment::get().getWorld();
+
+        if (actorClass.isClass(ptr, "Guard") && (Settings::game().mBrutalEnabled
+                || creatureStats.mBrutalAdrenalineArrestCombat))
+            updateBrutalAdrenalineArrest(ptr, cachedAllies);
 
         if (actorClass.isClass(ptr, "Guard") && !creatureStats.getAiSequence().isInPursuit()
             && !creatureStats.getAiSequence().isInCombat()
@@ -1234,28 +1435,54 @@ namespace MWMechanics
         if (ptr == player)
             return;
 
-        const float dist
-            = (player.getRefData().getPosition().asVec3() - ptr.getRefData().getPosition().asVec3()).length();
+        const osg::Vec3f playerPos = player.getRefData().getPosition().asVec3();
+        const float torsoDist = (playerPos - ptr.getRefData().getPosition().asVec3()).length();
         const int actorsProcessingRange = Settings::game().mActorsProcessingRange;
-        if (dist > actorsProcessingRange)
+        const auto computeFadeRatio = [actorsProcessingRange](float d) -> float {
+            if (d > actorsProcessingRange)
+                return 0.f;
+            const float fadeStartDistance = actorsProcessingRange * 0.9f;
+            const float fadeEndDistance = static_cast<float>(actorsProcessingRange);
+            const float fadeRatio = (d - fadeStartDistance) / (fadeEndDistance - fadeStartDistance);
+            if (fadeRatio > 0.f)
+                return std::clamp(1.f - fadeRatio, 0.f, 1.f);
+            return 1.f;
+        };
+
+        const auto fragmentDistances
+            = MWBase::Environment::get().getWorld()->getDetachedFragmentDistances(ptr, playerPos);
+        if (fragmentDistances.empty())
         {
+            if (torsoDist > actorsProcessingRange)
+            {
+                ptr.getRefData().getBaseNode()->setNodeMask(0);
+                return;
+            }
+            ptr.getRefData().getBaseNode()->setNodeMask(MWRender::Mask_Actor);
+            ctrl.setVisibility(computeFadeRatio(torsoDist));
+            return;
+        }
+
+        const float torsoVisibility = computeFadeRatio(torsoDist);
+        float maxVisibility = torsoVisibility;
+        MWWorld::DetachedFragmentValues fragmentVisibilities;
+        fragmentVisibilities.reserve(fragmentDistances.size());
+        for (const auto& [frag, fdist] : fragmentDistances)
+        {
+            const float fvis = computeFadeRatio(fdist);
+            maxVisibility = std::max(maxVisibility, fvis);
+            fragmentVisibilities.push_back({ frag, fvis });
+        }
+
+        if (maxVisibility <= 0.f)
+        {
+            ctrl.setVisibility(1.f);
             ptr.getRefData().getBaseNode()->setNodeMask(0);
             return;
         }
-        else
-            ptr.getRefData().getBaseNode()->setNodeMask(MWRender::Mask_Actor);
 
-        // Fade away actors on large distance (>90% of actor's processing distance)
-        float visibilityRatio = 1.0;
-        const float fadeStartDistance = actorsProcessingRange * 0.9f;
-        const float fadeEndDistance = static_cast<float>(actorsProcessingRange);
-        const float fadeRatio = (dist - fadeStartDistance) / (fadeEndDistance - fadeStartDistance);
-        if (fadeRatio > 0)
-            visibilityRatio -= std::max(0.f, fadeRatio);
-
-        visibilityRatio = std::min(1.f, visibilityRatio);
-
-        ctrl.setVisibility(visibilityRatio);
+        ptr.getRefData().getBaseNode()->setNodeMask(MWRender::Mask_Actor);
+        ctrl.setDetachedVisibility(torsoVisibility, fragmentVisibilities);
     }
 
     void Actors::removeActor(const MWWorld::Ptr& ptr, bool keepActive)
@@ -1309,8 +1536,15 @@ namespace MWMechanics
         return false;
     }
 
-    void Actors::updateActor(const MWWorld::Ptr& old, const MWWorld::Ptr& ptr) const
+    void Actors::updateActor(const MWWorld::Ptr& old, const MWWorld::Ptr& ptr)
     {
+        if (mSwordClinch)
+        {
+            if (mSwordClinch->player == old)
+                mSwordClinch->player = ptr;
+            if (mSwordClinch->opponent == old)
+                mSwordClinch->opponent = ptr;
+        }
         const auto iter = mIndex.find(old.mRef);
         if (iter != mIndex.end())
             iter->second->updatePtr(ptr);
@@ -1547,6 +1781,9 @@ namespace MWMechanics
                     player.getClass().getCreatureStats(player).setHitAttemptActor({});
             }
             const int actorsProcessingRange = Settings::game().mActorsProcessingRange;
+            const auto& game = Settings::game();
+            const bool deferCombatFatigue = game.mBrutalEnabled && game.mBrutalStamina
+                && (game.mBrutalStaminaCombat || game.mBrutalStaminaRegen || game.mBrutalStaminaSprint);
 
             int actorIndex = 0;
             // AI and magic effects update
@@ -1598,7 +1835,7 @@ namespace MWMechanics
                     const bool cellChanged = worldScene->hasCellChanged();
                     const MWWorld::Ptr actorPtr = actor.getPtr(); // make a copy of the map key to avoid it being
                                                                   // invalidated when the player teleports
-                    updateActor(actorPtr, duration);
+                    updateActor(actorPtr, duration, deferCombatFatigue);
 
                     // Looping magic VFX update
                     // Note: we need to do this before any of the animations are updated.
@@ -1612,7 +1849,15 @@ namespace MWMechanics
                         return; // for now abort update of the old cell when cell changes by teleportation magic effect
                                 // a better solution might be to apply cell changes at the end of the frame
                     }
-
+                    int externalControlLock = 0;
+                    if (!isPlayer)
+                    {
+                        CreatureStats& npcStats = actor.getPtr().getClass().getCreatureStats(actor.getPtr());
+                        npcStats.mBrutalFullBodyRecovery = ctrl.isFullBodyRecovery();
+                        if (npcStats.mBrutalClinchActive || !npcStats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty()
+                            || npcStats.mBrutalBackstabVictim || npcStats.mBrutalGroundFinisherVictim)
+                            externalControlLock = 3;
+                    }
                     if (aiActive && inProcessingRange)
                     {
                         if (engageCombatTimerStatus == Misc::TimerStatus::Elapsed)
@@ -1639,23 +1884,36 @@ namespace MWMechanics
                         if (!isPlayer)
                         {
                             CreatureStats& stats = actor.getPtr().getClass().getCreatureStats(actor.getPtr());
-                            if (isConscious(actor.getPtr()) && !stats.mBrutalClinchActive
-                                && !(luaControls && luaControls->mDisableAI))
+                            if (isConscious(actor.getPtr()) && !stats.mBrutalClinchActive && !stats.mBrutalGroundFinisherVictim)
                             {
-                                stats.getAiSequence().execute(actor.getPtr(), ctrl, duration);
-                                updateGreetingState(actor.getPtr(), actor, mTimerUpdateHello > 0);
-                                playIdleDialogue(actor.getPtr());
-                                updateMovementSpeed(actor.getPtr());
+                                if (!(luaControls && luaControls->mDisableAI))
+                                {
+                                    stats.getAiSequence().execute(actor.getPtr(), ctrl, duration);
+                                    updateGreetingState(actor.getPtr(), actor, mTimerUpdateHello > 0);
+                                    playIdleDialogue(actor.getPtr());
+                                    updateMovementSpeed(actor.getPtr());
+                                }
+                                else if (stats.getAiSequence().isInCombat())
+                                {
+                                    externalControlLock = std::max(externalControlLock,
+                                        stats.getAiSequence().executeBrutalExternalAI(
+                                            actor.getPtr(), ctrl, duration, *luaControls));
+                                }
                             }
                         }
                     }
                     else if (aiActive && !isPlayer && isConscious(actor.getPtr())
                         && !actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalClinchActive
+                        && !actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalGroundFinisherVictim
                         && !(luaControls && luaControls->mDisableAI))
                     {
                         CreatureStats& stats = actor.getPtr().getClass().getCreatureStats(actor.getPtr());
                         stats.getAiSequence().execute(actor.getPtr(), ctrl, duration, /*outOfRange*/ true);
                     }
+
+                    if (!isPlayer)
+                        actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalExternalControlLock
+                            = externalControlLock;
 
                     if (inProcessingRange && actor.getPtr().getClass().isNpc())
                     {
@@ -1667,7 +1925,7 @@ namespace MWMechanics
                         updateEquippedLight(actor.getPtr(), updateEquippedLightInterval, showTorches);
 
                     if (luaControls != nullptr && isConscious(actor.getPtr()))
-                        updateLuaControls(actor.getPtr(), isPlayer, *luaControls);
+                        updateLuaControls(actor.getPtr(), isPlayer, *luaControls, externalControlLock);
                 }
             }
 
@@ -1685,9 +1943,10 @@ namespace MWMechanics
             {
                 if (actor.isInvalid())
                     continue;
-
-                const float dist = (playerPos - actor.getPtr().getRefData().getPosition().asVec3()).length();
                 const bool isPlayer = actor.getPtr() == player;
+                float dist = (playerPos - actor.getPtr().getRefData().getPosition().asVec3()).length();
+                if (!isPlayer)
+                    dist = std::min(dist, world->getMinDetachedFragmentDistance(actor.getPtr(), playerPos));
                 CreatureStats& stats = actor.getPtr().getClass().getCreatureStats(actor.getPtr());
                 // Actors with active AI should be able to move.
                 bool alwaysActive = false;
@@ -1706,6 +1965,9 @@ namespace MWMechanics
 
                 if (!inRange)
                 {
+                    // Suspended animation must not suspend ordinary recovery.
+                    if (deferCombatFatigue)
+                        updateFatigue(actor.getPtr(), duration, false, true);
                     if (osg::Group* baseNode = actor.getPtr().getRefData().getBaseNode())
                         baseNode->setNodeMask(0);
                     world->setActorActive(actor.getPtr(), false);
@@ -1741,6 +2003,8 @@ namespace MWMechanics
                 }
 
                 ctrl.update(duration);
+                if (deferCombatFatigue)
+                    updateFatigue(actor.getPtr(), duration, false);
 
                 updateVisibility(actor.getPtr(), ctrl);
             }
@@ -1749,6 +2013,8 @@ namespace MWMechanics
             {
                 MWBase::Environment::get().getWorld()->applyDeferredPreviewRotationToPlayer(duration);
                 playerCharacter->update(duration);
+                if (deferCombatFatigue)
+                    updateFatigue(player, duration, playerCharacter->isBrutalSprinting());
                 playerCharacter->setVisibility(1.f);
                 MWBase::LuaManager::ActorControls* luaControls
                     = MWBase::Environment::get().getLuaManager()->getActorControls(player);
@@ -1822,14 +2088,43 @@ namespace MWMechanics
             if (!stats.isDead())
                 continue;
 
+            if (stats.mBrutalDeferredDeathVoiceTicks > 0)
+            {
+                if (--stats.mBrutalDeferredDeathVoiceTicks == 0
+                    && Settings::game().mBrutalEnabled && Settings::game().mBrutalDeathVoiceInterrupt)
+                    MWBase::Environment::get().getDialogueManager()->say(
+                        actor.getPtr(), ESM::RefId::stringRefId("hit"), true);
+            }
+
             MWBase::Environment::get().getWorld()->removeActorPath(actor.getPtr());
             CharacterController::KillResult killResult = actor.getCharacterController().kill();
             if (killResult == CharacterController::Result_DeathAnimStarted)
             {
+                const bool interruptVoice
+                    = Settings::game().mBrutalEnabled && Settings::game().mBrutalDeathVoiceInterrupt;
+                if (interruptVoice)
+                    MWBase::Environment::get().getSoundManager()->stopSay(actor.getPtr());
+
                 // Play dying words
                 // Note: It's not known whether the soundgen tags scream, roar, and moan are reliable
                 // for NPCs since some of the npc death animation files are missing them.
-                MWBase::Environment::get().getDialogueManager()->say(actor.getPtr(), ESM::RefId::stringRefId("hit"));
+                if (!stats.mBrutalSilentBackstab)
+                {
+                    const bool deferForDecap = interruptVoice && actor.getPtr().getClass().isNpc()
+                        && actor.getPtr() != getPlayer() && Settings::game().mBrutalDismemberment
+                        && Settings::game().mBrutalRagdoll;
+                    if (deferForDecap)
+                        stats.mBrutalDeferredDeathVoiceTicks = 2;
+                    else
+                        MWBase::Environment::get().getDialogueManager()->say(
+                            actor.getPtr(), ESM::RefId::stringRefId("hit"), interruptVoice);
+                }
+                else
+                {
+                    stats.mBrutalSilentBackstab = false;
+                    stats.mBrutalBackstabTarget = {};
+                    stats.mBrutalDeferredDeathVoiceTicks = 0;
+                }
 
                 // Apply soultrap
                 if (actor.getPtr().getType() == ESM::Creature::sRecordId)
@@ -1888,8 +2183,10 @@ namespace MWMechanics
 
                 if (isPlayer)
                 {
-                    // player's death animation is over
-                    MWBase::Environment::get().getStateManager()->askLoadRecent();
+                    const auto state = MWBase::Environment::get().getStateManager();
+                    // The classic death path ends the game at the start of the animation.
+                    if (state->getState() == MWBase::StateManager::State_Ended)
+                        state->askLoadRecent();
                 }
                 else
                 {
@@ -1905,14 +2202,17 @@ namespace MWMechanics
         const MWWorld::Ptr ptr = MWBase::Environment::get().getWorldModel()->getPtr(creature);
         if (!ptr.isEmpty())
         {
+            osg::Vec3f fxPos = ptr.getRefData().getPosition().asVec3();
+            const auto dynamics = MWBase::Environment::get().getWorld()->getNpcRagdollDynamics(ptr);
+            if (!dynamics.empty())
+                fxPos = dynamics[0];
             MWBase::Environment::get().getWorld()->deleteObject(ptr);
 
             const ESM::Static* fx = MWBase::Environment::get().getESMStore()->get<ESM::Static>().search(
                 ESM::RefId::stringRefId("VFX_Summon_End"));
             if (fx)
                 MWBase::Environment::get().getWorld()->spawnEffect(
-                    Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(fx->mModel)), "",
-                    ptr.getRefData().getPosition().asVec3());
+                    Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(fx->mModel)), "", fxPos);
 
             // Remove the summoned creature's summoned creatures as well
             auto& creatureMap = ptr.getClass().getCreatureStats(ptr).getSummonedCreatureMap();
@@ -1922,6 +2222,25 @@ namespace MWMechanics
         }
 
         purgeSpellEffects(creature);
+    }
+
+    bool Actors::isSummonedCreature(const MWWorld::Ptr& ptr) const
+    {
+        if (ptr.isEmpty() || ptr.getType() != ESM::Creature::sRecordId)
+            return false;
+        const ESM::RefNum refNum = ptr.getCellRef().getRefNum();
+        if (!refNum.isSet())
+            return false;
+        for (const Actor& actor : mActors)
+        {
+            if (actor.isInvalid())
+                continue;
+            const auto& summons = actor.getPtr().getClass().getCreatureStats(actor.getPtr()).getSummonedCreatureMap();
+            for (const auto& [_, summonedRef] : summons)
+                if (summonedRef == refNum)
+                    return true;
+        }
+        return false;
     }
 
     void Actors::purgeSpellEffects(ESM::RefNum creature) const
@@ -2093,6 +2412,13 @@ namespace MWMechanics
         const auto iter = mIndex.find(player.mRef);
         if (iter != mIndex.end())
             iter->second->getCharacterController().cancelAttackForKick();
+    }
+
+    void Actors::cancelBrutalActionsForFormChange(const MWWorld::Ptr& ptr) const
+    {
+        const auto iter = mIndex.find(ptr.mRef);
+        if (iter != mIndex.end())
+            iter->second->getCharacterController().cancelBrutalActionsForFormChange();
     }
 
     void Actors::forceStateUpdate(const MWWorld::Ptr& ptr) const
@@ -2399,6 +2725,7 @@ namespace MWMechanics
     void Actors::clear()
     {
         finishSwordClinch("loaded");
+        AiCombat::clearBrutalPickupClaims();
         mSwordClinchUseHeld = false;
         mIndex.clear();
         mActors.clear();
@@ -2426,6 +2753,18 @@ namespace MWMechanics
             return false;
 
         return it->second->getCharacterController().isCastingSpell();
+    }
+
+    bool Actors::isMeleeAttackActive(const MWWorld::Ptr& ptr) const
+    {
+        const auto it = mIndex.find(ptr.mRef);
+        return it != mIndex.end() && it->second->getCharacterController().isBrutalMeleeAttackActive();
+    }
+
+    bool Actors::isMissileAttackActive(const MWWorld::Ptr& ptr) const
+    {
+        const auto it = mIndex.find(ptr.mRef);
+        return it != mIndex.end() && it->second->getCharacterController().isMissileAttackActive();
     }
 
     bool Actors::isAttackingOrSpell(const MWWorld::Ptr& ptr) const

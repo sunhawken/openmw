@@ -65,7 +65,7 @@ namespace SceneUtil
 
         static Result project(const std::vector<osg::Vec3d>& positions, const std::vector<Triangle>& triangles,
             const osg::Vec3d& contact, osg::Vec3d outward, osg::Vec3d tangent, double width, double height,
-            double depth = 4.0, double maxDistance = 16.0)
+            double depth = 4.0, double maxDistance = 16.0, bool curved = false)
         {
             Result out;
             const auto finite = [](const osg::Vec3d& v) {
@@ -105,7 +105,36 @@ namespace SceneUtil
             }
             if (seed == triangles.size() || out.distance > maxDistance)
                 return out;
-            if (out.normal * outward < 0)
+            const double winding = (normals[seed] * outward < 0) ? -1.0 : 1.0;
+            if (curved)
+            {
+                // Average nearby front-facing facets and blend with the impact
+                // outward normal so a single angled nose/cheek facet cannot
+                // tilt the decal box and clip half a face or drop eyelids.
+                const double radius = std::min(width, height) * 0.35;
+                const double radius2 = radius * radius;
+                osg::Vec3d localNormal;
+                for (std::size_t i = 0; i < triangles.size(); ++i)
+                {
+                    if (normals[i].length2() <= .1 || (normals[i] * outward) * winding <= .05)
+                        continue;
+                    const auto& t = triangles[i];
+                    const auto& a = positions[t[0]];
+                    const auto& b = positions[t[1]];
+                    const auto& c = positions[t[2]];
+                    const osg::Vec3d center = (a + b + c) / 3.0;
+                    if ((center - out.point).length2() > radius2)
+                        continue;
+                    const double area2 = ((b - a) ^ (c - a)).length();
+                    localNormal += normals[i] * (winding * area2);
+                }
+                if (localNormal.normalize() < 1e-9)
+                    localNormal = normals[seed] * winding;
+                out.normal = localNormal + outward;
+                if (out.normal.normalize() < 1e-9)
+                    out.normal = outward;
+            }
+            else if (out.normal * outward < 0)
                 out.normal = -out.normal;
             tangent -= out.normal * (tangent * out.normal);
             if (tangent.normalize() < 1e-9)
@@ -149,7 +178,8 @@ namespace SceneUtil
                 pending.pop();
                 const auto& t = triangles[i];
                 // Keep the same facing hemisphere as the initial winding.
-                if (normals[i] * normals[seed] < .15)
+                const double facing = curved ? (normals[i] * out.normal) * winding : (normals[i] * normals[seed]);
+                if (facing < (curved ? -.25 : .15))
                     continue;
                 struct Vertex
                 {
@@ -186,18 +216,19 @@ namespace SceneUtil
                     }
                 if (polygon.size() < 3)
                     continue;
-                for (std::size_t k = 1; k + 1 < polygon.size(); ++k)
-                {
-                    if (((polygon[k].p - polygon[0].p) ^ (polygon[k + 1].p - polygon[0].p)).length2() < 1e-16)
-                        continue;
-                    for (const auto j : { std::size_t(0), k, k + 1 })
+                if (!curved || facing > .0)
+                    for (std::size_t k = 1; k + 1 < polygon.size(); ++k)
                     {
-                        const auto& v = polygon[j];
-                        const auto d = v.p - out.point;
-                        out.vertices.push_back(
-                            { t, osg::Vec3f(v.w), osg::Vec2f(.5 + d * tangent / width, .5 + d * up / height) });
+                        if (((polygon[k].p - polygon[0].p) ^ (polygon[k + 1].p - polygon[0].p)).length2() < 1e-16)
+                            continue;
+                        for (const auto j : { std::size_t(0), k, k + 1 })
+                        {
+                            const auto& v = polygon[j];
+                            const auto d = v.p - out.point;
+                            out.vertices.push_back(
+                                { t, osg::Vec3f(v.w), osg::Vec2f(.5 + d * tangent / width, .5 + d * up / height) });
+                        }
                     }
-                }
                 if (out.vertices.size() > 3072)
                 {
                     out.vertices.clear();

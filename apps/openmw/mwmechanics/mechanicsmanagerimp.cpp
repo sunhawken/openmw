@@ -25,6 +25,7 @@
 
 #include "../mwbase/dialoguemanager.hpp"
 #include "../mwbase/environment.hpp"
+#include "../mwbase/luamanager.hpp"
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/statemanager.hpp"
 #include "../mwbase/windowmanager.hpp"
@@ -230,7 +231,7 @@ namespace MWMechanics
             creatureStats.getSpells().add(spell);
 
         // forced update and current value adjustments
-        mActors.updateActor(ptr, 0);
+        mActors.updateActor(ptr, 0.f);
 
         for (int i = 0; i < 3; ++i)
         {
@@ -879,6 +880,14 @@ namespace MWMechanics
 
     void MechanicsManager::playerLoaded()
     {
+        // A living physical knockdown is transient: its Bullet bodies and camera
+        // recovery are not serialized. Do not restart one from a saved stance.
+        auto& stats = getPlayer().getClass().getCreatureStats(getPlayer());
+        if (!stats.isDead() && stats.getFatigue().getCurrent() >= 0.f && stats.getFatigue().getBase() > 0.f)
+        {
+            stats.setKnockedDown(false);
+            stats.setHitRecovery(false);
+        }
         mUpdatePlayer = true;
         mClassSelected = true;
         mRaceSelected = true;
@@ -1179,7 +1188,9 @@ namespace MWMechanics
         if (player != getPlayer())
             return false;
 
-        if (type == OT_Assault)
+        const bool silentBackstab = !victim.isEmpty() && victim.getClass().isActor()
+            && victim.getClass().getCreatureStats(victim).mBrutalSilentBackstab;
+        if (type == OT_Assault && !silentBackstab)
             victimAware = true;
 
         // Find all the actors within the alarm radius
@@ -1206,12 +1217,38 @@ namespace MWMechanics
             if (!canReportCrime(neighbor, victim, playerFollowers))
                 continue;
 
-            if ((neighbor == victim && victimAware)
-                // Murder crime can be reported even if no one saw it (hearing is enough, I guess).
-                // TODO: Add mod support for stealth executions!
-                || (type == OT_Murder && neighbor != victim)
-                || (MWBase::Environment::get().getWorld()->getLOS(player, neighbor)
-                    && awarenessCheck(player, neighbor)))
+            bool witnessSaw = false;
+            if (silentBackstab)
+            {
+                // Silent dual-dagger backstab: only witnesses with LOS who are facing
+                // the player/execution and actually detect the player report the crime.
+                if (neighbor != victim && MWBase::Environment::get().getWorld()->getLOS(player, neighbor))
+                {
+                    bool facing = true;
+                    if (neighbor.getRefData().getBaseNode())
+                    {
+                        osg::Vec3f dir = player.getRefData().getPosition().asVec3()
+                            - neighbor.getRefData().getPosition().asVec3();
+                        dir.z() = 0.f;
+                        osg::Vec3f fwd = neighbor.getRefData().getBaseNode()->getAttitude() * osg::Vec3f(0, 1, 0);
+                        fwd.z() = 0.f;
+                        if (dir.normalize() > 1e-3f && fwd.normalize() > 1e-3f)
+                            facing = (fwd * dir) > 0.f;
+                    }
+                    witnessSaw = facing && awarenessCheck(player, neighbor);
+                }
+            }
+            else
+            {
+                witnessSaw = (neighbor == victim && victimAware)
+                    // Murder crime can be reported even if no one saw it (hearing is enough, I guess).
+                    // TODO: Add mod support for stealth executions!
+                    || (type == OT_Murder && neighbor != victim)
+                    || (MWBase::Environment::get().getWorld()->getLOS(player, neighbor)
+                        && awarenessCheck(player, neighbor));
+            }
+
+            if (witnessSaw)
             {
                 // NPC will complain about theft even if he will do nothing about it
                 if (type == OT_Theft || type == OT_Pickpocket)
@@ -1610,11 +1647,19 @@ namespace MWMechanics
         if (victim == attacker)
             return; // known to happen
 
+        const MWWorld::Ptr& player = getPlayer();
+        if (attacker == player && victim.getClass().isActor())
+        {
+            const auto& victimStats = victim.getClass().getCreatureStats(victim);
+            if (!victimStats.mBrutalKillFromPowered)
+                MWBase::Environment::get().getLuaManager()->playerAdrenalineKill(
+                    victim, victimStats.mBrutalKillFromGroundFinisher);
+        }
+
         if (!victim.getClass().isNpc())
             return; // TODO: implement animal rights
 
         const MWMechanics::NpcStats& victimStats = victim.getClass().getNpcStats(victim);
-        const MWWorld::Ptr& player = getPlayer();
         bool canCommit = attacker == player && canCommitCrimeAgainst(victim, attacker);
 
         // For now we report only about crimes of player and player's followers
@@ -1708,8 +1753,8 @@ namespace MWMechanics
         return Misc::Rng::roll0to99(prng) >= target;
     }
 
-    void MechanicsManager::startCombat(
-        const MWWorld::Ptr& ptr, const MWWorld::Ptr& target, const std::set<MWWorld::Ptr>* targetAllies)
+    void MechanicsManager::startCombat(const MWWorld::Ptr& ptr, const MWWorld::Ptr& target,
+        const std::set<MWWorld::Ptr>* targetAllies, bool temporaryArrestCombat)
     {
         CreatureStats& stats = ptr.getClass().getCreatureStats(ptr);
 
@@ -1762,20 +1807,25 @@ namespace MWMechanics
                 const ESM::RefNum playerNum = target.getCellRef().getRefNum();
                 // Stops guard from ending combat if player is unreachable
                 stats.setHitAttemptActor(playerNum);
+                stats.mBrutalAdrenalineArrestCombat = temporaryArrestCombat;
                 for (const Actor& actor : mActors)
                 {
                     if (actor.isInvalid())
                         continue;
                     if (actor.getPtr().getClass().isClass(actor.getPtr(), "Guard"))
                     {
-                        MWMechanics::AiSequence& aiSeq
-                            = actor.getPtr().getClass().getCreatureStats(actor.getPtr()).getAiSequence();
-                        if (aiSeq.getTypeId() == MWMechanics::AiPackageTypeId::Pursue)
+                        auto& guardStats = actor.getPtr().getClass().getCreatureStats(actor.getPtr());
+                        auto& aiSeq = guardStats.getAiSequence();
+                        if (!guardStats.isDead() && aiSeq.getTypeId() == MWMechanics::AiPackageTypeId::Pursue)
                         {
                             aiSeq.stopPursuit();
-                            aiSeq.stack(MWMechanics::AiCombat(target), ptr);
-                            // Stops guard from ending combat if player is unreachable
-                            actor.getPtr().getClass().getCreatureStats(actor.getPtr()).setHitAttemptActor(playerNum);
+                            if (!aiSeq.isInCombat(target))
+                            {
+                                aiSeq.stack(MWMechanics::AiCombat(target), actor.getPtr());
+                                guardStats.mBrutalAdrenalineArrestCombat = temporaryArrestCombat;
+                            }
+                            // Stops guard from ending combat if player is unreachable.
+                            guardStats.setHitAttemptActor(playerNum);
                         }
                     }
                 }
@@ -1954,6 +2004,16 @@ namespace MWMechanics
         return mActors.isReadyToBlock(ptr);
     }
 
+    bool MechanicsManager::isMeleeAttackActive(const MWWorld::Ptr& ptr) const
+    {
+        return mActors.isMeleeAttackActive(ptr);
+    }
+
+    bool MechanicsManager::isMissileAttackActive(const MWWorld::Ptr& ptr) const
+    {
+        return mActors.isMissileAttackActive(ptr);
+    }
+
     bool MechanicsManager::isAttackingOrSpell(const MWWorld::Ptr& ptr) const
     {
         return mActors.isAttackingOrSpell(ptr);
@@ -1968,6 +2028,10 @@ namespace MWMechanics
             return;
 
         MWWorld::Player* player = &MWBase::Environment::get().getWorld()->getPlayer();
+
+        // End any active brutal action, clinch, slide, or attack buffer before rebuilding the skeleton.
+        mActors.cancelSwordClinch(actor, "werewolf");
+        mActors.cancelBrutalActionsForFormChange(actor);
 
         // Werewolfs can not cast spells, so we need to unset the prepared spell if there is one.
         if (npcStats.getDrawState() == MWMechanics::DrawState::Spell)
@@ -2072,6 +2136,11 @@ namespace MWMechanics
     void MechanicsManager::cleanupSummonedCreature(ESM::RefNum creature)
     {
         mActors.cleanupSummonedCreature(creature);
+    }
+
+    bool MechanicsManager::isSummonedCreature(const MWWorld::Ptr& ptr) const
+    {
+        return mActors.isSummonedCreature(ptr);
     }
 
     void MechanicsManager::reportStats(unsigned int frameNumber, osg::Stats& stats) const

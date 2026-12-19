@@ -57,6 +57,16 @@ namespace ESM
         esm.writeHNRefId("BOW_", mBowId);
         esm.writeHNT("VEL_", mVelocity);
         esm.writeHNT("STR_", mAttackStrength);
+        if (mFinisherTarget.isSet())
+        {
+            esm.writeFormId(mFinisherTarget, true, "BFTG");
+            esm.writeHNT("BFSP", mFinisherSpeed);
+            esm.writeHNT("BFTM", mFinisherTimeLeft);
+        }
+        if (mFinisherAttackId != 0)
+            esm.writeHNT("BFID", mFinisherAttackId);
+        if (mAirLaunchSpeed > 0.f)
+            esm.writeHNT("BWAS", mAirLaunchSpeed);
     }
 
     void ProjectileState::load(ESMReader& esm)
@@ -68,6 +78,19 @@ namespace ESM
 
         mAttackStrength = 1.f;
         esm.getHNOT(mAttackStrength, "STR_");
+        mFinisherTarget = {};
+        if (esm.peekNextSub("BFTG"))
+        {
+            mFinisherTarget = esm.getFormId(true, "BFTG");
+            if (!esm.applyContentFileMapping(mFinisherTarget))
+                mFinisherTarget = {};
+            esm.getHNT(mFinisherSpeed, "BFSP");
+            esm.getHNT(mFinisherTimeLeft, "BFTM");
+        }
+        mFinisherAttackId = 0;
+        esm.getHNOT(mFinisherAttackId, "BFID");
+        mAirLaunchSpeed = 0.f;
+        esm.getHNOT(mAirLaunchSpeed, "BWAS");
     }
 
 }

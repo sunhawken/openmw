@@ -38,12 +38,14 @@
 #include "../mwmechanics/actorutil.hpp"
 #include "../mwmechanics/aisetting.hpp"
 #include "../mwmechanics/autocalcspell.hpp"
+#include "../mwmechanics/brutaloptions.hpp"
 #include "../mwmechanics/combat.hpp"
 #include "../mwmechanics/creaturecustomdataresetter.hpp"
 #include "../mwmechanics/creaturestats.hpp"
 #include "../mwmechanics/difficultyscaling.hpp"
 #include "../mwmechanics/disease.hpp"
 #include "../mwmechanics/inventory.hpp"
+#include "../mwmechanics/meleeocclusion.hpp"
 #include "../mwmechanics/movement.hpp"
 #include "../mwmechanics/npcstats.hpp"
 #include "../mwmechanics/setbaseaisetting.hpp"
@@ -53,6 +55,7 @@
 #include "../mwworld/actionopen.hpp"
 #include "../mwworld/actiontalk.hpp"
 #include "../mwworld/cellstore.hpp"
+#include "../mwworld/datetimemanager.hpp"
 #include "../mwworld/customdata.hpp"
 #include "../mwworld/esmstore.hpp"
 #include "../mwworld/failedaction.hpp"
@@ -573,7 +576,7 @@ namespace MWClass
     }
 
     bool Npc::evaluateHit(const MWWorld::Ptr& ptr, MWWorld::Ptr& victim, osg::Vec3f& hitPosition, int* contactPart,
-        std::string_view swing) const
+        std::string_view swing, std::vector<MWMechanics::MeleeFollowThrough>* followThrough) const
     {
         victim = MWWorld::Ptr();
         hitPosition = osg::Vec3f();
@@ -589,8 +592,10 @@ namespace MWClass
         MWBase::World* world = MWBase::Environment::get().getWorld();
 
         const float dist = MWMechanics::getMeleeWeaponReach(ptr, weapon);
-        const std::pair<MWWorld::Ptr, osg::Vec3f> result = MWMechanics::getHitContact(ptr, dist, contactPart, swing);
+        const auto result = MWMechanics::getHitContact(ptr, dist, contactPart, swing, followThrough);
         if (result.first.isEmpty()) // Didn't hit anything
+            return true;
+        if (Settings::game().mBrutalMeleeGeometry && MWMechanics::isNpcMeleeOccluded(ptr, result.first, result.second))
             return true;
 
         // Note that earlier we returned true in spite of an apparent failure to hit anything alive.
@@ -602,34 +607,48 @@ namespace MWClass
         if (!weapon.isEmpty())
             weapskill = weapon.getClass().getEquipmentSkill(weapon);
 
-        float hitchance = MWMechanics::getHitChance(ptr, victim, static_cast<int>(getSkill(ptr, weapskill)));
-
-        // Keep the vanilla RNG draw even when opting out of random melee misses.
-        const bool rolledSuccess = Misc::Rng::roll0to99(world->getPrng()) < hitchance;
-        return Settings::game().mMeleeContactAlwaysHits || rolledSuccess;
+        const int skill = static_cast<int>(getSkill(ptr, weapskill));
+        const auto rollHit = [&](const MWWorld::Ptr& target) {
+            const float chance = MWMechanics::getHitChance(ptr, target, skill);
+            // Keep the vanilla RNG draw even when opting out of random melee misses.
+            const bool rolledSuccess = Misc::Rng::roll0to99(world->getPrng()) < chance;
+            return Settings::game().mMeleeContactAlwaysHits || rolledSuccess;
+        };
+        const bool successful = rollHit(victim);
+        if (followThrough)
+            for (auto& contact : *followThrough)
+                contact.mSuccessful = rollHit(contact.mTarget);
+        return successful;
     }
 
     void Npc::hit(const MWWorld::Ptr& ptr, float attackStrength, int type, const MWWorld::Ptr& victim,
-        const osg::Vec3f& hitPosition, bool success, int contactPart) const
+        const osg::Vec3f& hitPosition, bool success, int contactPart, bool groundFinisher,
+        const MWWorld::Ptr* followThroughWeapon) const
     {
+        if (!followThroughWeapon)
+            MWMechanics::BrutalStamina::beginStrike(getCreatureStats(ptr).mBrutalStamina,
+                MWMechanics::isBrutalMeleeExhausted(ptr));
         MWWorld::InventoryStore& inv = getInventoryStore(ptr);
         MWWorld::ContainerStoreIterator weaponslot = inv.getSlot(getCreatureStats(ptr).mBrutalOffhandStrike
                 ? MWWorld::InventoryStore::Slot_CarriedLeft : MWWorld::InventoryStore::Slot_CarriedRight);
         MWWorld::Ptr weapon;
-        if (weaponslot != inv.end() && weaponslot->getType() == ESM::Weapon::sRecordId)
+        if (followThroughWeapon)
+            weapon = *followThroughWeapon;
+        else if (weaponslot != inv.end() && weaponslot->getType() == ESM::Weapon::sRecordId)
             weapon = *weaponslot;
 
         // One receipt per native melee hit frame, including empty/range/occlusion failures.
-        static uint64_t nextBrutalAttackId = 0;
-        const uint64_t brutalAttackId = ++nextBrutalAttackId;
+        const uint64_t brutalAttackId = MWMechanics::nextCombatAttackId();
         bool brutalPowered = false, brutalBlocked = false, brutalSuccessful = false;
         float brutalMultiplier = 1.f, damage = 0.f;
         std::string brutalToken;
         auto& armed = getCreatureStats(ptr).mPowerStrike;
         // The charge belongs to the right hand; the left dagger's strike neither carries nor clears it.
         const bool offhand = getCreatureStats(ptr).mBrutalOffhandStrike;
-        if (!offhand && !armed.token.empty() && (armed.weapon != weapon || getCreatureStats(ptr).isDead())) armed = {};
-        if (!offhand && !getCreatureStats(ptr).mBrutalFastStrike && !armed.token.empty()
+        if (!followThroughWeapon && !offhand && !armed.token.empty()
+            && (armed.weapon.ptrOrEmpty() != weapon || getCreatureStats(ptr).isDead()))
+            armed = {};
+        if (!followThroughWeapon && !groundFinisher && !offhand && !getCreatureStats(ptr).mBrutalFastStrike && !armed.token.empty()
             && attackStrength >= armed.minimumStrength)
         {
             brutalPowered = true;
@@ -642,18 +661,45 @@ namespace MWClass
             MWBase::Environment::get().getLuaManager()->meleeResolved(ptr, victim, weapon, brutalAttackId,
                 brutalToken, brutalPowered, brutalSuccessful, brutalBlocked, damage, attackStrength, hitPosition);
         } };
-        MWMechanics::applyFatigueLoss(ptr, weapon, attackStrength);
+        if (!followThroughWeapon)
+            MWMechanics::applyFatigueLoss(ptr, weapon, attackStrength);
 
-        // Apply melee hit to dynamic objects (Oblivion/Skyrim style physics)
-        MWBase::World* world = MWBase::Environment::get().getWorld();
-        const ESM::Position& posdata = ptr.getRefData().getPosition();
-        osg::Vec3f origin = posdata.asVec3();
-        origin.z() += world->getHalfExtents(ptr, true).z();  // Raise to chest level
-        osg::Vec3f direction = osg::Quat(posdata.rot[2], osg::Vec3(0, 0, -1)) * osg::Vec3f(0, 1, 0);
-        float reach = MWMechanics::getMeleeWeaponReach(ptr, weapon);
-        world->applyMeleeHitToDynamicObjects(origin, direction, reach, attackStrength);
+        // Kurenai: Jolt dynamic objects take the swing too (Oblivion/Skyrim style physics), unless Bru's
+        // own prop/ragdoll hit below handles a player swing that met no actor
+        const bool brutalSwing = victim.isEmpty() && !groundFinisher && !followThroughWeapon
+            && ptr == MWMechanics::getPlayer() && (Settings::game().mBrutalRagdoll || Settings::game().mBrutalDynamicProps);
+        if (!brutalSwing)
+        {
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            const ESM::Position& posdata = ptr.getRefData().getPosition();
+            osg::Vec3f origin = posdata.asVec3();
+            origin.z() += world->getHalfExtents(ptr, true).z(); // Raise to chest level
+            osg::Vec3f direction = osg::Quat(posdata.rot[2], osg::Vec3(0, 0, -1)) * osg::Vec3f(0, 1, 0);
+            float reach = MWMechanics::getMeleeWeaponReach(ptr, weapon);
+            world->applyMeleeHitToDynamicObjects(origin, direction, reach, attackStrength);
+        }
 
-        if (victim.isEmpty()) // Didn't hit anything (actor)
+        if (victim.isEmpty())
+        {
+            if (brutalSwing)
+            {
+                MWBase::World* world = MWBase::Environment::get().getWorld();
+                const auto [aimOrigin, aimDir] = MWMechanics::getMeleeAim(ptr);
+                const float reach = MWMechanics::getMeleeWeaponReach(ptr, weapon) + world->getHalfExtents(ptr).y();
+                const bool charged = MWMechanics::isBrutalChargedAttack(ptr, attackStrength);
+                const bool weak = MWMechanics::isBrutalWeakMeleeStrike(ptr);
+                const bool slashRight = getCreatureStats(ptr).mBrutalSlashRight;
+                bool hitRagdoll = false;
+                if (Settings::game().mBrutalRagdoll)
+                    hitRagdoll = world->applyMeleeRagdollHit(
+                        ptr, weapon, type, attackStrength, charged, weak, slashRight, aimOrigin, aimDir, reach);
+                if (!hitRagdoll && Settings::game().mBrutalDynamicProps)
+                    world->applyMeleePropHit(
+                        ptr, weapon, type, attackStrength, charged, weak, slashRight, aimOrigin, aimDir, reach);
+            }
+            return;
+        }
+        if (MWMechanics::isBrutalClinchProtected(victim))
             return;
 
         const MWWorld::Class& othercls = victim.getClass();
@@ -661,14 +707,21 @@ namespace MWClass
         if (otherstats.isDead()) // Can't hit dead actors
             return;
 
-        if (!MWMechanics::isInMeleeReach(ptr, victim, MWMechanics::getMeleeWeaponReach(ptr, weapon)))
+        const float reach = MWMechanics::getMeleeWeaponReach(ptr, weapon);
+        // The finisher has already traced the actual prone torso at its impact key.
+        const bool bodyInReach = groundFinisher || MWMechanics::isInMeleeReach(ptr, victim, reach);
+        if (!bodyInReach && !MWMechanics::hasReachableNpcGuardContact(ptr, victim, reach, hitPosition, contactPart))
             return;
 
-        if (Settings::game().mMeleeContactAlwaysHits
+        if (!groundFinisher && Settings::game().mMeleeContactAlwaysHits
             && !MWBase::Environment::get().getWorld()->getLOS(ptr, victim))
             return;
+        // Recheck at the hit frame too: another actor can enter the path after
+        // target evaluation, while this strike must keep its selected victim.
+        if (MWMechanics::isNpcMeleeOccluded(ptr, victim, hitPosition))
+            return;
 
-        if (ptr == MWMechanics::getPlayer())
+        if (ptr == MWMechanics::getPlayer() && !followThroughWeapon)
             MWBase::Environment::get().getWindowManager()->setEnemy(victim);
 
         if (!success)
@@ -676,7 +729,8 @@ namespace MWClass
             MWBase::Environment::get().getLuaManager()->onHit(ptr, victim, weapon, MWWorld::Ptr(), type, attackStrength,
                 damage, false, hitPosition, false, MWMechanics::DamageSourceType::Melee,
                 brutalAttackId, brutalPowered, false, contactPart);
-            MWMechanics::reduceWeaponCondition(damage, false, weapon, ptr);
+            if (!followThroughWeapon)
+                MWMechanics::reduceWeaponCondition(damage, false, weapon, ptr);
             MWMechanics::resistNormalWeapon(victim, ptr, weapon, damage);
             return;
         }
@@ -697,7 +751,10 @@ namespace MWClass
             }
             MWMechanics::adjustWeaponDamage(damage, weapon, ptr);
             damage *= brutalMultiplier * getCreatureStats(ptr).mBrutalComboMultiplier;
-            MWMechanics::reduceWeaponCondition(damage, true, weapon, ptr);
+            if (followThroughWeapon)
+                damage *= .5f;
+            else
+                MWMechanics::reduceWeaponCondition(damage, true, weapon, ptr);
             MWMechanics::resistNormalWeapon(victim, ptr, weapon, damage);
             MWMechanics::applyWerewolfDamageMult(victim, weapon, damage);
             healthdmg = true;
@@ -707,6 +764,27 @@ namespace MWClass
             MWMechanics::getHandToHandDamage(ptr, victim, damage, healthdmg, attackStrength);
         }
 
+        // Snapshot fatigue before this stroke's first guard cost. Follow-through
+        // contacts share it, so depleting fatigue cannot weaken half of a sweep.
+        if (MWMechanics::isBrutalWeakMeleeStrike(ptr))
+            damage *= MWMechanics::BrutalStamina::ExhaustedDamageMultiplier;
+
+        if (!bodyInReach)
+        {
+            // The extended blade/shield can receive an impact while its owner
+            // remains beyond body reach. Opening that guard cannot damage the
+            // distant body or apply on-strike enchantments through the item.
+            brutalBlocked = MWMechanics::blockMeleeAttack(
+                ptr, victim, weapon, damage, attackStrength, hitPosition, contactPart, brutalPowered);
+            damage = 0.f;
+            brutalSuccessful = true;
+            MWBase::Environment::get().getLuaManager()->onHit(ptr, victim, weapon, MWWorld::Ptr(), type,
+                attackStrength, damage, healthdmg, hitPosition, true, MWMechanics::DamageSourceType::Melee,
+                brutalAttackId, brutalPowered, brutalBlocked, contactPart);
+            return;
+        }
+
+        MWBase::World* world = MWBase::Environment::get().getWorld();
         const MWWorld::Store<ESM::GameSetting>& store = world->getStore().get<ESM::GameSetting>();
 
         if (ptr == MWMechanics::getPlayer())
@@ -714,7 +792,8 @@ namespace MWClass
             ESM::RefId weapskill = ESM::Skill::HandToHand;
             if (!weapon.isEmpty())
                 weapskill = weapon.getClass().getEquipmentSkill(weapon);
-            skillUsageSucceeded(ptr, weapskill, ESM::Skill::Weapon_SuccessfulHit);
+            if (!followThroughWeapon)
+                skillUsageSucceeded(ptr, weapskill, ESM::Skill::Weapon_SuccessfulHit);
 
             const MWMechanics::AiSequence& seq = victim.getClass().getCreatureStats(victim).getAiSequence();
 
@@ -735,14 +814,26 @@ namespace MWClass
         if (othercls.getCreatureStats(victim).getKnockedDown())
             damage *= store.find("fCombatKODamageMult")->mValue.getFloat();
 
-        // Apply "On hit" enchanted weapons
-        MWMechanics::applyOnStrikeEnchantment(ptr, victim, weapon, hitPosition);
-
-        MWMechanics::applyElementalShields(ptr, victim);
-
-        brutalBlocked = MWMechanics::blockMeleeAttack(ptr, victim, weapon, damage, attackStrength, hitPosition, contactPart);
+        const bool hadWeaponParry = othercls.getCreatureStats(victim).mBrutalParry;
+        brutalBlocked = !groundFinisher
+            && MWMechanics::blockMeleeAttack(
+                ptr, victim, weapon, damage, attackStrength, hitPosition, contactPart, brutalPowered);
         if (brutalBlocked)
             damage = 0;
+
+        // Weapon parries and sword clinches deflect blade-to-blade before flesh/armor contact:
+        // do not fire on-strike enchantments or elemental shields (vanilla shield blocks still trigger them).
+        const bool bladeDeflected = brutalBlocked
+            && (hadWeaponParry || othercls.getCreatureStats(victim).mBrutalParry
+                || MWMechanics::isBrutalClinchProtected(victim));
+
+        // Apply "On hit" enchanted weapons
+        bool appliedOnStrikeMagic = false;
+        if (!followThroughWeapon && !bladeDeflected)
+            appliedOnStrikeMagic = MWMechanics::applyOnStrikeEnchantment(ptr, victim, weapon, hitPosition, false, true);
+
+        if (!bladeDeflected)
+            MWMechanics::applyElementalShields(ptr, victim);
 
         if (victim == MWMechanics::getPlayer() && MWBase::Environment::get().getWorld()->getGodModeState())
             damage = 0;
@@ -751,30 +842,53 @@ namespace MWClass
 
         brutalSuccessful = true;
         MWBase::Environment::get().getLuaManager()->onHit(ptr, victim, weapon, MWWorld::Ptr(), type, attackStrength,
-            damage, healthdmg, hitPosition, true, MWMechanics::DamageSourceType::Melee,
-            brutalAttackId, brutalPowered, brutalBlocked, contactPart);
+            damage, healthdmg, hitPosition, true, MWMechanics::DamageSourceType::Melee, brutalAttackId, brutalPowered,
+            brutalBlocked, contactPart, groundFinisher, nullptr, MWMechanics::isBrutalChargedAttack(ptr, attackStrength),
+            appliedOnStrikeMagic);
     }
 
     void Npc::onHit(const MWWorld::Ptr& ptr, const std::map<std::string, float>& damages, ESM::RefId object,
-        const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType) const
+        const MWWorld::Ptr& attacker, bool successful, MWMechanics::DamageSourceType sourceType, bool charged, bool weak, bool specialMelee) const
     {
         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
         bool wasDead = stats.isDead();
+        const bool light = ptr != MWMechanics::getPlayer() && Settings::game().mBrutalEnabled
+            && !attacker.isEmpty()
+            && sourceType == MWMechanics::DamageSourceType::Melee && !charged && !specialMelee;
+        const double hitTime = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+        const bool chargedMelee = ptr != MWMechanics::getPlayer() && Settings::game().mBrutalEnabled
+            && !attacker.isEmpty() && sourceType == MWMechanics::DamageSourceType::Melee
+            && charged && !specialMelee;
+        const bool allowReaction = (light || chargedMelee)
+            ? stats.mBrutalHitReaction.allows(weak, light, hitTime) : !weak;
         const bool clinchLossDamage = stats.mBrutalClinchApplyingLossDamage
             && ptr == MWMechanics::getPlayer() && stats.mBrutalClinchPhase == 4
-            && attacker == stats.mBrutalClinchOpponent && sourceType == MWMechanics::DamageSourceType::Melee;
+            && attacker == stats.mBrutalClinchOpponent.ptrOrEmpty() && sourceType == MWMechanics::DamageSourceType::Melee;
         // Claim protection starts during alignment and lasts through the paired exit.
         // Only the authored loss hit may affect either participant during that interval.
-        if (!stats.mBrutalClinchOpponent.isEmpty() && !clinchLossDamage)
+        if (!clinchLossDamage && MWMechanics::isBrutalClinchProtected(ptr))
             return;
 
         bool setOnPcHitMe = true;
 
+        const bool silentBackstabHit = stats.mBrutalSilentBackstab
+            && !attacker.isEmpty() && attacker == stats.mBrutalBackstabTarget.ptrOrEmpty();
+        const bool interruptDeathVoice
+            = Settings::game().mBrutalEnabled && Settings::game().mBrutalDeathVoiceInterrupt;
+        bool lethalHit = false;
+        if (successful && !(ptr == MWMechanics::getPlayer() && MWBase::Environment::get().getWorld()->getGodModeState()))
+        {
+            float incomingHealthDamage = 0.f;
+            for (const auto& [stat, damage] : damages)
+                if (stat == "health" && damage >= 0.001f)
+                    incomingHealthDamage += damage;
+            lethalHit = incomingHealthDamage > 0.f && stats.getHealth().getCurrent() - incomingHealthDamage <= 0.f;
+        }
         // NOTE: 'object' and/or 'attacker' may be empty.
-        if (!attacker.isEmpty() && attacker.getClass().isActor() && !stats.getAiSequence().isInCombat(attacker))
+        if (!silentBackstabHit && !attacker.isEmpty() && attacker.getClass().isActor() && !stats.getAiSequence().isInCombat(attacker))
         {
             stats.setAttacked(true);
-            bool complain = sourceType == MWMechanics::DamageSourceType::Melee;
+            bool complain = sourceType == MWMechanics::DamageSourceType::Melee && !(interruptDeathVoice && lethalHit);
             bool supportFriendlyFire = sourceType != MWMechanics::DamageSourceType::Ranged;
             if (supportFriendlyFire && MWMechanics::friendlyHit(attacker, ptr, complain))
                 setOnPcHitMe = false;
@@ -823,6 +937,7 @@ namespace MWClass
         bool hasDamage = false;
         bool hasHealthDamage = false;
         float healthDamage = 0.f;
+        float fatigueDamage = 0.f;
         for (auto& [stat, damage] : damages)
         {
             if (damage < 0.001f)
@@ -834,12 +949,19 @@ namespace MWClass
                 hasHealthDamage = true;
                 healthDamage = damage;
                 MWMechanics::DynamicStat<float> health(getCreatureStats(ptr).getHealth());
-                health.setCurrent(health.getCurrent() - damage);
+                const float previousHealth = health.getCurrent();
+                health.setCurrent(previousHealth - damage);
                 stats.setHealth(health);
+                MWMechanics::recordBrutalNpcHealthLoss(ptr, previousHealth);
             }
             else if (stat == "fatigue")
             {
                 MWMechanics::DynamicStat<float> fatigue(getCreatureStats(ptr).getFatigue());
+                // Weak punches must not cause a fatigue knockout or leave the
+                // NPC unable to act by draining its last reserve.
+                if (weak)
+                    continue;
+                fatigueDamage += damage;
                 fatigue.setCurrent(fatigue.getCurrent() - damage, true);
                 stats.setFatigue(fatigue);
             }
@@ -861,7 +983,7 @@ namespace MWClass
 
             int chance = store.get<ESM::GameSetting>().find("iVoiceHitOdds")->mValue.getInteger();
             auto& prng = MWBase::Environment::get().getWorld()->getPrng();
-            if (Misc::Rng::roll0to99(prng) < chance)
+            if (!silentBackstabHit && !(interruptDeathVoice && stats.isDead()) && Misc::Rng::roll0to99(prng) < chance)
                 MWBase::Environment::get().getDialogueManager()->say(ptr, ESM::RefId::stringRefId("hit"));
 
             // Check for knockdown
@@ -871,8 +993,8 @@ namespace MWClass
                     * gmst.iKnockDownOddsMult->mValue.getInteger() * 0.01f
                 + gmst.iKnockDownOddsBase->mValue.getInteger();
             const float hurtFraction = Settings::game().mNpcHurtHealthFraction;
-            if (clinchLossDamage)
-                ; // The original paired loss clip already owns this hit's reaction.
+            if (!allowReaction || clinchLossDamage || stats.mBrutalBackstabVictim)
+                ; // Weak/protected hits cannot interrupt; paired clips own their own reaction.
             else if (ptr == MWMechanics::getPlayer() && !Settings::game().mPlayerHitRecovery)
                 ; // Blows never freeze the player; knockout from exhausted fatigue stays native.
             else if (ptr != MWMechanics::getPlayer() && hurtFraction > 0.f)
@@ -884,16 +1006,64 @@ namespace MWClass
                 stats.setKnockedDown(true);
             else
                 stats.setHitRecovery(true); // Is this supposed to always occur?
+
+            // Dark Messiah's wounded NPC: a charged melee blow knocks it down (WoundedFallChance
+            // 0.3), any melee blow may stagger it (WoundedStunChance 0.3). The fall is applied on
+            // its next update. A kick or shield bash rolls its fall where its push lands (applyNpcKick).
+            if (allowReaction && hasHealthDamage && healthDamage > 0.f && !attacker.isEmpty() && !clinchLossDamage && !silentBackstabHit
+                && sourceType == MWMechanics::DamageSourceType::Melee && MWMechanics::isBrutalWoundedNpc(ptr)
+                && stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty())
+            {
+                const float roll = Misc::Rng::rollClosedProbability(prng);
+                osg::Vec3f direction
+                    = ptr.getRefData().getPosition().asVec3() - attacker.getRefData().getPosition().asVec3();
+                direction.z() = 0.f;
+                if (charged && roll < .3f && direction.normalize() > 1e-3f)
+                {
+                    constexpr float push = 225.f; // A combo blow's knockdown push (impact 1.5).
+                    stats.mBrutalWoundedFall = direction * push + osg::Vec3f(0.f, 0.f, push * .35f);
+                    stats.mBrutalWoundedFallAttacker = MWWorld::SafePtr(attacker);
+                }
+                else if (roll < .6f)
+                    stats.setHitRecovery(true);
+            }
+            if (allowReaction && light && (stats.getHitRecovery() || stats.getKnockedDown()
+                    || stats.mBrutalWoundedFall.length2() > 0.f))
+                stats.mBrutalHitReaction.mLightReaction = true;
+            if (light && hasHealthDamage && !weak)
+                stats.mBrutalNpcCombat.recordLoss(hitTime, healthDamage);
+            if (allowReaction && chargedMelee && stats.getHitRecovery()
+                && stats.mBrutalHeavyPressure >= 2 && hitTime - stats.mBrutalLastHeavyPressureAt <= 6.0)
+                stats.mBrutalHitReaction.mHeavyReaction = true;
         }
 
-        if (hasHealthDamage && healthDamage > 0.0f)
+        if (ptr == MWMechanics::getPlayer())
         {
-            if (ptr == MWMechanics::getPlayer())
-                MWBase::Environment::get().getWindowManager()->activateHitOverlay();
+            if (hasHealthDamage && healthDamage > 0.0f)
+                MWBase::Environment::get().getWindowManager()->activateHitOverlay(healthDamage);
+            else if (sourceType == MWMechanics::DamageSourceType::Melee && fatigueDamage > 0.0f)
+            {
+                // Unarmed melee blows against a standing player damage fatigue rather than health.
+                // Scale overlay intensity softly on light jabs while keeping heavy punches readable.
+                const float intensityScale = std::clamp(0.42f + 0.38f * (fatigueDamage / 20.f), 0.42f, 0.80f);
+                MWBase::Environment::get().getWindowManager()->activateHitOverlay(fatigueDamage, true, intensityScale);
+            }
         }
 
         if (!wasDead && getCreatureStats(ptr).isDead())
         {
+            if (ptr == MWMechanics::getPlayer() && hasHealthDamage && !attacker.isEmpty() && attacker != ptr
+                && (sourceType == MWMechanics::DamageSourceType::Melee
+                    || sourceType == MWMechanics::DamageSourceType::Ranged))
+            {
+                osg::Vec3f away
+                    = ptr.getRefData().getPosition().asVec3() - attacker.getRefData().getPosition().asVec3();
+                away.z() = 0.f;
+                if (away.normalize() > .001f)
+                    stats.mBrutalPlayerDeathPush = away * 110.f + osg::Vec3f(0, 0, 8.f);
+            }
+            if (!silentBackstabHit)
+                stats.mBrutalSilentBackstab = false;
             // NPC was killed
             if (!attacker.isEmpty() && attacker.getClass().isNpc()
                 && attacker.getClass().getNpcStats(attacker).isWerewolf())
@@ -995,15 +1165,29 @@ namespace MWClass
 
         const float normalizedEncumbrance = getNormalizedEncumbrance(ptr);
         const bool running = MWBase::Environment::get().getMechanicsManager()->isRunning(ptr);
+        const auto levitationSpeed = [&] {
+            if (normalizedEncumbrance > 1.f)
+                return 0.f;
+            const float factor = .01f * (stats.getAttribute(ESM::Attribute::Speed).getModified()
+                + mageffects.getOrDefault(ESM::MagicEffect::Levitate).getMagnitude());
+            const float speed = gmst.fMinFlySpeed->mValue.getFloat()
+                + factor * (gmst.fMaxFlySpeed->mValue.getFloat() - gmst.fMinFlySpeed->mValue.getFloat());
+            return std::max(0.f,
+                speed * (1.f - gmst.fEncumberedMoveEffect->mValue.getFloat() * normalizedEncumbrance));
+        };
         if (ptr == MWMechanics::getPlayer() && Settings::game().mKineticPlayerMovement)
         {
             if (world->isFlying(ptr))
-                return MWPhysics::PlayerKinetics::FlySpeed;
+                return mageffects.getOrDefault(ESM::MagicEffect::Levitate).getMagnitude() > 0
+                        && world->isLevitationEnabled()
+                    ? levitationSpeed() : MWPhysics::PlayerKinetics::FlySpeed;
             if (world->isSwimming(ptr))
                 return MWPhysics::PlayerKinetics::SwimSpeed
                     * (1.f + std::max(0.f, mageffects.getOrDefault(ESM::MagicEffect::SwiftSwim).getMagnitude()) * 0.01f);
             if (MWBase::Environment::get().getMechanicsManager()->isSneaking(ptr))
                 return MWPhysics::PlayerKinetics::SneakSpeed;
+            if (normalizedEncumbrance > 1.0f)
+                return MWPhysics::PlayerKinetics::WalkSpeed;
             switch (stats.mBrutalGait)
             {
                 case MWPhysics::PlayerKinetics::Gait_Walk:
@@ -1020,16 +1204,7 @@ namespace MWClass
         if (normalizedEncumbrance > 1.0f)
             moveSpeed = 0.0f;
         else if (mageffects.getOrDefault(ESM::MagicEffect::Levitate).getMagnitude() > 0 && world->isLevitationEnabled())
-        {
-            float flySpeed = 0.01f
-                * (stats.getAttribute(ESM::Attribute::Speed).getModified()
-                    + mageffects.getOrDefault(ESM::MagicEffect::Levitate).getMagnitude());
-            flySpeed = gmst.fMinFlySpeed->mValue.getFloat()
-                + flySpeed * (gmst.fMaxFlySpeed->mValue.getFloat() - gmst.fMinFlySpeed->mValue.getFloat());
-            flySpeed *= 1.0f - gmst.fEncumberedMoveEffect->mValue.getFloat() * normalizedEncumbrance;
-            flySpeed = std::max(0.0f, flySpeed);
-            moveSpeed = flySpeed;
-        }
+            moveSpeed = levitationSpeed();
         else if (world->isSwimming(ptr))
             moveSpeed = getSwimSpeed(ptr);
         else if (running && !MWBase::Environment::get().getMechanicsManager()->isSneaking(ptr))
@@ -1045,16 +1220,6 @@ namespace MWClass
 
     float Npc::getJump(const MWWorld::Ptr& ptr) const
     {
-        if (ptr == MWMechanics::getPlayer() && Settings::game().mKineticPlayerMovement)
-        {
-            const auto& stats = getNpcStats(ptr);
-            if (stats.isParalyzed() || stats.getKnockedDown() || stats.isDead())
-                return 0.f;
-            // Jump magic remains an explicit exception, not a character-stat multiplier.
-            const float magic = stats.getMagicEffects().getOrDefault(ESM::MagicEffect::Jump).getMagnitude();
-            return MWPhysics::PlayerKinetics::JumpSpeed + std::clamp(magic * 2.f, 0.f, 580.f);
-        }
-
         const float normalizedEncumbrance = getNormalizedEncumbrance(ptr);
         if (normalizedEncumbrance > 1.0f)
             return 0.f;
@@ -1067,6 +1232,22 @@ namespace MWClass
         const MWMechanics::MagicEffects& mageffects = stats.getMagicEffects();
         const float encumbranceTerm = gmst.fJumpEncumbranceBase->mValue.getFloat()
             + gmst.fJumpEncumbranceMultiplier->mValue.getFloat() * (1.0f - normalizedEncumbrance);
+
+        if (ptr == MWMechanics::getPlayer() && Settings::game().mKineticPlayerMovement)
+        {
+            // Keep the kinetic base jump; only the magical contribution uses
+            // Morrowind's encumbrance, run and fatigue terms. No magic-only cap.
+            float bonus = mageffects.getOrDefault(ESM::MagicEffect::Jump).getMagnitude() * 64.f;
+            bonus *= encumbranceTerm;
+            const bool running = stats.mBrutalGait != MWPhysics::PlayerKinetics::Gait_Stance
+                ? stats.mBrutalGait != MWPhysics::PlayerKinetics::Gait_Walk
+                : stats.getStance(MWMechanics::CreatureStats::Stance_Run);
+            if (running)
+                bonus *= gmst.fJumpRunMultiplier->mValue.getFloat();
+            bonus *= stats.getFatigueTerm();
+            return MWPhysics::PlayerKinetics::jumpSpeed(stats.getSkill(ESM::Skill::Acrobatics).getModified())
+                + bonus / 3.f;
+        }
 
         float a = getSkill(ptr, ESM::Skill::Acrobatics);
         float b = 0.0f;
@@ -1244,8 +1425,9 @@ namespace MWClass
 
         // Race weight should not affect 1st-person meshes, otherwise it will change hand proportions and can break
         // aiming.
-        if (ptr == MWMechanics::getPlayer() && ptr.isInCell() && MWBase::Environment::get().getWorld()->isFirstPerson()
-            && !Settings::game().mFirstPersonFullBody)
+        const MWWorld::Ptr player = MWMechanics::getPlayer();
+        if (ptr == player && ptr.isInCell() && MWBase::Environment::get().getWorld()->isFirstPerson()
+            && !Settings::game().mFirstPersonFullBody && !getCreatureStats(player).isDead())
         {
             if (ref->mBase->isMale())
                 scale *= race->mData.mMaleHeight;
