@@ -6,17 +6,22 @@ local types=require('openmw.types')
 local async=require('openmw.async')
 local S=require('scripts.brutal_morrowind.settings')
 local native={
-    firstPersonBody='firstPersonBody',guaranteedHits='guaranteedHits',
+    firstPersonBody='firstPersonBody',firstPersonIdleHands='firstPersonIdleHands',guaranteedHits='guaranteedHits',
     dualWieldEnabled='dualWield',meleeGeometry='meleeGeometry',equipmentPhysics='equipmentPhysics',
     npcStandupEnabled='npcStandup',ragdollSoftStops='ragdollSoftStops',ragdollNeutralPose='ragdollNeutralPose',
     ragdollLimbResponse='ragdollLimbResponse',ragdollSelfCollision='ragdollSelfCollision',
-    ragdollEnabled='ragdoll',ragdollEnhancements='ragdollEnhancements',dynamicProps='dynamicProps',
-    bloodDecals='bloodDecals',movementEnabled='kineticMovement',activeBlockEnabled='activeBlocking',
+    ragdollEnabled='ragdoll',ragdollEnhancements='ragdollEnhancements',dynamicProps='dynamicProps',objectGrabEnabled='objectGrab',
+    bloodDecals='bloodDecals',weaponBlood='weaponBlood',worldBlood='worldBlood',movementEnabled='kineticMovement',activeBlockEnabled='activeBlocking',
     parryEnabled='swordParry',attackCombosEnabled='comboAttacks',npcAiTweaks='npcCombatTweaks',
-    npcStagger='npcStagger',hitRecovery='hitRecovery',staminaEnabled='stamina',
+    npcStagger='npcStagger',woundedNpcs='woundedNpcs',npcFlee='npcFlee',npcWeaponPickup='npcWeaponPickup',hitRecovery='hitRecovery',
+    staminaEnabled='stamina',staminaRegen='staminaRegen',staminaCombat='staminaCombat',
+    staminaSprint='staminaSprint',staminaVanillaMovement='staminaVanillaMovement',
     wallBounceEnabled='wallBounce',clinchEnabled='clinch',dismemberment='dismemberment',
-    slideEnabled='slide',combatSounds='combatSounds',fastAttacksEnabled='fastAttacks',
+    slideEnabled='slide',combatSounds='combatSounds',heroVoice='heroVoice',deathVoiceInterrupt='deathVoiceInterrupt',fastAttacksEnabled='fastAttacks',
+    swapSideAttacks='swapSideAttacks',
     bloodEffects='bloodEffects',sparkEffects='sparkEffects',kickAlwaysRagdoll='kickAlwaysRagdoll',
+    groundFinisherEnabled='groundFinisher',backstabEnabled='backstab',
+    deathSceneEnabled='playerDeathScene',damageFlash='damageFlash',lowHealthVignette='lowHealthVignette',
 }
 local function apply()
     -- Storage callbacks are asynchronous; explicit apply must see this edit now.
@@ -25,15 +30,31 @@ local function apply()
     if not S.raw('enabled') then set(self,'enabled',false) end
     -- The native bridge owns its master/dependency gates. Only the camera-mode
     -- mask changes requested values here; keep its existing independent options.
-    for key,option in pairs(native) do set(self,option,S.mode(key)) end
+    for key,option in pairs(native) do
+        if not types.Actor.hasBrutalOption or types.Actor.hasBrutalOption(option) then
+            set(self,option,S.mode(key))
+        end
+    end
     set(self,'classicFirstPerson',S.mode('firstPersonAnimations')=='morrowind')
     set(self,'classicNpcAnimations',S.mode('npcAnimations')=='morrowind')
     set(self,'impactEffects',S.mode('bloodEffects') or S.mode('sparkEffects'))
+    if types.Actor.setBrutalRagdollWeaponDrop then
+        types.Actor.setBrutalRagdollWeaponDrop(self,S.mode('ragdollWeaponDrop')/100)
+    end
+    if types.Actor.setBrutalGroundFinisherHealth then
+        types.Actor.setBrutalGroundFinisherHealth(self,S.mode('groundFinisherHealth'))
+    end
+    if types.Actor.setBrutalStaminaJump then
+        local jumpModes={off=0,darkMessiah=1,vanilla=2}
+        types.Actor.setBrutalStaminaJump(self,jumpModes[S.mode('staminaJump')] or 1)
+    end
     set(self,'adrenalineHud',S.mode('adrenalineEnabled') and S.mode('adrenalineHudEnabled'))
     if S.raw('enabled') then set(self,'enabled',true) end
     core.sendGlobalEvent('BrutalSettingsChanged',{player=self,values=S.snapshot()})
 end
 S.section():subscribe(async:callback(apply))
+if S.staminaSection() then S.staminaSection():subscribe(async:callback(apply)) end
+if S.adrenalineSection() then S.adrenalineSection():subscribe(async:callback(apply)) end
 return {
     interfaceName='BrutalSettings',
     interface={version=2,get=S.get,raw=S.raw,apply=apply},

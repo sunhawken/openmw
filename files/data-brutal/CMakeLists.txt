@@ -7,6 +7,8 @@ endif()
 # script list is appended to builtin.omwscripts (see files/data-mw), so the
 # mod is always loaded. Each feature has its own switch in the mod settings.
 set(BRUTAL_DATA_FILES
+    animations/brutal_fp_shield/brutal_sword_wipe.kf
+    animations/brutal_fp_shield/brutal_sword_wipe.yaml
     l10n/BrutalMorrowind/en.yaml
     l10n/BrutalMorrowind/ru.yaml
     scripts/brutal_morrowind/actor.lua
@@ -15,6 +17,7 @@ set(BRUTAL_DATA_FILES
     scripts/brutal_morrowind/adrenaline_time.lua
     scripts/brutal_morrowind/adrenaline_ui.lua
     scripts/brutal_morrowind/clinch.lua
+    scripts/brutal_morrowind/camera_motion.lua
     scripts/brutal_morrowind/clinch_fx.lua
     scripts/brutal_morrowind/combat_effects.lua
     scripts/brutal_morrowind/config.lua
@@ -24,7 +27,9 @@ set(BRUTAL_DATA_FILES
     scripts/brutal_morrowind/global.lua
     scripts/brutal_morrowind/input_bindings.lua
     scripts/brutal_morrowind/kick_global.lua
+    scripts/brutal_morrowind/mercy_compat.lua
     scripts/brutal_morrowind/native_impulse.lua
+    scripts/brutal_morrowind/object_grab.lua
     scripts/brutal_morrowind/player.lua
     scripts/brutal_morrowind/ragdoll_global.lua
     scripts/brutal_morrowind/ragdoll_local.lua

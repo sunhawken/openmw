@@ -5,40 +5,64 @@ Blank: ''
 PageDescription: "Настройте компоненты мода."
 PageDescriptionNoDarkMessiah: "Настройте компоненты мода.\n\nДанные Dark Messiah не импортированы: используются анимации Morrowind, компоненты, которым нужны анимации, звуки или текстуры Dark Messiah, выключены. Импортируйте их на странице Dark Messiah в лаунчере."
 GroupName: Настройки
+StaminaGroupName: Выносливость Dark Messiah
+StaminaGroupDescription: "Тонкая настройка правил выносливости Dark Messiah или их сочетание с ванильной усталостью и баланс-модами."
+AdrenalineGroupName: Адреналин и добивания
+AdrenalineGroupDescription: "Правила набора и расхода адреналина, добивания оружием, сверхпинок и экранные эффекты."
 darkMessiah: Dark Messiah
 morrowind: Morrowind
+vanilla: Ваниль (GMST)
+"off": "Выкл"
+aggressive: "Риск и агрессия"
+classic: "Классический"
+standard: "Урон и лечение"
+damageOnly: "Только урон"
 enabled: Включить Brutal Morrowind
 enabledDescription: "Общий выключатель. Выбор отдельных компонентов сохраняется."
 allowThirdPerson: Разрешить вид от третьего лица
 allowThirdPersonDescription: "Смена вида — нажатие колёсика мыши. Временно отключает компоненты первого лица."
 firstPersonBody: Видимое тело от первого лица (FPV)
-firstPersonBodyDescription: "Показывает собственное тело при взгляде вниз."
+firstPersonBodyDescription: "Показывает собственное тело и безоружные руки в покое при взгляде вниз."
+firstPersonIdleHands: Видимые безоружные руки
+firstPersonIdleHandsDescription: "Показывает расслабленные пустые руки без оружия (требует включённое видимое тело). Выключите, чтобы при взгляде вниз были видны только ноги."
 firstPersonAnimations: Анимации от первого лица
 firstPersonAnimationsDescription: "Набор анимаций рук и оружия."
 npcAnimations: Анимации NPC
 npcAnimationsDescription: "Набор анимаций персонажей."
 guaranteedHits: 100% шанс попадания в ближнем бою
-guaranteedHitsDescription: "Выключите, чтобы вернуть исходный шанс попадания по навыкам и усталости."
+guaranteedHitsDescription: "Оружейный навык игрока влияет на урон в ближнем бою. Выключите, чтобы вернуть исходную проверку попадания по навыкам и усталости."
 meleeGeometry: Контакт оружия и широкие удары
 meleeGeometryDescription: "Попадания по видимой модели оружия и области взмаха."
-equipmentPhysics: Физика выпавшего снаряжения
-equipmentPhysicsDescription: "Физика оружия и щитов, выпавших из ragdoll."
 ragdollEnabled: Ragdoll
-ragdollEnabledDescription: "Физические падения NPC и существ."
-ragdollEnhancements: Улучшения ragdoll
-ragdollEnhancementsDescription: "Плавучесть и улучшенная реакция тел на столкновения. Требует ragdoll."
-dynamicProps: Физика предметов мира
-dynamicPropsDescription: "Удары сдвигают лежащие предметы."
+ragdollEnabledDescription: "Физические падения NPC и существ, включая улучшения тел, пределы суставов, физику выпавшего снаряжения и подъём живых NPC (подъёму нужны анимации Dark Messiah)."
+ragdollWeaponDrop: Шанс выпадения оружия, %
+ragdollWeaponDropDescription: "Шанс выпадения каждого оружия из рук живого сбитого с ног NPC. При смерти оружие выпадает всегда. Этот шанс также применяется к щитам и заряженным боеприпасам."
+deathSceneEnabled: Сцена смерти игрока
+deathSceneEnabledDescription: "Камера следует за головой игрока, а фон за меню смерти плавно темнеет. Отключение возвращает обычную анимацию смерти от третьего лица."
+dynamicProps: Физика снарядов и предметов
+dynamicPropsDescription: "Удары сдвигают лежащие предметы. Стрелы, болты и метательное оружие летят по дуге и попадают при контакте. Меткость игрока влияет на урон. Снаряды застревают в телах, дереве и деревянных щитах, отскакивают от камня и металла."
+objectGrabEnabled: Захват и бросок предметов
+objectGrabEnabledDescription: "Поднимайте небольшие предметы мира, переносите их, опускайте или бросайте во врагов. В адреналине бросок сбивает врага с ног (ragdoll)."
 movementEnabled: Ходьба, бег и спринт
 movementEnabledDescription: "Скорости Dark Messiah. Alt — ходьба; кнопка спринта задаётся выше."
 staminaEnabled: Выносливость Dark Messiah
-staminaEnabledDescription: "Восстановление и затраты сил по правилам Dark Messiah."
+staminaEnabledDescription: "Общий выключатель правил выносливости Dark Messiah ниже. При выключении возвращается стандартная усталость Morrowind."
+staminaRegen: Регенерация Dark Messiah
+staminaRegenDescription: "Процентное восстановление (~5,6%/с, усиливается Атлетикой) с короткой паузой после атак, подкатов и прыжков и замедлением в блоке. Выключите для ванильной или модовой регенерации."
+staminaCombat: Боевой расход выносливости
+staminaCombatDescription: "Взмахи тратят силы по весу оружия, заряду и сериям быстрых атак; блоки, пинки и подкаты используют шкалу Dark Messiah и истощение при нуле."
+staminaSprint: Расход на спринт
+staminaSprintDescription: "Спринт требует начальный запас сил и расходует выносливость во время бега (снижается Атлетикой)."
+staminaVanillaMovement: Ванильный расход бега, плавания и скрытности
+staminaVanillaMovementDescription: "Сохраняет стандартный расход усталости Morrowind при обычном беге, плавании и скрытности (спринт при этом использует свой расход, если включён)."
+staminaJump: Расход на прыжок
+staminaJumpDescription: "Dark Messiah: тратит долю от максимального запаса сил с учётом Акробатики и загрузки без падения в обморок. Ваниль (GMST): стандартные fFatigueJumpBase/Mult. Выкл: бесплатные прыжки."
 kickEnabled: Пинок
 kickEnabledDescription: "Пинок назначенной кнопкой."
 kickAlwaysRagdoll: Пинок всегда вызывает ragdoll
 kickAlwaysRagdollDescription: "Обычный не адреналиновый пинок всегда сбивает NPC и поддерживаемых существ в ragdoll с обычным уроном, расходом запаса сил и силой отбрасывания."
 slideEnabled: Подкат
-slideEnabledDescription: "Присядьте во время спринта или бега, чтобы сделать подкат."
+slideEnabledDescription: "Присядьте после короткого разбега в спринте, чтобы сделать подкат. Расходует силы при входе без их восстановления во время подката (при нехватке уходит в ноль со сниженным импульсом) и тормозит об первого сбитого врага (в полном адреналине сбивает нескольких)."
 activeBlockEnabled: Ручной блок
 activeBlockEnabledDescription: "Удерживайте ПКМ для защиты щитом."
 shieldBashEnabled: Удар щитом
@@ -51,28 +75,54 @@ attackCombosEnabled: Атаки с разбега и в падении
 attackCombosEnabledDescription: "Особые удары с разбега и во время прыжка."
 fastAttacksEnabled: Связки быстрых атак
 fastAttacksEnabledDescription: "Связки короткими кликами. Нужны анимации рук Dark Messiah."
+swapSideAttacks: Поменять местами боковые удары (L/R)
+swapSideAttacksDescription: "Меняет местами направления боковых ударов при шаге влево и вправо (как в Dark Messiah: шаг влево — взмах слева направо, шаг вправо — справа налево). Действует для одноручного оружия, меча со щитом, двуручного оружия и боковых взмахов копья."
 wallBounceEnabled: Отскок оружия от стен
 wallBounceEnabledDescription: "Оружие отскакивает при ударе об окружение."
 npcAiTweaks: Изменения ИИ NPC
 npcAiTweaksDescription: "Темп боя, замахи и уклонения Dark Messiah."
 npcStagger: Реакции NPC на удары
 npcStaggerDescription: "Противники вздрагивают и пошатываются от ударов."
+woundedNpcs: Раненые NPC
+woundedNpcsDescription: "Ниже 30% здоровья NPC сражается и ходит раненым, как в Dark Messiah: его парирование и блок щитом часто не выдерживают, удары его пошатывают, а заряженный удар, пинок или удар щитом могут сбить с ног. Аргониане и каджиты сохраняют свою стойку и походку."
+npcFlee: Бегство NPC
+npcWeaponPickup: NPC подбирают оружие
+npcWeaponPickupDescription: "NPC, оставшийся в бою без оружия, бежит к лежащему рядом оружию, подбирает его и дерётся им. Щит, лежащий совсем рядом, он тоже забирает."
+npcFleeDescription: "Удар, после которого у NPC остаётся меньше 10% здоровья, обращает его в бегство на срок до 20 секунд; затем он снова дерётся до следующего удара."
 hitRecovery: Убрать оглушение игрока
 hitRecoveryDescription: "Полученный урон не прерывает действия игрока."
 adrenalineEnabled: Адреналин и добивания
-adrenalineEnabledDescription: "Попадания копят заряд для добивания или сверхпинка."
+adrenalineEnabledDescription: "Физический урон здоровью копит заряд для добивания или сверхпинка."
 slowMotionEnabled: Замедление при добивании
 slowMotionEnabledDescription: "Краткое замедление после смертельного адреналинового удара."
 dismemberment: Расчленение
-dismembermentDescription: "Отсечение частей тела при добивании. Требует ragdoll."
+dismembermentDescription: "Отсечение частей тела при адреналиновых добиваниях и с шансом при обычных смертельных ударах. Требует ragdoll."
+normalDismembermentChance: Шанс расчленения заряженным ударом, %
+normalDismembermentChanceDescription: "Базовый шанс отсечения части тела при обычном заряженном ударе ближнего боя без адреналина (в 1,5 раза выше при ударе в шею). 0 — только в адреналине."
+fastAttackDismembermentChance: Шанс расчленения лёгким/быстрым ударом, %
+fastAttackDismembermentChanceDescription: "Базовый шанс отсечения части тела при обычном лёгком или быстром ударе ближнего боя (в 1,5 раза выше при ударе в шею). 0 — отключить расчленение лёгкими ударами."
+corpseDismemberment: Расчленение мёртвых
+corpseDismembermentDescription: "Разрешить обычным ударам ближнего боя отсекать голову, пояс и конечности у мёртвых ragdoll-тел с указанными выше шансами для заряженных и лёгких ударов."
+damageFlash: Вспышка при получении урона
+damageFlashDescription: "Края экрана ненадолго краснеют, когда игрок получает урон."
+lowHealthVignette: Виньетка низкого здоровья
+lowHealthVignetteDescription: "Красная рамка по краям экрана появляется, когда у игрока меньше 5 единиц здоровья."
 bloodEffects: Эффекты крови
 bloodEffectsDescription: "Брызги крови мода."
 sparkEffects: Искры при ударе
 sparkEffectsDescription: "Искры при попадании по металлу и окружению."
 bloodDecals: Следы крови
 bloodDecalsDescription: "Следы крови на телах и поверхностях."
+weaponBlood: Кровь на оружии
+weaponBloodDescription: "Оружие ближнего боя остаётся в крови тех, кого оно ранило. Кровь засыхает, смывается дождём и водой, стирается при ремонте и сходит за сутки."
+worldBlood: Кровь на полу и стенах
+worldBloodDescription: "Попадания оставляют брызги на полу и стенах. Наступив в свежую лужу, игрок и NPC оставляют кровавые следы."
 combatSounds: Звуки Dark Messiah
 combatSoundsDescription: "Звуки оружия, попаданий, пинков, адреналина, шагов, прыжков и приземлений из Dark Messiah. Выключено: звуки Morrowind."
+heroVoice: Голос героя
+heroVoiceDescription: "Возгласы героя из Dark Messiah: при ударе или сверхпинке с адреналином, при броске и при прыжке. Остальные звуки Dark Messiah остаются."
+deathVoiceInterrupt: Прерывать речь при смерти
+deathVoiceInterruptDescription: "Прерывает фразу NPC при гибели родным стоном или криком его расы и пола, а при обезглавливании и скрытном ударе в спину обрывает сразу. Выключено: поведение Morrowind."
 adrenalineHudEnabled: Шкала адреналина
 adrenalineHudEnabledDescription: "Индикатор заряда рядом с исходными шкалами."
 adrenalineFxEnabled: Экранный эффект адреналина
@@ -83,22 +133,22 @@ clinchFxEnabled: Размытие после клинча
 clinchFxEnabledDescription: "Краткое размытие после проигранного клинча."
 superKickSpeed: Импульс адреналинового пинка
 superKickSpeedDescription: "Скорость отбрасывания сверхпинком. Обычный пинок — 460 ед/с."
-adrenalineHits: Ударов до полного адреналина
-adrenalineHitsDescription: "Число заряженных попаданий до полного заряда. Быстрые дают меньше."
+adrenalineMode: Стиль набора адреналина
+adrenalineModeDescription: "Риск и агрессия: поощряет напор, заряженные и рискованные удары, а клинч и идеальный блок вознаграждают за контрудар (с КД и убыванием) и ускоряют спад при кайте. Классический: простой набор от урона без темпа и спада простоя."
+adrenalineGainRate: Скорость набора адреналина, %
+adrenalineGainRateDescription: "Общий масштаб скорости заполнения шкалы (25–200%). 100% — откалиброванный баланс под стычки с 1–3 врагами и сильными дуэлянтами."
+adrenalinePenalties: Потери за урон и лечение
+adrenalinePenaltiesDescription: "Урон и лечение: пропущенные незаблокированные удары и активное лечение в бою снимают часть шкалы (блок и парирование не штрафуются). Только урон: лечение не снижает заряд. Выкл: без потерь."
 adrenalineDecay: Убывание адреналина
-adrenalineDecayDescription: "Заряд постепенно убывает вне боя."
-npcStandupEnabled: Анимации подъёма NPC
-npcStandupEnabledDescription: "Подъём живых NPC. Нужны ragdoll и анимации Dark Messiah."
-ragdollSoftStops: Мягкие пределы суставов ragdoll
-ragdollSoftStopsDescription: "Мягкое ограничение суставов. Нужны улучшения ragdoll."
-ragdollNeutralPose: Нейтральная поза ragdoll
-ragdollNeutralPoseDescription: "Естественная поза суставов. Нужны улучшения ragdoll."
-ragdollLimbResponse: Реакция конечностей ragdoll
-ragdollLimbResponseDescription: "Реакция конечностей на импульсы. Нужны улучшения ragdoll."
-ragdollSelfCollision: Самостолкновения ragdoll
-ragdollSelfCollisionDescription: "Столкновения частей одного тела. Нужны улучшения ragdoll."
+adrenalineDecayDescription: "Заряд убывает вне боя, медленно — в активном бою и быстрее — при долгой паузе без атак (в режиме «Риск и агрессия»)."
 finisherEnabled: Адреналиновые добивания оружием
-finisherEnabledDescription: "Полный заряд даёт смертельный заряженный удар оружием."
+finisherEnabledDescription: "Полный заряд даёт смертельный заряженный удар оружием. При попадании в блок или парирование нераненого врага выбивает щит или оружие и ломает защиту."
+groundFinisherEnabled: Добивания на земле
+groundFinisherEnabledDescription: "Отпустите заряженную атаку по лежащему врагу со здоровьем ниже указанного порога или если сама заряженная атака окажется смертельной (с учётом урона зачарования за 3 секунды)."
+backstabEnabled: Удар в спину двумя кинжалами
+backstabEnabledDescription: "Подкрадитесь со спины к необнаруженному NPC-гуманоиду с двумя короткими клинками для скрытной казни."
+groundFinisherHealth: Порог здоровья для добивания, %
+groundFinisherHealthDescription: "Лежащего врага со здоровьем строго ниже этого процента всегда можно добить; при здоровье выше порога добивание всё равно сработает, если заряженная атака смертельна."
 superKickEnabled: Адреналиновый сверхпинок
 superKickEnabledDescription: "Усиленный пинок за полный заряд. Нужны пинок, адреналин и ragdoll."
 dualWieldEnabled: Два коротких клинка
@@ -108,6 +158,16 @@ kickBinding: "Кнопка пинка"
 
 kickBindingDescription: "Нажмите и задайте кнопку; Esc — убрать."
 
+grabBinding: "Кнопка захвата / отпускания предмета"
+
+grabBindingDescription: "Нажмите и задайте кнопку; Esc — убрать."
+
 sprintBinding: "Кнопка спринта"
 
 sprintBindingDescription: "Нажмите и задайте кнопку; Esc — убрать."
+
+wipeBinding: "Кнопка вытирания оружия"
+
+wipeBindingDescription: "Нажмите и задайте кнопку; Esc — убрать. Вытирает одноручный меч в руках без убирания в ножны."
+cameraMotionMovement: Покачивание камеры при движении
+cameraMotionMovementDescription: "Наклоны камеры Dark Messiah при движении вбок, назад и приземлении. С видимым телом взгляд всегда держится на его торсе: шаги и приседание двигают его вместе с телом. Движения камеры при действиях остаются."

@@ -493,6 +493,10 @@ namespace MWLua
                 {"sparkEffects", g.mBrutalSparkEffects}, {"kickAlwaysRagdoll", g.mBrutalKickAlwaysRagdoll}
             };
         };
+        actor["hasBrutalOption"] = [initialiseOptions](const std::string& name) {
+            initialiseOptions();
+            return brutalOptions.contains(name);
+        };
         actor["getBrutalOption"] = [initialiseOptions](std::string name) -> bool {
             initialiseOptions();
             if (!brutalOptions.contains(name)) throw std::runtime_error("Unknown Brutal option: " + name);

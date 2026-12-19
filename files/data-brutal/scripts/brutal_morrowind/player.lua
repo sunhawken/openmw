@@ -38,6 +38,139 @@ local function clinching()
     local s=I.BrutalClinch.status()
     return s.active or s.pending
 end
+local function carrying()
+    return I.BrutalObjectGrab and I.BrutalObjectGrab.status().active
+end
+local function crouched()
+    return self.controls.sneak or (I.BrutalSlide and I.BrutalSlide.status().low)
+end
+
+local function propAimVectors()
+    local viewToWorld = camera.getViewTransform():inverse()
+    local camPos = viewToWorld:apply(util.vector3(0, 0, 0))
+    local forward = (viewToWorld:apply(util.vector3(0, 0, -32)) - camPos):normalize()
+    local eyePos = camera.getMode() == camera.MODE.FirstPerson and camPos
+        or (self.position + util.vector3(0, 0, 110))
+    return eyePos, forward
+end
+
+local function isKickableItem(item)
+    if not item or not item:isValid() or not item.enabled then return false end
+    if types.Light.objectIsInstance(item) then
+        local rec = types.Light.record(item)
+        return rec ~= nil and rec.isCarriable
+    end
+    if type(types.Actor.canHoldObject) == 'function' then
+        return types.Actor.canHoldObject(item)
+    end
+    return types.Item.objectIsInstance(item)
+end
+
+local kickVisualTarget = nil
+local kickVisualSeq = 0
+local bashVisualTarget = nil
+local bashVisualSeq = 0
+
+local function hasPropLos(eyePos, item, center, halfZ, radius, physMask, visualHint)
+    if visualHint == item then return true end
+    local function clearTo(pt)
+        local delta = pt - eyePos
+        local len = delta:length()
+        if len <= 4 then return true end
+        -- Stop at the item's front face so flat dishes/books flush on a table or shelf
+        -- do not clip the supporting furniture behind them.
+        local trim = math.min(len * 0.15, math.max(3, radius * 0.5))
+        local dest = eyePos + delta * ((len - trim) / len)
+        local ray = nearby.castRay(eyePos, dest, {ignore = self, collisionType = physMask})
+        return not ray.hit or ray.hitObject == item
+    end
+    if clearTo(center) then return true end
+    if halfZ > 2 then
+        -- Items set back on an upper shelf can have their lower center grazed by the
+        -- shelf lip from eye level; test the visible upper part as well.
+        if clearTo(center + util.vector3(0, 0, math.min(12, halfZ * 0.7))) then return true end
+    end
+    local horiz = util.vector3(center.x - eyePos.x, center.y - eyePos.y, 0)
+    local hLen = horiz:length()
+    if hLen > 8 and radius > 3 then
+        -- Items tucked under an overhanging upper shelf plank can still expose their front edge.
+        local towardEye = horiz * (-math.min(10, radius * 0.6) / hLen)
+        if clearTo(center + towardEye) then return true end
+    end
+    return false
+end
+
+local function choosePropTarget(direction)
+    local eyePos, aimForward = propAimVectors()
+    local physMask = nearby.COLLISION_TYPE.World + nearby.COLLISION_TYPE.Door + nearby.COLLISION_TYPE.HeightMap
+    local aimBest, aimScore = nil, -math.huge
+    local footBest, footDist = nil, C.reach
+    for _, item in ipairs(nearby.items) do
+        if isKickableItem(item) then
+            local box = item:getBoundingBox()
+            local center = box and box.center or item.position
+            local halfSize = box and box.halfSize or util.vector3(0, 0, 0)
+            local radius = halfSize:length()
+            local offset = center - self.position
+            local flat = util.vector3(offset.x, offset.y, 0)
+            local flatDist = flat:length()
+            local toEye = center - eyePos
+            local eyeDist = toEye:length()
+            if flatDist <= C.reach + 15 and eyeDist > 1 and eyeDist <= C.reach + 35
+                and offset.z >= -35 and offset.z <= 155 then
+                local aimDot = (toEye / eyeDist):dot(aimForward)
+                local aimed = aimDot >= 0.80
+                local floorKick = not aimed and flatDist > 1 and flatDist < footDist
+                    and offset.z <= 75 and (flat / flatDist):dot(direction) >= C.cone
+                if (aimed or floorKick) and hasPropLos(eyePos, item, center, halfSize.z, radius, physMask, kickVisualTarget) then
+                    if aimed then
+                        local score = aimDot - eyeDist * 0.0005
+                        if score > aimScore then aimBest, aimScore = item, score end
+                    else
+                        footBest, footDist = item, flatDist
+                    end
+                end
+            end
+        end
+    end
+    return aimBest or footBest
+end
+
+local function chooseBashPropTargets(direction)
+    local eyePos, aimForward = propAimVectors()
+    local physMask = nearby.COLLISION_TYPE.World + nearby.COLLISION_TYPE.Door + nearby.COLLISION_TYPE.HeightMap
+    local bashReach = math.min(C.reach, 130)
+    local candidates = {}
+    for _, item in ipairs(nearby.items) do
+        if isKickableItem(item) then
+            local box = item:getBoundingBox()
+            local center = box and box.center or item.position
+            local halfSize = box and box.halfSize or util.vector3(0, 0, 0)
+            local radius = halfSize:length()
+            local offset = center - self.position
+            local flat = util.vector3(offset.x, offset.y, 0)
+            local flatDist = flat:length()
+            local toEye = center - eyePos
+            local eyeDist = toEye:length()
+            if flatDist <= bashReach + 12 and eyeDist > 1 and eyeDist <= bashReach + 30
+                and offset.z >= -35 and offset.z <= 155 then
+                local aimDot = (toEye / eyeDist):dot(aimForward)
+                local flatDot = flatDist > 1 and (flat / flatDist):dot(direction) or 1
+                local inShieldArc = aimDot >= 0.78 or (flatDist <= bashReach and flatDot >= 0.72 and offset.z >= 10)
+                if inShieldArc and hasPropLos(eyePos, item, center, halfSize.z, radius, physMask, bashVisualTarget) then
+                    local score = (item == bashVisualTarget and 10 or 0) + aimDot - eyeDist * 0.002
+                    table.insert(candidates, {item = item, score = score})
+                end
+            end
+        end
+    end
+    table.sort(candidates, function(a, b) return a.score > b.score end)
+    local result = {}
+    for i = 1, math.min(4, #candidates) do
+        result[i] = candidates[i].item
+    end
+    return result
+end
 
 local function chooseTarget()
     local origin = self.position + util.vector3(0, 0, 55)
@@ -64,19 +197,26 @@ local function chooseTarget()
     return target, forward
 end
 
+local function canKick()
+    local switches = types.Player.CONTROL_SWITCH
+    return types.Player.getControlSwitch(self, switches.Controls)
+        and types.Player.getControlSwitch(self, switches.Fighting) and not I.UI.getMode()
+        and not types.Actor.isDead(self) and not types.NPC.isWerewolf(self)
+        and types.Actor.canMove(self) and not types.Actor.isSwimming(self)
+end
+
 local function tryKick()
     if not settings.get('kickEnabled') then
         lastResult = 'disabled'
         return false, lastResult
     end
-    if I.UI.getMode() or types.Actor.isDead(self) or not types.Actor.canMove(self)
-        or types.Actor.isSwimming(self) then
+    if not canKick() or crouched() then
         lastResult = 'unavailable'
         return false, lastResult
     end
     -- A kick interrupts any sword phase (the engine cancels its pending hit), but
     -- not an unfinished kick: its own animation is the kick's cooldown.
-    if bash or sliding() or clinching() or animation.getCompletion(self, 'brutal_kick') ~= nil
+    if bash or sliding() or clinching() or carrying() or animation.getCompletion(self, 'brutal_kick') ~= nil
         or animation.getCompletion(self, 'brutal_kick1h') ~= nil
         or animation.getCompletion(self, 'brutal_kick1h_low') ~= nil then
         lastResult = 'busy'
@@ -85,28 +225,47 @@ local function tryKick()
     if cooldown > 0 then lastResult = 'cooldown'; return false, lastResult end
     -- Dark Messiah refuses a kick below its stamina reserve; the cost is paid on impact.
     local fatigue = types.Actor.stats.dynamic.fatigue(self)
-    if settings.get('staminaEnabled') and fatigue.current < fatigue.base * C.kickStaminaNeeded / C.staminaMax then
+    if (types.Actor.isAttackExhausted and types.Actor.isAttackExhausted(self)) or (settings.get('staminaCombat') and fatigue.current < fatigue.base * C.kickStaminaNeeded / C.staminaMax) then
         lastResult = 'exhausted'
         ui.showMessage('Too exhausted to kick')
         return false, lastResult
     end
     cooldown, windup, lastResult = C.cooldown, C.windup, 'windup'
+    kickVisualTarget = nil
+    kickVisualSeq = kickVisualSeq + 1
+    local visualSeq = kickVisualSeq
+    local visualEye, visualForward = propAimVectors()
+    nearby.asyncCastRenderingRay(async:callback(function(hit)
+        if visualSeq == kickVisualSeq and windup and hit and hit.hit and isKickableItem(hit.hitObject) then
+            kickVisualTarget = hit.hitObject
+        end
+    end), visualEye, visualEye + visualForward * (C.reach + 35), {ignore = self})
     self:sendEvent('BreakInvisibility', {})
     local kickGroup = 'brutal_kick'
+    local kickMask = animation.BLEND_MASK.All
     local weapon = types.Actor.getEquipment(self)[types.Actor.EQUIPMENT_SLOT.CarriedRight]
     if types.Actor.getStance(self)==types.Actor.STANCE.Weapon and weapon and types.Weapon.objectIsInstance(weapon) then
         local t, W = types.Weapon.record(weapon).type, types.Weapon.TYPE
         if (t==W.ShortBladeOneHand or t==W.LongBladeOneHand or t==W.BluntOneHand or t==W.AxeOneHand
             or t==W.BluntTwoWide or t==W.SpearTwoWide)
             and animation.hasGroup(self,'brutal_kick1h') then kickGroup='brutal_kick1h' end
-        -- Dark Messiah has two kick heights: medium, and low when the view is pitched down.
-        if kickGroup=='brutal_kick1h' and camera.getPitch() >= C.lowKickPitch
-            and animation.hasGroup(self,'brutal_kick1h_low') then kickGroup='brutal_kick1h_low' end
     end
+    if kickGroup=='brutal_kick' and settings.get('firstPersonAnimations')=='darkMessiah'
+        and camera.getMode()==camera.MODE.FirstPerson and animation.hasGroup(self,'brutal_kick1h') then
+        -- Reuse the authored body/camera kick, keeping the current arm pose.
+        -- The old generic kick has neither the viewmodel eye carrier nor
+        -- the matching body pose, which exposes the top of the raised leg.
+        kickGroup='brutal_kick1h'
+        kickMask=animation.BLEND_MASK.LowerBody + animation.BLEND_MASK.Torso
+    end
+    -- Dark Messiah has two kick heights: medium, and low when the view is pitched down.
+    if kickGroup=='brutal_kick1h' and camera.getPitch() >= C.lowKickPitch
+        and animation.hasGroup(self,'brutal_kick1h_low') then kickGroup='brutal_kick1h_low' end
+    if kickGroup=='brutal_kick1h_low' and C.lowWindup then windup = C.lowWindup end
     if animation.hasGroup(self, kickGroup) then
         activeKick, activeKickSpeed = kickGroup, 1 / kickTimeScale()
         I.AnimationController.playBlendedAnimation(kickGroup, {
-            priority = animation.PRIORITY.Scripted, blendMask = animation.BLEND_MASK.All,
+            priority = animation.PRIORITY.Scripted, blendMask = kickMask,
             startPoint = 0, speed = activeKickSpeed, autoDisable = true, loops = 0,
         })
     end
@@ -117,15 +276,17 @@ end
 
 -- Stamina for a kick that landed: Dark Messiah's stamina_kick_npc or stamina_kick_all.
 local function payKick(units)
-    if not settings.get('staminaEnabled') then return end
+    if not settings.get('staminaCombat') then return end
     local fatigue = types.Actor.stats.dynamic.fatigue(self)
     fatigue.current = math.max(0, fatigue.current - fatigue.base * units / C.staminaMax)
 end
 
 -- Both a foot strike and slide contact use the same hit and native launch receipt.
 -- Only the slide requests an unconditional ordinary knockdown on level ground.
-local function strikeActor(target, direction, slide)
-    payKick(C.kickStaminaNpc)
+-- Slide stamina and exhaustion are enforced up front when entering the slide.
+local function strikeActor(target, direction, slide, chargeStamina)
+    if not slide and (types.Actor.isAttackExhausted and types.Actor.isAttackExhausted(self)) then return false end
+    if not slide or chargeStamina then payKick(C.kickStaminaNpc) end
     local superKickId
     -- A slide only trips; its adrenaline is reserved for the sword finisher.
     if not slide and superKickAvailable and I.BrutalAdrenaline then
@@ -133,8 +294,15 @@ local function strikeActor(target, direction, slide)
         local id = math.floor(core.getRealTime()*1000)*256 + superKickSerial%256
         if I.BrutalAdrenaline.reserveSuperKick(id) then superKickId = id end
     end
+    -- The lethal hit must own the boot's full physical handoff. A later
+    -- living-only impulse cannot push a target already killed by this damage.
+    local lethalKickVelocity
+    if not slide and not superKickId then
+        lethalKickVelocity = direction * C.pushSpeed + util.vector3(0, 0, C.pushSpeed * C.ledgeKickLift)
+    end
     target:sendEvent('Hit', {
         attacker = self, successful = true, sourceType = 'melee', strength = 1,
+        brutalRagdollVelocity = lethalKickVelocity,
         brutalKick = true, brutalSlide = slide == true, brutalSuperKick = superKickId ~= nil,
         damage = {health = superKickId and C.superKickHealthDamage or C.healthDamage,
             fatigue = C.fatigueDamage},
@@ -147,13 +315,15 @@ local function strikeActor(target, direction, slide)
     elseif not slide then
         target:sendEvent('BrutalImpulse', {attacker = self, direction = direction, kick = true})
     end
+    return true
 end
 
 -- Dark Messiah's shield sounds come in metal and wood; match the families the engine uses.
 local METAL = {'iron', 'steel', 'silver', 'ebony', 'dwemer', 'dwarven', 'daedric', 'adamantium', 'orcish'}
 local function shieldSound()
     local shield = types.Actor.getEquipment(self)[types.Actor.EQUIPMENT_SLOT.CarriedLeft]
-    local name = shield and (shield.recordId .. ' ' .. (types.Armor.record(shield).model or '')):lower() or ''
+    if not shield or not types.Armor.objectIsInstance(shield) then return nil end
+    local name = (shield.recordId .. ' ' .. (types.Armor.record(shield).model or '')):lower()
     for _, family in ipairs(METAL) do
         if name:find(family, 1, true) then return 'Brutal Shield Metal' end
     end
@@ -162,7 +332,7 @@ end
 
 -- Shield bash: attack while the shield is raised. The guard stays up throughout.
 local function tryBash()
-    if not settings.get('shieldBashEnabled') then return false end
+    if not settings.get('shieldBashEnabled') or (types.Actor.isAttackExhausted and types.Actor.isAttackExhausted(self)) then return false end
     local equipped=types.Actor.getEquipment(self)
     local shield=equipped[types.Actor.EQUIPMENT_SLOT.CarriedLeft]
     if not shield or not types.Armor.objectIsInstance(shield)then return false end
@@ -174,12 +344,21 @@ local function tryBash()
         if kind~=W.ShortBladeOneHand and kind~=W.LongBladeOneHand
             and kind~=W.BluntOneHand and kind~=W.AxeOneHand then return false end
     end
-    if bash or windup or sliding() or clinching() or I.UI.getMode() or not isBlockRaised or not isBlockRaised(self)
+    if bash or windup or sliding() or clinching() or carrying() or I.UI.getMode() or not isBlockRaised or not isBlockRaised(self)
         or not animation.hasGroup(self, 'brutal_shieldbash')
         or animation.getCompletion(self, 'brutal_kick') ~= nil
         or animation.getCompletion(self, 'brutal_kick1h') ~= nil
         or animation.getCompletion(self, 'brutal_kick1h_low') ~= nil then return false end
     bash, bashWindup = 1 / kickTimeScale(), C.bashWindup
+    bashVisualTarget = nil
+    bashVisualSeq = bashVisualSeq + 1
+    local visualSeq = bashVisualSeq
+    local visualEye, visualForward = propAimVectors()
+    nearby.asyncCastRenderingRay(async:callback(function(hit)
+        if visualSeq == bashVisualSeq and bashWindup and hit and hit.hit and isKickableItem(hit.hitObject) then
+            bashVisualTarget = hit.hitObject
+        end
+    end), visualEye, visualEye + visualForward * (math.min(C.reach, 130) + 30), {ignore = self})
     I.AnimationController.playBlendedAnimation('brutal_shieldbash', {
         priority = animation.PRIORITY.Scripted, blendMask = animation.BLEND_MASK.UpperBody,
         startPoint = 0, speed = bash, autoDisable = true, loops = 0,
@@ -199,9 +378,32 @@ local function updateBash(dt, scale)
     bashWindup = bashWindup - dt / scale
     if bashWindup > 0 then return end
     bashWindup = nil
+    if (types.Actor.isAttackExhausted and types.Actor.isAttackExhausted(self)) then return end
     local target, direction = chooseTarget()
     bashes = bashes + 1
-    if not target then return end
+    if not target then
+        if physicsAvailable and settings.get('dynamicProps') then
+            local props = chooseBashPropTargets(direction)
+            bashVisualTarget = nil
+            if #props > 0 then
+                for i, prop in ipairs(props) do
+                    core.sendGlobalEvent('BrutalPropImpulse', {
+                        item = prop, attacker = self, direction = direction,
+                        kind = 'bash', decay = i == 1 and 1 or math.max(0.65, 1 - 0.12 * (i - 1)),
+                    })
+                end
+                if settings.get('combatSounds') then
+                    local snd = shieldSound() or 'Brutal Shield Wood'
+                    core.sound.playSound3d(snd, self)
+                end
+                lastResult = 'bash-prop'
+            end
+        else
+            bashVisualTarget = nil
+        end
+        return
+    end
+    bashVisualTarget = nil
     -- A Hit from Lua is not subject to the target's own block: the bash breaks its guard.
     target:sendEvent('Hit', {
         attacker = self, successful = true, sourceType = 'melee', strength = 1,
@@ -209,12 +411,22 @@ local function updateBash(dt, scale)
         damage = {health = C.bashHealthDamage, fatigue = C.bashFatigueDamage},
         hitPos = target.position + util.vector3(0, 0, 70),
     })
-    target:sendEvent('BrutalImpulse', {attacker = self, direction = direction, speed = C.bashPushSpeed})
+    target:sendEvent('BrutalImpulse', {attacker = self, direction = direction, speed = C.bashPushSpeed, bash = true})
 end
 
 local function updateBlock()
     if not hasShieldBlock or not setShieldBlock then return end
-    local held = (settings.get('activeBlockEnabled') or settings.get('parryEnabled')) and not I.UI.getMode() and not clinching() and input.isMouseButtonPressed(C.blockButton)
+    local request = settings.get('activeBlockEnabled') or settings.get('parryEnabled')
+    if not request and settings.get('enabled')
+        and types.Actor.getStance(self)==types.Actor.STANCE.Weapon then
+        local weapon=types.Actor.getEquipment(self,types.Actor.EQUIPMENT_SLOT.CarriedRight)
+        local kind=weapon and types.Weapon.objectIsInstance(weapon) and types.Weapon.record(weapon).type
+        request=kind==types.Weapon.TYPE.MarksmanBow
+            or kind==types.Weapon.TYPE.MarksmanCrossbow
+            or kind==types.Weapon.TYPE.MarksmanThrown
+    end
+    -- For ranged weapons this requests aim/draw cancellation, even when melee guards are disabled.
+    local held = not not request and not types.NPC.isWerewolf(self) and not I.UI.getMode() and not clinching() and not carrying() and input.isMouseButtonPressed(C.blockButton)
     -- Send changes only; the native controller decides whether the shield can rise.
     if held ~= blockHeld then
         blockHeld = held
@@ -223,25 +435,26 @@ local function updateBlock()
 end
 
 local function update(dt)
-    if not settings.get('kickEnabled') then
-        windup=nil
+    local werewolf = types.NPC.isWerewolf(self)
+    if not settings.get('kickEnabled') or werewolf then
+        windup, kickVisualTarget = nil, nil
         if activeKick then animation.cancel(self,activeKick);activeKick,activeKickSpeed=nil,nil end
     end
-    if not settings.get('shieldBashEnabled') then
+    if not settings.get('shieldBashEnabled') or werewolf then
         if bash then animation.cancel(self,'brutal_shieldbash') end
-        bash,bashWindup,guardPress=nil,nil,nil
+        bash,bashWindup,guardPress,bashVisualTarget=nil,nil,nil,nil
     end
     if clinching()then
         -- A queued local hit must not leak into the paired action after its
         -- animation was rejected by native ownership.
-        windup,bash,bashWindup,activeKick,activeKickSpeed=nil,nil,nil,nil,nil
+        windup,bash,bashWindup,activeKick,activeKickSpeed,bashVisualTarget=nil,nil,nil,nil,nil,nil
     end
     updateBlock()
     local use = not I.UI.getMode() and input.getBooleanActionValue('Use')
     -- Dark Messiah bashes on a short click from the raised shield; held past
     -- mintime_to_bigslash the native controller strikes the charged swing instead.
     if use and not usePrev then guardPress = blockHeld and 0 or nil end
-    if use and guardPress then guardPress = guardPress + math.max(dt, 0) end
+    if use and guardPress then guardPress = guardPress + math.max(dt, 0) / kickTimeScale() end
     if not use and usePrev and guardPress and blockHeld and guardPress < C.guardChargeTime then tryBash() end
     if not use then guardPress = nil end
     usePrev = use
@@ -262,45 +475,97 @@ local function update(dt)
         windup = windup - kickDt
         if windup <= 0 then
             windup = nil
-            if types.Actor.isDead(self) or not types.Actor.canMove(self) or types.Actor.isSwimming(self) then return end
-            local target, direction = chooseTarget()
-            if not target then
-                -- No living actor: the same kick can still strike a ragdoll corpse or head.
-                core.sendGlobalEvent('BrutalRagdollKick', {attacker = self,
-                    origin = self.position + util.vector3(0, 0, 40), direction = direction})
+            if not canKick() or carrying() then
+                kickVisualTarget = nil
+                lastResult = 'unavailable'
+                return
             end
+            -- Recheck before every contact path, including props and corpses.
+            -- The reserve can disappear after a healthy windup has started.
+            if (types.Actor.isAttackExhausted and types.Actor.isAttackExhausted(self)) then
+                kickVisualTarget = nil
+                lastResult = 'exhausted'
+                return
+            end
+            local target, direction = chooseTarget()
+            local propTarget
             if not target and physicsAvailable and settings.get('dynamicProps') then
+                propTarget = choosePropTarget(direction)
+            end
+            kickVisualTarget = nil
+            if not target and settings.get('ragdollEnabled') then
+                -- No living actor: try ragdoll corpse/head first; only fall back to propTarget if ragdoll kick misses.
+                core.sendGlobalEvent('BrutalRagdollKick', {attacker = self,
+                    origin = self.position + util.vector3(0, 0, 40), direction = direction,
+                    fallbackProp = propTarget})
+                if propTarget then return end
+            elseif propTarget then
                 -- The global engine API lazily creates a native Bullet body.
-                local from = self.position + util.vector3(0, 0, 40)
-                local best = C.reach
-                for _, item in ipairs(nearby.items) do
-                    local offset = item.position - self.position
-                    local flat = util.vector3(offset.x, offset.y, 0)
-                    local distance = flat:length()
-                    if not types.Light.objectIsInstance(item) and distance > 1 and distance < best and math.abs(offset.z) < 80
-                        and flat:normalize():dot(direction) >= C.cone then
-                        local ray = nearby.castRay(from, item:getBoundingBox().center, {ignore = self})
-                        if not ray.hit or ray.hitObject == item then target, best = item, distance end
+                payKick(C.kickStaminaOther)
+                core.sendGlobalEvent('BrutalPropImpulse', {item = propTarget, attacker = self, direction = direction})
+                if settings.get('combatSounds') then core.sound.playSound3d('Brutal Kick Hit', self) end
+                lastResult = 'prop'
+                strikes = strikes + 1
+                return
+            end
+            if target then
+                if not strikeActor(target, direction, false) then
+                    lastResult = 'exhausted'
+                    return
+                end
+            elseif settings.get('combatSounds') then
+                local physMask = nearby.COLLISION_TYPE.World + nearby.COLLISION_TYPE.Door + nearby.COLLISION_TYPE.HeightMap
+                local function isKickableSurface(hit)
+                    if not hit or not hit.hit then return false end
+                    local obj = hit.hitObject
+                    if obj and (types.Container.objectIsInstance(obj) or types.Door.objectIsInstance(obj)) then
+                        return true
+                    end
+                    return hit.hitNormal ~= nil and hit.hitNormal.z < 0.75
+                end
+                local reach = C.reach or 115
+                local hitSolid = false
+                -- Probe at chest/hip height (52u) and shin/crate height (24u) along the kick direction.
+                for _, zOff in ipairs({ 52, 24 }) do
+                    local bootOrigin = self.position + util.vector3(0, 0, zOff)
+                    if isKickableSurface(nearby.castRay(bootOrigin, bootOrigin + direction * reach, {ignore = self, collisionType = physMask})) then
+                        hitSolid = true
+                        break
                     end
                 end
-                if target then
-                    payKick(C.kickStaminaOther)
-                    core.sendGlobalEvent('BrutalPropImpulse', {item = target, attacker = self, direction = direction})
-                    lastResult = 'prop'
-                    strikes = strikes + 1
-                    return
+                if not hitSolid then
+                    local eyePos, aimForward = propAimVectors()
+                    local eyeHit = nearby.castRay(eyePos, eyePos + aimForward * 155, {ignore = self, collisionType = physMask})
+                    if isKickableSurface(eyeHit) then
+                        local d = eyeHit.hitPos - self.position
+                        local horiz = math.sqrt(d.x * d.x + d.y * d.y)
+                        if horiz <= reach + 10 and math.abs(d.z) <= 125 then
+                            hitSolid = true
+                        end
+                    end
+                end
+                if hitSolid then
+                    core.sound.playSound3d('Brutal Kick Hit', self)
                 end
             end
             lastResult = target and 'hit' or 'miss'
             strikes = strikes + 1
-            if target then
-                strikeActor(target, direction, false)
-            end
         end
     end
 end
 
+local function tryWipeWeapon()
+    if not settings.get('enabled') or I.UI.getMode() or types.Actor.isDead(self)
+        or types.NPC.isWerewolf(self)
+        or types.Actor.getStance(self) ~= types.Actor.STANCE.Weapon
+        or clinching() or carrying() then return end
+    if type(types.Player._requestWeaponWipe) == 'function' then
+        types.Player._requestWeaponWipe(self, true)
+    end
+end
+
 input.registerTriggerHandler(bindings.KICK,async:callback(tryKick))
+input.registerTriggerHandler(bindings.WIPE,async:callback(tryWipeWeapon))
 
 return {
     interfaceName = 'BrutalMorrowind',
@@ -308,15 +573,19 @@ return {
         version = 1,
         kick = tryKick,
         bash = tryBash,
-        slideHit = function(target, direction)
-            if not settings.get('slideEnabled') or not sliding() or not target or not target:isValid() or types.Actor.isDead(target)
+        slideHit = function(target, direction, chargeStamina)
+            if not settings.get('slideEnabled') or types.NPC.isWerewolf(self) or not sliding() or not target or not target:isValid() or types.Actor.isDead(target)
                 or not types.Actor.objectIsInstance(target) or direction:length() < .01 then return false end
-            strikeActor(target, direction:normalize(), true)
-            return true
+            chargeStamina = chargeStamina ~= false
+            if chargeStamina and settings.get('staminaCombat') then
+                local fatigue = types.Actor.stats.dynamic.fatigue(self)
+                if fatigue.current < fatigue.base * C.kickStaminaNpc / C.staminaMax then return false end
+            end
+            return strikeActor(target, direction:normalize(), true, chargeStamina) ~= false
         end,
         status = function() return {cooldown = cooldown, result = lastResult, strikes = strikes,
             physicsAvailable = physicsAvailable, superKickAvailable = superKickAvailable,
-            bashing = bash ~= nil, bashes = bashes, ragdollHits = ragdollHits} end,
+            kicking = windup ~= nil or activeKick ~= nil, bashing = bash ~= nil, bashes = bashes, ragdollHits = ragdollHits} end,
     },
     eventHandlers = {
         BrutalPhysicsAvailable = function(data)
@@ -329,11 +598,21 @@ return {
             lastResult = data.head and 'ragdoll-head' or 'ragdoll'
             ragdollHits = ragdollHits + 1
         end,
+        BrutalRagdollKickMissed = function(data)
+            if not settings.get('kickEnabled') or not settings.get('dynamicProps') then return end
+            local item = data and data.item
+            if not item or not item:isValid() or (types.Actor.isAttackExhausted and types.Actor.isAttackExhausted(self)) then return end
+            payKick(C.kickStaminaOther)
+            core.sendGlobalEvent('BrutalPropImpulse', {item = item, attacker = self, direction = data.direction})
+            if settings.get('combatSounds') then core.sound.playSound3d('Brutal Kick Hit', self) end
+            lastResult = 'prop'
+            strikes = strikes + 1
+        end,
         -- The engine: this kick sent a living NPC over a ledge into a ragdoll.
-        BrutalKickRagdoll = function()
+        BrutalKickRagdoll = function(data)
             if not settings.get('kickEnabled') then return end
-            -- Reward the confirmed fall without changing simulation speed.
-            self:sendEvent('BrutalAdrenalineFill', {})
+            -- Reward the fall (a third of the gauge) without changing simulation speed.
+            self:sendEvent('BrutalAdrenalineBonus', {target = data and data.target})
         end,
     },
     engineHandlers = {
@@ -341,6 +620,7 @@ return {
         -- Save only cooldown. A pending attack is intentionally cancelled on reload.
         onSave = function() return {cooldown = cooldown} end,
         onLoad = function(data)
+            core.sendGlobalEvent('BrutalPhysicsQuery', {player = self})
             cooldown = data and math.min(C.cooldown, math.max(0, data.cooldown or 0)) or 0
             windup, lastResult = nil, 'ready'
             bash, bashWindup = nil, nil

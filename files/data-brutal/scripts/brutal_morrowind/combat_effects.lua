@@ -9,43 +9,72 @@ local previous = I.Combat
 local interface = require('openmw_aux.util').shallowCopy(previous)
 local available, requestAvailability = false, true
 local currentAttack, selectedArmor
+local pendingLethalBlood = nil
 local bloodRequests, sparkRequests = 0, 0
 local bloodDecalData, restoreBloodDecals = '', false
 local bloodRestoreWait = 0
+local bloodRestoreSerial, bloodRestoreRequest = 0, nil
 local decapitation = require('scripts.brutal_morrowind.decapitation')
 local decapSelected, restoreDecapitation = false, false
 local torsoSelected, restoreBisection = false, false
 local torsoPoseData = ''
+local headCutPoseData, headCutPoseWait = '', 0
 local torsoPoseWait = 0
-local limbMask, limbPose, limbPoseWait, restoreLimbs = 0, '', 0, false
+local limbMask, confirmedLimbMask, limbPose, limbPoseWait, restoreLimbs = 0, 0, '', 0, false
+local corpseCutCooldown = 0
+-- A selected cut is only a request. Only a cut the engine actually made is saved
+-- and restored, so a corpse that stayed whole never splits later (on load, on
+-- becoming active again or after its clothes change through looting).
+local headDone, torsoDone, limbsDone = false, false, false
+local function validLimbMask(mask)
+    return type(mask)=='number' and mask>=1 and mask<=15 and mask==math.floor(mask)
+end
+local function confirmCuts()
+    if type(types.Actor.isHeadSevered)=='function' and types.Actor.isHeadSevered(self) == true then
+        headDone = true
+        decapSelected = true
+    end
+    if type(types.Actor.isTorsoSevered)=='function' and types.Actor.isTorsoSevered(self) == true then
+        torsoDone = true
+        torsoSelected = true
+    end
+    if type(types.Actor.getSeveredLimbsMask)=='function' then
+        local native = types.Actor.getSeveredLimbsMask(self) or 0
+        if validLimbMask(native) then
+            confirmedLimbMask = native
+            if limbMask == 0 then limbMask = native end
+            limbsDone = (native == limbMask)
+        end
+    end
+end
 local limbSelections, legRoll = 0, nil
 local bisectionEligible, bisectionSelections = 0, 0
 local decapEligible, decapSelections, decapRoll, decapAttackId = 0, 0, nil, nil
-local pendingDecapitation = {}
+local corpseEligible, corpseSelections = 0, 0
 -- Dark Messiah life_tohurt: a blow removing this share of maximum health staggers
 -- the whole body. Every smaller damaging hit keeps the native small flinch.
 local HEAVY_HIT_FRACTION = 0.1
+local rangedDamageMultiplier = { head = 2, body = 1, limb = 0.65 }
 local hasStagger, stagger = pcall(function() return types.Actor.stagger end)
 local heavyStaggers = 0
 
-local function requestDecapitation(velocity, cutDirection)
+local function requestDecapitation(velocity, cutDirection, fromSave, corpseCut)
     if not settings.get('dismemberment') then return end
     core.sendGlobalEvent('BrutalDecapitationDeath', {actor = self, velocity = velocity,
-        cutDirection = cutDirection or util.vector3(0, 0, 0)})
+        cutDirection = cutDirection or util.vector3(0, 0, 0), fromSave=fromSave==true,
+        corpseCut = corpseCut == true, headCutPoseData = fromSave and headCutPoseData or nil})
 end
-local function requestBisection(velocity, cutDirection, savedPose)
+local function requestBisection(velocity, cutDirection, savedPose, fromSave, corpseCut)
     if not settings.get('dismemberment') then return end
     core.sendGlobalEvent('BrutalBisectionDeath', {actor=self, velocity=velocity,
-        cutDirection=cutDirection or util.vector3(0, 0, 0), savedPose=savedPose or ''})
+        cutDirection=cutDirection or util.vector3(0, 0, 0), savedPose=savedPose or '', fromSave=fromSave==true,
+        corpseCut = corpseCut == true})
 end
-local function requestLimbs(mask, cutDirection, savedPose)
+local function requestLimbs(mask, cutDirection, savedPose, fromSave, corpseCut)
     if not settings.get('dismemberment') then return end
     core.sendGlobalEvent('BrutalLimbSeveringDeath', {actor=self, mask=mask,
         velocity=util.vector3(0,0,0), cutDirection=cutDirection or util.vector3(0,0,0),
-        savedPose=savedPose or ''})
-end
-local function validLimbMask(mask)
-    return type(mask)=='number' and mask>=1 and mask<=15 and mask==math.floor(mask)
+        savedPose=savedPose or '', fromSave=fromSave==true, corpseCut=corpseCut==true})
 end
 
 local function direction(attack)
@@ -57,8 +86,12 @@ local function direction(attack)
 end
 
 local function metal(item)
-    if not item or not types.Armor.objectIsInstance(item) then return false end
-    local record = types.Armor.record(item)
+    if not item then return false end
+    local record
+    if types.Armor.objectIsInstance(item) then record = types.Armor.record(item)
+    elseif types.Weapon.objectIsInstance(item) then record = types.Weapon.record(item)
+    else return false end
+    if not record then return false end
     -- Morrowind has no per-armor physics material. Match known metal families;
     -- do not treat leather, bone and chitin as metal merely by armor skill.
     local name = string.lower((record.id or '') .. ' ' .. (record.model or ''))
@@ -72,24 +105,32 @@ local function burst(kind, position, attack)
     if kind=='blood' and not (settings.get('bloodEffects') or settings.get('bloodDecals'))
         or kind=='sparks' and not settings.get('sparkEffects') then return end
     if not available or not position then return end
+    local projectileNormal = attack and attack.brutalContactNormal
     local outward = direction(attack)
     if kind == 'sparks' then
-        -- Reflect metal fragments toward the incoming blade, clear of the shield.
+        -- Reflect metal fragments toward the incoming blade, clear of the shield
+        -- (and clear of the first-person camera when an unblocked blow hits player armor).
         outward = -outward
-        if not (attack and attack.brutalContactExact) then position = position + outward * 8 end
+        if not (attack and attack.brutalContactExact) then
+            if types.Player.objectIsInstance(self) and not (attack and attack.brutalBlocked) then
+                position = position + outward * 18 - util.vector3(0, 0, 14)
+            else
+                position = position + outward * 8
+            end
+        end
     else
         -- Spray back out of the wound toward the attacker, where the view can see
         -- it; drops thrown away from the camera are hidden behind the body.
-        outward = (-outward + util.vector3(0, 0, 0.6)):normalize()
+        outward = projectileNormal or (-outward + util.vector3(0, 0, 0.6)):normalize()
     end
     core.sendGlobalEvent('BrutalImpact', {
         actor = self, kind = kind, position = position, direction = outward,
-        woundKind = attack and attack.brutalAttackType or '',
+        woundKind = projectileNormal and 'projectile' or (attack and attack.brutalAttackType or ''),
         woundPart = attack and attack.brutalContactPart or nil,
         attachment = kind == 'sparks' and attack and attack.brutalBlocked and 'shield' or nil,
         contactExact = attack and attack.brutalContactExact == true or false,
-        power = attack and attack.brutalPowered or false,
-        intensity = types.Player.objectIsInstance(self) and 0.65 or (kind == 'blood' and 2 or 1),
+        power = not projectileNormal and attack and attack.brutalPowered or false,
+        intensity = (projectileNormal or types.Player.objectIsInstance(self)) and 0.65 or (kind == 'blood' and 2 or 1),
     })
     if kind == 'blood' then bloodRequests = bloodRequests + 1 else sparkRequests = sparkRequests + 1 end
 end
@@ -100,43 +141,138 @@ interface.pickRandomArmor = function(actor)
     return item
 end
 
+local function flushPendingLethalBlood()
+    local pending = pendingLethalBlood
+    if not pending then return end
+    pendingLethalBlood = nil
+    if not types.Player.objectIsInstance(self) and not (pending.attack and pending.attack.brutalContactNormal) then
+        burst('blood', pending.position, pending.attack)
+    end
+    if not settings.get('bloodEffects') then return previous.spawnBloodEffect(pending.position) end
+end
+
+local function isRedBloodActor(actor)
+    if types.NPC.objectIsInstance(actor) then return true end
+    if types.Creature.objectIsInstance(actor) then
+        local rec = types.Creature.record(actor)
+        return rec ~= nil and (rec.bloodType or 0) == 0
+    end
+    return false
+end
+
 interface.spawnBloodEffect = function(position)
-    -- Creatures have no wound surfaces here: they keep their own stock blood.
-    if not available or not types.NPC.objectIsInstance(self) then return previous.spawnBloodEffect(position) end
+    flushPendingLethalBlood()
+    -- Non-flesh creatures (skeletons, centurions, ghosts, atronachs) keep their own stock blood.
+    if not available or not isRedBloodActor(self) then return previous.spawnBloodEffect(position) end
+    -- Defer the ordinary hit blood puff on a potentially dismembering lethal player
+    -- melee blow so a successful sever replaces it cleanly with the cut blood fountain.
+    local dmg = currentAttack and currentAttack.damage and currentAttack.damage.health or 0
+    local curHp = types.Actor.stats.dynamic.health(self).current
+    if settings.get('dismemberment') and settings.get('bloodEffects')
+        and types.Actor.getBrutalOption('dismemberment')
+        and not types.Player.objectIsInstance(self)
+        and currentAttack and currentAttack.sourceType == 'melee'
+        and currentAttack.successful and not currentAttack.brutalBlocked
+        and currentAttack.attacker and currentAttack.attacker:isValid()
+        and types.Player.objectIsInstance(currentAttack.attacker)
+        and dmg > 0 and curHp > 0 and dmg >= curHp then
+        pendingLethalBlood = { position = position, attack = currentAttack, ticks = 0 }
+        return
+    end
     -- Marks have their own switch. Native placement can record a wound without
     -- emitting our blood particles; keep stock blood in that combination.
-    if not types.Player.objectIsInstance(self) then burst('blood', position, currentAttack) end
+    if not types.Player.objectIsInstance(self) and not (currentAttack and currentAttack.brutalContactNormal) then
+        burst('blood', position, currentAttack)
+    end
     if not settings.get('bloodEffects') then return previous.spawnBloodEffect(position) end
     -- Keep the stock first-person choice: world blood belongs on the opponent,
     -- while the normal damage vignette communicates wounds to the player.
 end
 
-interface.adjustDamageForDifficulty = function(attack)
-    previous.adjustDamageForDifficulty(attack)
-    -- DM's manual describes a full-adrenaline Power Strike as a finishingmove.
-    -- Apply this after ordinary armor/difficulty in the same Combat damage path,
-    -- so death, killer attribution and ragdoll still receive one ordinary hit.
-    if settings.get('finisherEnabled') and settings.get('adrenalineEnabled') and attack.brutalPowered and attack.successful and not attack.brutalBlocked
-        and attack.sourceType=='melee' and attack.attacker and attack.attacker:isValid()
-        and types.Player.objectIsInstance(attack.attacker)
-        and not types.Player.objectIsInstance(self)
-        and not types.Actor.isDead(self) and attack.damage and (attack.damage.health or 0)>0 then
-        attack.damage.health=math.max(attack.damage.health,types.Actor.stats.dynamic.health(self).current)
+local function weaponSkillDamageMultiplier(skill)
+    skill = math.max(0, math.min(100, skill))
+    if skill <= 50 then
+        local t = skill / 50
+        return 0.30 + 0.30 * t + 0.40 * t * t
     end
+    local t = (skill - 50) / 50
+    return 1 + 0.20 * (2 * t - t * t)
+end
+
+interface.adjustDamageForDifficulty = function(attack, defendant)
+    local target = defendant or self
+    previous.adjustDamageForDifficulty(attack, target)
+    local multiplier = rangedDamageMultiplier[attack.brutalRangedZone]
+    if attack.brutalWeaponDamageSkill then
+        multiplier = (multiplier or 1) * weaponSkillDamageMultiplier(attack.brutalWeaponDamageSkill)
+    end
+    if attack.damage and attack.damage.health then
+        if multiplier then
+            attack.damage.health = attack.damage.health * multiplier
+        end
+        if settings.get('enabled') then
+            local diffMult = attack.brutalDifficultyMultiplier
+            if type(diffMult) == 'number' and diffMult > 0 then
+                attack.brutalPreDifficultyDamage = attack.damage.health / diffMult
+            else
+                attack.brutalPreDifficultyDamage = attack.damage.health
+            end
+        end
+    end
+    -- Apply lethal damage after armor and difficulty so the normal hit owns the
+    -- kill, including attribution, ragdoll, and the equipment drop.
+    local ground = attack.brutalGroundFinisher and settings.get('groundFinisherEnabled')
+    local powered = attack.brutalPowered and settings.get('finisherEnabled') and settings.get('adrenalineEnabled')
+    local ranged = powered and attack.sourceType == 'ranged'
+    if (ranged or ((ground or powered) and attack.sourceType == 'melee'))
+        and attack.successful and not attack.brutalBlocked and attack.attacker and attack.attacker:isValid()
+        and types.Player.objectIsInstance(attack.attacker)
+        and not types.Player.objectIsInstance(target)
+        and not types.Actor.isDead(target) and attack.damage and (ground or ranged or (attack.damage.health or 0)>0) then
+        attack.damage.health=math.max(attack.damage.health or 0,types.Actor.stats.dynamic.health(target).current)
+    end
+end
+
+local function reportDamagingHit(attack, receipt)
+    local attacker = attack.attacker
+    if not attacker or not attacker:isValid() then return end
+    if attack.brutalGroundFinisher then return end
+    local damage = math.min(receipt.actualHealthDamage, math.max(0, receipt.healthBefore))
+    attacker:sendEvent('BrutalDamagingHit', {
+        target = self, weapon = attack.weapon, sourceType = attack.sourceType,
+        successful = attack.successful, healthDamage = damage,
+        targetMaxHealth = receipt.maximumHealth,
+        targetWasAlive = receipt.aliveBefore, powered = attack.brutalPowered or false,
+        attackId = attack.brutalAttackId,
+        strength = attack.strength,
+        fast = attack.brutalFast == true,
+        charged = attack.brutalCharged == true,
+        rush = attack.brutalRushStrike == true,
+        slide = attack.brutalSlideAttack == true,
+        fall = attack.brutalFallStrike == true,
+        headHit = attack.brutalHeadHit == true or attack.brutalRangedZone == 'head',
+    })
 end
 
 interface.onHit = function(attack)
     local aliveBefore = not types.Actor.isDead(self)
+    -- Physical contact can leave a mark even if resistance absorbs all damage.
+    if aliveBefore and attack.successful and attack.brutalContactNormal and not attack.brutalBlocked then
+        burst('blood', attack.hitPos, attack)
+    end
     local outerAttack, outerArmor = currentAttack, selectedArmor
     currentAttack, selectedArmor = attack, nil
     previous.onHit(attack)
     local hitArmor = selectedArmor
     currentAttack, selectedArmor = outerAttack, outerArmor
     local healthDamage = (attack.damage or {}).health or 0
-    if settings.get('finisherEnabled') and settings.get('adrenalineEnabled') and attack.brutalAttackId and attack.brutalPowered then
-        -- Combat queues native damage. Confirm the outcome of THIS damage action,
-        -- rather than sampling death before it runs or attributing a later death.
-        pendingDecapitation[attack.brutalAttackId] = {attack = attack, age = 0}
+    if aliveBefore and attack.successful and attack.sourceType == 'ranged' and attack.brutalBlocked then
+        -- An arrow, bolt or thrown weapon met the held guard.
+        local guard = types.Actor.getEquipment(self)[types.Actor.EQUIPMENT_SLOT.CarriedLeft]
+        if not (guard and types.Armor.objectIsInstance(guard)) then
+            guard = types.Actor.getEquipment(self)[types.Actor.EQUIPMENT_SLOT.CarriedRight]
+        end
+        if metal(guard) then burst('sparks', attack.hitPos, attack) end
     end
     if aliveBefore and attack.successful and attack.sourceType == 'melee' and (attack.weapon or attack.brutalBlocked) then
         if attack.brutalBlocked then
@@ -145,18 +281,23 @@ interface.onHit = function(attack)
         if (healthDamage > 0 or attack.brutalBlocked) and metal(hitArmor) then
             burst('sparks', attack.hitPos, attack)
         end
+        if healthDamage > 0 and not attack.brutalBlocked and attack.weapon and attack.attacker
+            and attack.attacker:isValid() and settings.get('weaponBlood') then
+            core.sendGlobalEvent('BrutalWeaponBlood', {
+                attacker = attack.attacker, victim = self, weapon = attack.weapon,
+                position = attack.hitPos or (self.position + util.vector3(0, 0, 80)),
+                kind = attack.brutalAttackType or '',
+                power = attack.brutalPowered or false,
+            })
+        end
         if settings.get('finisherEnabled') and settings.get('adrenalineEnabled') and attack.brutalPowered and healthDamage > 0 and not types.Actor.isDead(self) then
             -- This is a physical recoil on the existing actor, not extra damage.
             types.Actor.addExternalVelocity(self, direction(attack) * 420 + util.vector3(0, 0, 70))
         end
     end
-    if attack.attacker and attack.attacker:isValid() then
-        attack.attacker:sendEvent('BrutalDamagingHit', {
-            target = self, weapon = attack.weapon, sourceType = attack.sourceType,
-            successful = attack.successful, healthDamage = healthDamage,
-            targetWasAlive = aliveBefore, powered = attack.brutalPowered or false,
-            attackId = attack.brutalAttackId, fast = attack.brutalFast or false,
-        })
+    -- The player's shield met the blow inside the parry window.
+    if attack.brutalPerfectBlock and aliveBefore and types.Player.objectIsInstance(self) then
+        self:sendEvent('BrutalPerfectShieldBlock', {attackId = attack.brutalAttackId, attacker = attack.attacker})
     end
 end
 interface.brutalFeedbackStats = function()
@@ -164,29 +305,53 @@ interface.brutalFeedbackStats = function()
         decapEligible = decapEligible, decapSelected = decapSelections, decapRoll = decapRoll,
         decapAttackId = decapAttackId, headSevered = decapSelected, heavyStaggers = heavyStaggers,
         bisectionEligible = bisectionEligible, bisectionSelected = bisectionSelections, torsoSevered = torsoSelected,
-        limbsMask=limbMask, limbSelections=limbSelections, legRoll=legRoll}
+        limbsMask=confirmedLimbMask ~= 0 and confirmedLimbMask or limbMask, limbSelections=limbSelections, legRoll=legRoll,
+        corpseEligible = corpseEligible, corpseSelections = corpseSelections}
 end
 return {
     interfaceName = 'Combat', interface = interface,
     eventHandlers = {
         BrutalBloodDecalsStored = function(data)
-            if data.restored and type(data.data) == 'string' then
-                bloodDecalData, restoreBloodDecals = data.data, false
-            else bloodRestoreWait = 1 end
+            if not data.restored or type(data.data) ~= 'string' then return end
+            if bloodRestoreRequest and data.requestId == bloodRestoreRequest then
+                bloodDecalData, restoreBloodDecals, bloodRestoreRequest = data.data, false, nil
+            elseif restoreBloodDecals and types.Actor._mergeBloodDecalData then
+                -- A projectile can mark the new animation before the saved wounds have been restored.
+                bloodDecalData = types.Actor._mergeBloodDecalData(bloodDecalData, data.data)
+            else
+                bloodDecalData = data.data
+            end
         end,
         BrutalFeedbackAvailable = function(data) available = data.available == true end,
         BrutalHitApplied = function(data)
             local damage = data.actualHealthDamage or 0
-            if settings.get('npcStagger') and hasStagger and stagger and damage > 0 and not data.deadAfter
+            local attack = data.attack
+            -- Evaluate Dark Messiah heavy stagger against post-armor, pre-difficulty
+            -- health damage so moving the difficulty slider never introduces binary
+            -- stagger cliffs on Hard or fast-tap stunlocks on Easy.
+            local staggerDamage = (settings.get('enabled') and attack and type(attack.brutalPreDifficultyDamage) == 'number')
+                and attack.brutalPreDifficultyDamage or damage
+            if data.allowHitReaction ~= false and not (attack and attack.brutalWeak) and settings.get('npcStagger') and hasStagger and stagger and damage > 0 and not data.deadAfter
                 and not types.Player.objectIsInstance(self)
-                and damage >= HEAVY_HIT_FRACTION * types.Actor.stats.dynamic.health(self).base then
-                if stagger(self) then heavyStaggers = heavyStaggers + 1 end
+                and staggerDamage >= HEAVY_HIT_FRACTION * types.Actor.stats.dynamic.health(self).base then
+                local light = types.NPC.objectIsInstance(self) and attack and attack.sourceType == 'melee'
+                    and not attack.brutalCharged and not attack.brutalKick and not attack.brutalBash
+                    and attack.attacker and types.Player.objectIsInstance(attack.attacker)
+                local charged = attack and attack.sourceType == 'melee' and attack.brutalCharged
+                    and not attack.brutalKick and not attack.brutalBash
+                    and attack.attacker and types.Player.objectIsInstance(attack.attacker)
+                if stagger(self, light == true, charged == true) then heavyStaggers = heavyStaggers + 1 end
             end
-            local entry = pendingDecapitation[data.attackId]
-            if not entry then return end
-            pendingDecapitation[data.attackId] = nil
-            if (data.actualHealthDamage or 0) <= 0 then return end
-            local attack = entry.attack
+            if not attack or damage <= 0 then
+                flushPendingLethalBlood()
+                return
+            end
+            attack.damage = {health = damage}
+            reportDamagingHit(attack, data)
+            if attack.sourceType == 'ranged' then
+                flushPendingLethalBlood()
+                return
+            end
             -- Notify from this native damage action, never from a delayed sample
             -- that could accidentally attribute a later death to this attack.
             if data.aliveBefore and data.deadAfter and attack.brutalPowered
@@ -198,38 +363,55 @@ return {
                     healthDamage=data.actualHealthDamage, attackId=data.attackId,
                 })
             end
+            local canDismember
+            if type(types.Actor.canBrutalDismember) == 'function' then
+                canDismember = types.Actor.canBrutalDismember(self) == true
+            else
+                canDismember = types.NPC.objectIsInstance(self)
+            end
             local armEligible, selectedLimb = decapitation.considerArm(attack,
                 data.aliveBefore == true, data.deadAfter == true,
-                types.NPC.objectIsInstance(self), types.Player.objectIsInstance(self))
+                canDismember, types.Player.objectIsInstance(self))
             local legEligible, selectedLeg, draw = decapitation.considerLegs(attack,
                 data.aliveBefore == true, data.deadAfter == true,
-                types.NPC.objectIsInstance(self), types.Player.objectIsInstance(self))
+                canDismember, types.Player.objectIsInstance(self))
             if armEligible or legEligible then
-                if limbMask==0 and not decapSelected and not torsoSelected then
-                    limbMask = armEligible and selectedLimb or selectedLeg
+                local chosen = armEligible and selectedLimb or selectedLeg
+                if chosen ~= 0 and limbMask==0 and not decapSelected and not torsoSelected then
+                    pendingLethalBlood = nil
+                    limbMask = chosen
                     limbSelections, legRoll = limbSelections+1, draw
                     requestLimbs(limbMask, attack.brutalImpactDirection or attack.brutalAimDirection or direction(attack))
+                else
+                    flushPendingLethalBlood()
                 end
                 return
             end
             local waistEligible, waistSelected = decapitation.considerBisection(attack,
                 data.aliveBefore == true, data.deadAfter == true,
-                types.NPC.objectIsInstance(self), types.Player.objectIsInstance(self))
+                canDismember, types.Player.objectIsInstance(self))
             if waistEligible then
                 bisectionEligible = bisectionEligible + 1
                 if waistSelected and not decapSelected and not torsoSelected and limbMask==0 then
+                    pendingLethalBlood = nil
                     torsoSelected, bisectionSelections = true, bisectionSelections + 1
                     local forceDirection = attack.brutalImpactDirection or attack.brutalAimDirection or direction(attack)
                     requestBisection(forceDirection * (250 * 1.84265547703229), forceDirection)
+                else
+                    flushPendingLethalBlood()
                 end
                 return
             end
             local eligible, selected, draw = decapitation.consider(attack,
                 data.aliveBefore == true, data.deadAfter == true,
-                types.NPC.objectIsInstance(self), types.Player.objectIsInstance(self))
-            if not eligible then return end
+                canDismember, types.Player.objectIsInstance(self))
+            if not eligible then
+                flushPendingLethalBlood()
+                return
+            end
             decapEligible, decapRoll, decapAttackId = decapEligible + 1, draw, data.attackId
             if selected and limbMask==0 and not torsoSelected then
+                pendingLethalBlood = nil
                 decapSelected, decapSelections = true, decapSelections + 1
                 local outward = direction(attack)
                 local planar = util.vector3(outward.x, outward.y, 0)
@@ -239,36 +421,85 @@ return {
                     and forceDirection * (250 * 1.84265547703229)
                     or planar * 600 + util.vector3(0, 0, 120)
                 requestDecapitation(initialVelocity, forceDirection)
+            else
+                flushPendingLethalBlood()
+            end
+        end,
+        BrutalCorpseMeleeHit = function(data)
+            if not types.Actor.isDead(self) or types.Player.objectIsInstance(self) then return end
+            if corpseCutCooldown > 0 then return end
+            confirmCuts()
+            local canDismember
+            if type(types.Actor.canBrutalDismember) == 'function' then
+                canDismember = types.Actor.canBrutalDismember(self) == true
+            else
+                canDismember = types.NPC.objectIsInstance(self)
+            end
+            local ok, selected, cutKind, limbBit = decapitation.considerCorpse(data, canDismember, false, {
+                headSevered = headDone,
+                torsoSevered = torsoDone,
+                limbsMask = confirmedLimbMask,
+            })
+            if not ok then return end
+            corpseEligible = corpseEligible + 1
+            if not selected then return end
+            corpseSelections = corpseSelections + 1
+            corpseCutCooldown = 0.25
+            local forceDirection = data.direction or direction(data)
+            if cutKind == 'head' then
+                decapSelected, decapSelections = true, decapSelections + 1
+                requestDecapitation(util.vector3(0, 0, 0), forceDirection, false, true)
+            elseif cutKind == 'waist' then
+                torsoSelected, bisectionSelections = true, bisectionSelections + 1
+                requestBisection(util.vector3(0, 0, 0), forceDirection, '', false, true)
+            elseif cutKind == 'limb' and limbBit ~= 0 then
+                local newMask = confirmedLimbMask + limbBit
+                if validLimbMask(newMask) then
+                    limbMask, limbsDone = newMask, false
+                    limbSelections = limbSelections + 1
+                    requestLimbs(limbMask, forceDirection, '', false, true)
+                end
             end
         end,
     },
     engineHandlers = {
         onUpdate = function(dt)
+            if pendingLethalBlood then
+                pendingLethalBlood.ticks = (pendingLethalBlood.ticks or 0) + 1
+                if pendingLethalBlood.ticks >= 2 then flushPendingLethalBlood() end
+            end
+            if corpseCutCooldown > 0 then corpseCutCooldown = math.max(0, corpseCutCooldown - dt) end
+            confirmCuts()
+            headCutPoseWait = math.max(0, headCutPoseWait-dt)
+            if headDone and headCutPoseWait==0 and type(types.Actor.getHeadCutPoseData)=='function' then
+                local pose = types.Actor.getHeadCutPoseData(self)
+                if #pose == 68 then headCutPoseData = pose end
+                headCutPoseWait = .25
+            end
             bloodRestoreWait = math.max(0, bloodRestoreWait - dt)
             if settings.get('bloodDecals') and restoreBloodDecals and bloodRestoreWait == 0 then
-                core.sendGlobalEvent('BrutalRestoreBloodDecals', {actor=self, data=bloodDecalData})
+                bloodRestoreSerial = bloodRestoreSerial + 1
+                bloodRestoreRequest = bloodRestoreSerial
+                core.sendGlobalEvent('BrutalRestoreBloodDecals', {actor=self, data=bloodDecalData,
+                    requestId=bloodRestoreRequest})
                 bloodRestoreWait = 1
             end
-            for id, entry in pairs(pendingDecapitation) do
-                entry.age = entry.age + dt
-                if entry.age > 2 then pendingDecapitation[id] = nil end
-            end
             if torsoSelected and not types.Actor.isDead(self) then
-                torsoSelected, restoreBisection = false, false
+                torsoSelected, restoreBisection, torsoDone = false, false, false
                 torsoPoseData = ''
             end
-            if limbMask~=0 and not types.Actor.isDead(self) then
-                limbMask, limbPose, restoreLimbs = 0, '', false
+            if (limbMask~=0 or confirmedLimbMask~=0) and not types.Actor.isDead(self) then
+                limbMask, confirmedLimbMask, limbPose, restoreLimbs, limbsDone = 0, 0, '', false, false
             end
             limbPoseWait = math.max(0, limbPoseWait-dt)
-            if limbMask~=0 and limbPoseWait==0 and type(types.Actor.getLimbSeveringPoseData)=='function' then
+            if confirmedLimbMask~=0 and limbPoseWait==0 and type(types.Actor.getLimbSeveringPoseData)=='function' then
                 local pose=types.Actor.getLimbSeveringPoseData(self)
                 if #pose>0 and #pose<=2048 then limbPose=pose end
                 limbPoseWait=.25
             end
             if restoreLimbs then
                 restoreLimbs=false
-                if limbMask~=0 then requestLimbs(limbMask,nil,limbPose) end
+                if confirmedLimbMask~=0 then requestLimbs(confirmedLimbMask,nil,limbPose,true) end
             end
             torsoPoseWait = math.max(0, torsoPoseWait-dt)
             if torsoSelected and torsoPoseWait==0 and type(types.Actor.getTorsoSeveredPoseData)=='function' then
@@ -280,14 +511,14 @@ return {
             end
             if restoreBisection then
                 restoreBisection = false
-                if torsoSelected then requestBisection(util.vector3(0, 0, 0), nil, torsoPoseData) end
+                if torsoSelected then requestBisection(util.vector3(0, 0, 0), nil, torsoPoseData,true) end
             end
             if decapSelected and not types.Actor.isDead(self) then
-                decapSelected, restoreDecapitation = false, false
+                decapSelected, restoreDecapitation, headDone = false, false, false
             end
             if restoreDecapitation then
                 restoreDecapitation = false
-                if decapSelected then requestDecapitation(util.vector3(0, 0, 0)) end
+                if decapSelected then requestDecapitation(util.vector3(0, 0, 0),nil,true) end
             end
             if requestAvailability then
                 requestAvailability = false
@@ -295,14 +526,15 @@ return {
             end
         end,
         onSave = function()
+            confirmCuts()
             -- Native/scripted cuts share the same persisted corpse state.
             -- The chosen policy flag also survives while an actor is inactive.
             local nativeCut = type(types.Actor.isHeadSevered) == 'function' and types.Actor.isHeadSevered(self)
             local nativeTorso = type(types.Actor.isTorsoSevered) == 'function' and types.Actor.isTorsoSevered(self)
             local nativeLimbs = type(types.Actor.getSeveredLimbsMask)=='function'
                 and types.Actor.getSeveredLimbsMask(self) or 0
-            if validLimbMask(nativeLimbs) then limbMask=nativeLimbs end
-            if limbMask~=0 and type(types.Actor.getLimbSeveringPoseData)=='function' then
+            if validLimbMask(nativeLimbs) then limbMask, confirmedLimbMask, limbsDone = nativeLimbs, nativeLimbs, true end
+            if confirmedLimbMask~=0 and type(types.Actor.getLimbSeveringPoseData)=='function' then
                 local pose=types.Actor.getLimbSeveringPoseData(self)
                 if #pose>0 and #pose<=2048 then limbPose=pose end
             end
@@ -310,35 +542,49 @@ return {
                 local pose = types.Actor.getTorsoSeveredPoseData(self)
                 if #pose == 60 then torsoPoseData = pose end
             end
-            return {headSevered = decapSelected or nativeCut, torsoSevered = torsoSelected or nativeTorso,
+            if nativeCut and type(types.Actor.getHeadCutPoseData)=='function' then
+                local pose = types.Actor.getHeadCutPoseData(self)
+                if #pose == 68 then headCutPoseData = pose end
+            end
+            return {headSevered = (decapSelected and headDone) or nativeCut == true,
+                headCutPoseData = headCutPoseData,
+                torsoSevered = (torsoSelected and torsoDone) or nativeTorso == true,
                 torsoPoseData = torsoPoseData, bloodDecals = bloodDecalData,
-                limbsMask=limbMask, limbPoseData=limbPose}
+                bloodRestoreSerial = bloodRestoreSerial,
+                limbsMask = confirmedLimbMask, limbPoseData = limbPose}
         end,
         onLoad = function(data)
-            pendingDecapitation = {}
             bloodDecalData = data and type(data.bloodDecals) == 'string' and data.bloodDecals or ''
             restoreBloodDecals, bloodRestoreWait = bloodDecalData ~= '', 0
+            bloodRestoreSerial, bloodRestoreRequest = data and data.bloodRestoreSerial or 0, nil
             available, requestAvailability = false, true
             decapSelected = data and data.headSevered == true or false
+            headCutPoseData = data and type(data.headCutPoseData)=='string' and #data.headCutPoseData==68
+                and data.headCutPoseData or ''
+            headCutPoseWait = 0
             torsoSelected = data and data.torsoSevered == true or false
             torsoPoseData = data and type(data.torsoPoseData) == 'string' and data.torsoPoseData or ''
             if #torsoPoseData ~= 60 then torsoPoseData = '' end
             torsoPoseWait = 0
             limbMask = data and validLimbMask(data.limbsMask) and data.limbsMask or 0
+            confirmedLimbMask = limbMask
             limbPose = data and type(data.limbPoseData)=='string' and data.limbPoseData or ''
-            if #limbPose>2048 then limbPose='!' end
+            if #limbPose>2048 then limbPose='' end
             limbPoseWait, limbSelections, legRoll = 0, 0, nil
-            if limbMask~=0 then torsoSelected, decapSelected=false,false end
-            restoreLimbs = limbMask~=0
-            if torsoSelected then decapSelected = false end
+            corpseEligible, corpseSelections, corpseCutCooldown = 0, 0, 0
+            if torsoSelected then decapSelected, limbMask, confirmedLimbMask = false, 0, 0 end
+            restoreLimbs = confirmedLimbMask~=0
             restoreDecapitation = decapSelected
             restoreBisection = torsoSelected
+            headDone, torsoDone, limbsDone = decapSelected, torsoSelected, confirmedLimbMask~=0
         end,
         onActive = function()
-            restoreLimbs = limbMask~=0
-            restoreDecapitation = decapSelected
-            restoreBisection = torsoSelected
+            confirmCuts()
+            restoreLimbs = confirmedLimbMask~=0
+            restoreDecapitation = decapSelected and headDone
+            restoreBisection = torsoSelected and torsoDone
             restoreBloodDecals, bloodRestoreWait = bloodDecalData ~= '', 0
+            bloodRestoreRequest = nil
         end,
     },
 }

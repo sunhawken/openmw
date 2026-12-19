@@ -34,6 +34,10 @@ class DaggerCombat(DaggerGuard):
                 return prefix + suffix[-1]
         if clip.startswith('anm_transition_daggers_'):
             return prefix + clip[-1]
+        if clip == 'anm_Ground_Impal_daggers_idle':
+            return 'anm_Ground_Impal_daggers_in'
+        if clip == 'anm_Ground_Impal_daggers_out':
+            return 'anm_Ground_Impal_daggers_idle'
         return super().preceding_clip(clip)
 
     def dagger_state(self, side, clip, time):

@@ -9,10 +9,20 @@ return {
     kickStaminaNeeded = 3, -- mm_player_stamina_needed_for_kick
     kickStaminaNpc = 3, -- stamina_kick_npc: a kick that strikes an NPC
     kickStaminaOther = 1, -- stamina_kick_all: a kick that strikes anything else
-    sprintStaminaPerSecond = 2, -- mm_player_stamina_megasprint_cost_per_second
     sprintStaminaNeeded = 3, -- needed to start; an active sprint spends down to zero
+    slideStaminaCost = 4, -- spent immediately when the slide starts (misses and finisher slides included)
+    slideRunUpTime = 0.35, -- continuous forward sprint/run seconds required before sliding
+    slideMinSpeedFraction = 0.80, -- required actual horizontal speed fraction during run-up
+    slideMinTripSpeed = 220, -- minimum active slide speed to ragdoll-trip an NPC
+    slideMinTripTime = 0.22, -- seconds into slide before the boot is low/extended enough to trip an NPC
+    slideMinTripDistance = 95, -- horizontal glide distance required before tripping (blocks point-blank cheese)
+    slideMinTripBlend = 0.65, -- minimum slide lowering blend required for knockdown contact
     cooldown = 0.95,
-    windup = 0.375,
+    -- Dark Messiah kick impact event 2117 fires at 0.333s (medium) and 0.250s (low,
+    -- sweeping the floor at 0.292-0.333s). Trigger slightly ahead of visual boot
+    -- contact to absorb Lua/physics frame latency so targets launch right on impact.
+    windup = 0.27,
+    lowWindup = 0.28,
     -- mm_player_minangle_to_medium_kick: looking down this far plays the low kick.
     lowKickPitch = math.rad(50),
     healthDamage = 6,

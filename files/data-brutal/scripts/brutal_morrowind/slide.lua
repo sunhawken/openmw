@@ -8,21 +8,27 @@ local nearby = require('openmw.nearby')
 local animation = require('openmw.animation')
 local core = require('openmw.core')
 local I = require('openmw.interfaces')
+local C = require('scripts.brutal_morrowind.config')
 local speedFx = require('scripts.brutal_morrowind.slide_speed_fx')
 local settings = require('scripts.brutal_morrowind.settings')
 local ok, request, query, trip = pcall(function()
     return types.Actor.requestKineticSlide, types.Actor.getKineticSlide, types.Actor.tripKineticSlideNpc
 end)
 local available = ok and type(request) == 'function' and type(query) == 'function' and type(trip) == 'function'
+local KINETIC_SPRINT_SPEED = 270 * 1.84265547703229
 local previousSneak, previousPhase = false, 0
-local previousPosition, direction, seen, contactSpeed
+local previousPosition, samplePosition, direction, seen, contactSpeed
 local previousSimulationTime
+local runUp, currentSpeed, currentForwardSpeed, sampleTime, slideStepTime = 0, 0, 0, 0, 0
+local slideStepDistance, slideAge, slideDistance = 0, 0, 0
+local SPEED_WINDOW = 0.06 -- average several render/async-physics deliveries
+local impacted = false
 local starts, hits, tripRequests, result = 0, 0, 0, 'ready'
 
 local function status()
     local state = available and query(self) or {phase=0,moving=false,low=false,blend=0}
     state.available, state.starts, state.hits, state.result = available, starts, hits, result
-    state.tripRequests = tripRequests
+    state.tripRequests, state.runUp, state.impacted = tripRequests, runUp, impacted
     state.speedFx = speedFx.status()
     return state
 end
@@ -41,13 +47,18 @@ local function start()
         result = 'disabled'
         return false
     end
-    if not available or I.UI.getMode() or types.Actor.isDead(self) or not types.Actor.canMove(self)
+    if not available or I.UI.getMode() or types.Actor.isDead(self) or types.NPC.isWerewolf(self) or not types.Actor.canMove(self)
         or types.Actor.isSwimming(self) or not types.Actor.isOnGround(self)
         or not sprinting()
         or self.controls.movement <= .3 or math.abs(self.controls.sideMovement) > .3
+        or animation.getCompletion(self,'brutal_rush') ~= nil
         or query(self).phase ~= 0
         or not (animation.hasGroup(self,'brutal_slide') or types.Actor.getBrutalOption('classicFirstPerson')) then
         result = 'unavailable'
+        return false
+    end
+    if runUp < C.slideRunUpTime then
+        result = 'runup'
         return false
     end
     request(self)
@@ -77,31 +88,115 @@ local function handStrikeRequested()
     return input.getBooleanActionValue('Use') and hasHandWeapon()
 end
 
+local function updateRunUp(dt)
+    if not available or not settings.get('slideEnabled') or types.NPC.isWerewolf(self) then
+        runUp, currentSpeed, currentForwardSpeed, sampleTime, samplePosition = 0, 0, 0, 0, nil
+        return
+    end
+    local pos = self.position
+    if not samplePosition then
+        samplePosition, sampleTime = pos, 0
+    elseif dt > 0 then
+        sampleTime = sampleTime + dt
+        local flat = util.vector3(pos.x - samplePosition.x, pos.y - samplePosition.y, 0)
+        local dist = flat:length()
+        if dist >= 300 then
+            currentSpeed, currentForwardSpeed, runUp = 0, 0, 0
+            samplePosition, sampleTime = pos, 0
+        elseif sampleTime >= SPEED_WINDOW then
+            local usedTime = math.max(sampleTime, 1e-4)
+            currentSpeed = dist / usedTime
+            local facing = self.rotation * util.vector3(0, 1, 0)
+            facing = util.vector3(facing.x, facing.y, 0)
+            local facingLen = facing:length()
+            currentForwardSpeed = facingLen > 0.001 and (flat:dot(facing / facingLen) / usedTime) or currentSpeed
+            samplePosition, sampleTime = pos, 0
+        end
+        local state = query(self)
+        if state.phase == 0 and not I.UI.getMode() and not types.Actor.isDead(self) and types.Actor.canMove(self)
+            and types.Actor.isOnGround(self) and not types.Actor.isSwimming(self)
+            and sprinting() and animation.getCompletion(self,'brutal_rush') == nil then
+            local baseSpeed = settings.get('movementEnabled') and KINETIC_SPRINT_SPEED or types.Actor.getRunSpeed(self)
+            if currentSpeed >= baseSpeed * C.slideMinSpeedFraction
+                and currentForwardSpeed >= baseSpeed * C.slideMinSpeedFraction * 0.85 then
+                runUp = runUp + dt
+            else
+                runUp = 0
+            end
+        else
+            runUp = 0
+        end
+    end
+end
+
 local function update(dt)
-    if not settings.get('slideEnabled') then
-        previousPosition,seen,previousPhase=nil,nil,0
+    if not settings.get('slideEnabled') or types.NPC.isWerewolf(self) then
+        previousPosition,seen,previousPhase,impacted,slideStepTime,slideStepDistance,slideAge,slideDistance=nil,nil,0,false,0,0,0,0
         return
     end
     if not available then return end
     local state = query(self)
     if state.phase ~= 0 and previousPhase == 0 then
         starts, result = starts + 1, 'sliding'
-        previousPosition, seen, contactSpeed = self.position, {}, 300
+        previousPosition, seen, impacted = self.position, {}, false
+        contactSpeed, slideStepTime, slideStepDistance, slideAge, slideDistance = currentSpeed, 0, 0, 0, 0
+        runUp = 0
         direction = self.rotation * util.vector3(0,1,0)
         direction = util.vector3(direction.x,direction.y,0):normalize()
+        -- Spend slide stamina up front when entering the slide (applies to misses
+        -- and adrenaline/finisher slides alike).
+        if settings.get('staminaCombat') then
+            local fatigue = types.Actor.stats.dynamic.fatigue(self)
+            fatigue.current = math.max(0, fatigue.current - fatigue.base * C.slideStaminaCost / C.staminaMax)
+        end
     end
     previousPhase = state.phase
     if state.phase == 0 then
-        previousPosition, seen = nil, nil
+        previousPosition, seen, impacted, slideStepTime, slideStepDistance, slideAge, slideDistance = nil, nil, false, 0, 0, 0, 0
         return
     end
     if dt <= 0 or I.UI.getMode() or not previousPosition then return end
-    local step = self.position-previousPosition
-    step = util.vector3(step.x,step.y,0)
-    -- The rising exit still coasts; a new NPC cannot pin its remaining motion.
-    if not state.moving and state.phase~=3 then return end
-    local measuredSpeed = step:length()/dt
-    if measuredSpeed>20 then contactSpeed=measuredSpeed end
+    local prevPos = previousPosition
+    local step = util.vector3(self.position.x - prevPos.x, self.position.y - prevPos.y, 0)
+    previousPosition = self.position
+    local stepLen = step:length()
+    slideAge = slideAge + dt
+    slideDistance = slideDistance + stepLen
+    slideStepTime = slideStepTime + dt
+    slideStepDistance = slideStepDistance + stepLen
+    if slideStepTime >= SPEED_WINDOW then
+        contactSpeed = slideStepDistance / slideStepTime
+        slideStepTime, slideStepDistance = 0, 0
+    end
+    -- Only active glide phases above minimum speed can ragdoll-trip an NPC;
+    -- rising exit (phase 3) and stalled slides cannot trip.
+    if not state.moving or (state.phase ~= 1 and state.phase ~= 2) then return end
+    local minTripSpeed = settings.get('movementEnabled') and C.slideMinTripSpeed
+        or math.min(C.slideMinTripSpeed, types.Actor.getRunSpeed(self) * 0.75)
+    if contactSpeed < minTripSpeed then return end
+    -- Prevent point-blank slide knockdowns: the player must actually drop low,
+    -- extend the boot, and cover real glide distance before tripping an NPC.
+    -- Any NPC bumped directly in front during that entry windup is marked seen
+    -- so stalling against their capsule cannot cheese a delayed knockdown.
+    local minTripDistance = settings.get('movementEnabled') and C.slideMinTripDistance
+        or math.min(C.slideMinTripDistance, types.Actor.getRunSpeed(self) * C.slideMinTripTime * 0.85)
+    if slideAge < C.slideMinTripTime
+        or slideDistance < minTripDistance
+        or (state.blend or 0) < C.slideMinTripBlend then
+        local side = util.vector3(-direction.y, direction.x, 0)
+        for _, lane in ipairs({ -14, 0, 14 }) do
+            local offset = util.vector3(0, 0, 20) + side * lane
+            local bump = nearby.castRay(prevPos + offset, self.position + offset + direction * 46, { ignore = self })
+            local target = bump.hitObject
+            if bump.hit and target and types.Actor.objectIsInstance(target) and not types.Actor.isDead(target) then
+                seen[target.id] = true
+            end
+        end
+        return
+    end
+    local adrenalineBowling = settings.get('adrenalineEnabled') and I.BrutalAdrenaline
+        and I.BrutalAdrenaline.status().ready == true
+    if not adrenalineBowling and impacted then return end
     -- Sword ownership suppresses foot damage, never the physical knockdown.
     -- An NPC must yield to the slide while the real blade is still preparing.
     local handOwned = state.attacking==true or handStrikeRequested()
@@ -112,20 +207,33 @@ local function update(dt)
     local candidates = {}
     for _, lane in ipairs({-14,0,14}) do
         local offset = util.vector3(0,0,20) + side*lane
-        local hit = nearby.castRay(previousPosition+offset, self.position+offset+direction*66, {ignore=self})
+        local hit = nearby.castRay(prevPos+offset, self.position+offset+direction*66, {ignore=self})
         local target = hit.hitObject
         if hit.hit and target and types.Actor.objectIsInstance(target) and not types.Actor.isDead(target)
             and not seen[target.id] then
             candidates[target.id] = target
         end
     end
-    previousPosition = self.position
     -- An adrenaline slide with a one-handed weapon is a clean trip: the boot
     -- leaves health alone so that a click can still deliver the finisher.
-    local finisherReady = handOwned or (hasHandWeapon() and I.BrutalAdrenaline
+    local finisherReady = handOwned or (settings.get('finisherEnabled') and hasHandWeapon() and I.BrutalAdrenaline
         and I.BrutalAdrenaline.status().ready)
-    for id, target in pairs(candidates) do
-        local speed=math.max(150,math.min(500,contactSpeed))
+    local targets
+    if adrenalineBowling then
+        targets = {}
+        for _, target in pairs(candidates) do targets[#targets + 1] = target end
+    else
+        -- Ordinary slide stops on the first contacted NPC; pick the closest hit.
+        local closest, bestDist2 = nil, math.huge
+        for _, target in pairs(candidates) do
+            local d = target.position - self.position
+            local dist2 = d.x * d.x + d.y * d.y
+            if dist2 < bestDist2 then closest, bestDist2 = target, dist2 end
+        end
+        targets = closest and { closest } or {}
+    end
+    for _, target in ipairs(targets) do
+        local speed=math.max(C.slideMinTripSpeed,math.min(500,contactSpeed))
         -- Queue directly in this synchronized input frame, before another
         -- physics batch can run into the standing NPC at a low frame rate.
         -- The engine throws the NPC ahead of the slide with its legs swept
@@ -134,23 +242,28 @@ local function update(dt)
         -- A ready finisher keeps the thrown body within sword reach: it first
         -- travels at about the slide's own speed instead of outrunning it.
         local throw=finisherReady and .8 or 1
-        trip(self,target,direction*(speed*throw)+util.vector3(0,0,speed*.25*throw))
-        tripRequests=tripRequests+1
-        seen[id]=true
-        -- An ordinary slide deals the boot's charge-free foot damage at contact.
-        if not finisherReady and I.BrutalMorrowind.slideHit(target,direction) then
-            hits, result = hits + 1, 'hit'
+        local brake = not adrenalineBowling
+        if trip(self,target,direction*(speed*throw)+util.vector3(0,0,speed*.25*throw),brake) then
+            tripRequests=tripRequests+1
+            seen[target.id]=true
+            if brake then impacted = true end
+            -- An ordinary slide deals the boot's charge-free foot damage at contact
+            -- (stamina was already paid up front on slide entry).
+            if not finisherReady and I.BrutalMorrowind.slideHit(target,direction,false) then
+                hits, result = hits + 1, 'hit'
+            end
         end
     end
 end
 
 local function frame()
-    processInput()
     local now=core.getSimulationTime()
     local dt=previousSimulationTime and math.max(0,now-previousSimulationTime) or 0
     previousSimulationTime=now
+    updateRunUp(dt)
+    processInput()
     update(dt)
-    if settings.get('slideEnabled') and settings.get('slideFxEnabled') then
+    if settings.get('slideEnabled') and settings.get('slideFxEnabled') and not types.NPC.isWerewolf(self) then
         speedFx.draw(available and query(self) or nil)
     else speedFx.destroy() end
 end
@@ -161,8 +274,9 @@ return {
     -- Builtin controls process crouch in synchronized onFrame. Submit the slide
     -- in that same input frame, before crouching replaces the native sprint.
     engineHandlers={onFrame=frame,onLoad=function()
-        previousSneak,previousPhase,previousPosition,seen=false,0,nil,nil
+        previousSneak,previousPhase,previousPosition,samplePosition,seen=false,0,nil,nil,nil
         previousSimulationTime=nil
+        runUp,currentSpeed,currentForwardSpeed,sampleTime,slideStepTime,slideStepDistance,slideAge,slideDistance,impacted=0,0,0,0,0,0,0,0,false
         starts,hits,tripRequests,result=0,0,0,'ready'
         speedFx.destroy()
     end},

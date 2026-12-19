@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Build the Brutal Morrowind animation and effect data from the two installed games.
 
-    dm-import --dark-messiah <dir> --morrowind <dir> --output <dir>
+    dm-import --dark-messiah <dir> --morrowind <dir> --output <dir> [--language <code>]
 
 Reads Dark Messiah VPK/GCF archives or extracted resources and the original Morrowind.bsa, runs every
 conversion step in order and writes eight data directories below --output:
 
-    body-data  clinch-data  effects-data  firstperson-data  npc-data  slide-data
+    body-data  clinch-data  creature-data  effects-data  firstperson-data  kick-data  npc-data  slide-data
 
 Nothing in either game folder is modified. Inputs are the game files plus the
 calibration JSON files next to this script; no earlier import is needed.
@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -29,9 +30,9 @@ ANIMATION = ROOT / 'scripts/animation'
 CREATURES = ROOT / 'scripts/creatures'
 EFFECTS = ROOT / 'scripts/effects'
 CALIBRATION = HERE / 'calibration'
-RECIPE_VERSION = 4  # Misc::DarkMessiahData::sRecipe in the engine must match.
+RECIPE_VERSION = 51  # Misc::DarkMessiahData::sRecipe in the engine must match.
 # Conversion steps per import, for progress reporting.
-TOTAL_STEPS = 36
+TOTAL_STEPS = 50
 KEYFRAMES = ('.kf', '.yaml')
 # Steps run side by side, one core each; the matrices involved are 4x4.
 ENVIRONMENT = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
@@ -43,6 +44,7 @@ from dm_sources import source_root  # noqa: E402
 
 MORROWIND_MESHES = (
     'meshes/xbase_anim.nif', 'meshes/xbase_anim.kf',
+    'meshes/xbase_animkna.nif', 'meshes/xbase_animkna.kf',
     'meshes/xbase_anim.1st.nif', 'meshes/xbase_anim.1st.kf',
     'meshes/a/shield_steel.nif',
     'meshes/b/b_n_dark elf_f_hands.1st.nif', 'meshes/b/b_n_dark elf_m_hands.1st.nif',
@@ -69,8 +71,9 @@ def find_bsa(path):
 
 
 class Importer:
-    def __init__(self, vpks, bsa, output, work):
+    def __init__(self, vpks, bsa, output, work, language='english'):
         self.vpks, self.bsa, self.output, self.work = vpks, bsa, output, work
+        self.language = language
         self.cache = work / 'source-cache'
         self.meshes = work / 'morrowind/meshes'
         self.stages = work / 'stages'
@@ -174,18 +177,25 @@ class Importer:
                               ('Blood decals', 'import_dark_messiah_decals.py'),
                               ('Cut surfaces', 'import_dark_messiah_caps.py'),
                               ('Footstep sounds', 'import_dark_messiah_footsteps.py')):
-            self.run(label, EFFECTS / script, '--vpk-root', self.vpks, '--output', out)
+            arguments = ['--vpk-root', self.vpks, '--output', out]
+            if script in ('import_dark_messiah_effects.py', 'import_dark_messiah_footsteps.py'):
+                arguments += ['--language', self.language]
+            self.run(label, EFFECTS / script, *arguments)
 
     def body(self):
         self.run('Player body', ANIMATION / 'import_body_awareness.py',
                  '--vpk-root', self.vpks, '--work-dir', self.cache,
                  '--skeleton', self.meshes / 'xbase_anim.nif', '--output', self.stage('body'))
+        self.run('Beast player locomotion', ANIMATION / 'beast_body.py',
+                 '--skeleton', self.meshes / 'xbase_animkna.nif',
+                 '--animation', self.meshes / 'xbase_animkna.kf', '--output', self.stage('body'))
 
     def npc(self):
         self.run('NPC combat', ANIMATION / 'import_npc.py',
                  '--vpk-root', self.vpks, '--work-dir', self.cache,
                  '--skeleton', self.meshes / 'xbase_anim.nif',
-                 '--grip-animation', self.meshes / 'xbase_anim.kf', '--output', self.stage('npc'))
+                 '--grip-animation', self.meshes / 'xbase_anim.kf',
+                 '--native-guard-animation', self.meshes / 'xbase_anim.kf', '--output', self.stage('npc'))
 
     def sword_arms(self):
         """Sword and shield sets in their base layout."""
@@ -484,7 +494,8 @@ class Importer:
             target = self.output / name
             if target.exists():
                 shutil.rmtree(target)
-            shutil.copytree(source, target)
+            # camera-segments only feeds the camera step.
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns('camera-segments'))
         files = sorted(path for name in OUTPUTS for path in (self.output / name).rglob('*') if path.is_file())
         marker.write_text(json.dumps(dict(recipe=RECIPE_VERSION, files=len(files)), indent=1) + '\n')
         return len(files)
@@ -518,6 +529,38 @@ class Importer:
                 frames = pool.submit(lambda: (npc.result(), slide.result(), self.slide_and_clinch_frames()))
                 arms = self.finish(dagger, staff, sword, chain)
                 frames.result(); effects.result(); creatures.result(); kick.result()
+                self.run('Ground finisher', ANIMATION / 'import_ground_finisher.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms, '--calibration', CALIBRATION)
+                self.run('Dual-dagger backstab', ANIMATION / 'import_backstab.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms, '--calibration', CALIBRATION)
+                self.run('Object grab and throw', ANIMATION / 'import_object_grab.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms, '--calibration', CALIBRATION)
+                # The finished arm groups name their DM clips; the head camera follows them.
+                self.run('Camera motion', ANIMATION / 'import_camera_head.py', '--vpk-root', self.vpks,
+                         '--work-dir', self.cache, '--arms', arms, '--camera-contract', self.contract,
+                         '--output', self.stage('clinch'))
+                # The bow keeps its own Dark Messiah clips; no head camera motion of its own.
+                self.run('Bow', ANIMATION / 'import_bow.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms, '--calibration', CALIBRATION)
+                self.run('Thrown weapons', ANIMATION / 'import_thrown.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms)
+                self.run('Two-handed player viewmodels', ANIMATION / 'import_two_hand_viewmodel.py',
+                         '--arms', arms, '--clinch', self.stage('clinch'),
+                         '--native-skeleton', self.meshes / 'xbase_anim.1st.nif',
+                         '--native-animation', self.meshes / 'xbase_anim.1st.kf')
+                # The spear set is built from the staff's supported jab.
+                self.run('Staff thrust support', ANIMATION / 'staff_thrust_support.py', '--arms', arms,
+                         '--native-skeleton', self.meshes / 'xbase_anim.1st.nif',
+                         '--native-animation', self.meshes / 'xbase_anim.1st.kf')
+                self.run('Spear thrusts', ANIMATION / 'spear_dm.py', '--arms', arms,
+                         '--body', self.stage('body-jump'))
+                self.run('Sword cleaning', ANIMATION / 'import_sword_wipe.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms, '--calibration', CALIBRATION)
+                self.run('Shield strap seating', ANIMATION / 'seat_shield_straps.py', '--arms', arms)
+                self.run('Swimming arms', ANIMATION / 'import_swim.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms)
+                self.run('Unarmed hands and locomotion', ANIMATION / 'import_unarmed.py', *self.source,
+                         '--camera-contract', self.contract, '--arms', arms)
                 self.run('Footstep keys', ANIMATION / 'add_footstep_keys.py', self.stage('npc'))
             except BaseException:
                 # One failed or cancelled step stops the others instead of waiting for them.
@@ -552,9 +595,11 @@ def main():
     parser = argparse.ArgumentParser(prog='dm-import', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--dark-messiah', type=Path, required=True,
-                        help='Dark Messiah folder with VPK/GCF archives, or an extracted mm folder')
+                        help='Dark Messiah folder with VPK/GCF archives, an extracted mm folder, or their parent folder')
     parser.add_argument('--morrowind', type=Path, required=True,
                         help='Morrowind folder or its Data Files folder (the one holding Morrowind.bsa)')
+    parser.add_argument('--language', default='english',
+                        help='Dark Messiah sound language, such as english or russian (default: english)')
     parser.add_argument('--output', type=Path, required=True, help='Folder that receives the eight data directories')
     parser.add_argument('--work', type=Path, help='Scratch folder (default: <output>/.dm-import-work)')
     parser.add_argument('--timings', action='store_true', help='Print when each step started and ended')
@@ -568,6 +613,9 @@ def main():
         print(RECIPE_VERSION)
         return 0
     arguments = parser.parse_args()
+    arguments.language = arguments.language.lower()
+    if not re.fullmatch('[a-z]+', arguments.language):
+        parser.error('--language must contain only the letters a-z')
     output = arguments.output.resolve()
     work = (arguments.work or output / '.dm-import-work').resolve()
     try:
@@ -576,7 +624,7 @@ def main():
         if work.exists():
             shutil.rmtree(work)
         shutil.rmtree(output / KEPT_LOGS, ignore_errors=True)
-        importer = Importer(vpks, bsa, output, work)
+        importer = Importer(vpks, bsa, output, work, language=arguments.language)
         importer.progress = arguments.progress
         if arguments.cancel_on_stdin_close:
             def watch():
