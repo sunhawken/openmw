@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -611,21 +612,28 @@ namespace SceneUtil
             Log(Debug::Debug) << "RigGeometry culled before its skeleton was linked by the "
                                  "UpdateVisitor; recovered from the parent skeleton.";
         }
+        registerContactRole();
 
-        unsigned int traversalNumber = nv->getTraversalNumber();
+        osg::Geometry* skinned = skinIfNeeded(nv->getTraversalNumber(), nv);
+        if (!skinned)
+            return;
+        osg::Geometry& geom = *skinned;
+        nv->pushOntoNodePath(&geom);
+        nv->apply(geom);
+        nv->popFromNodePath();
+        if (mSurfaceDecals)
+            mSurfaceDecals->cull(geom, *static_cast<osgUtil::CullVisitor*>(nv));
+    }
+
+    osg::Geometry* RigGeometry::skinIfNeeded(unsigned int traversalNumber, osg::NodeVisitor* nv)
+    {
+        if (!mSkeleton || !mData || !mSourceGeometry)
+            return nullptr;
         // Reuse the last result when already skinned this frame, or when the bones have not moved since: the
         // skeleton is inactive, or its update was skipped this frame (off screen or distant animation LOD).
         if (mLastFrameNumber == traversalNumber
             || (mLastFrameNumber != 0 && (!mSkeleton->getActive() || mSkeleton->isPoseFrozen(traversalNumber))))
-        {
-            osg::Geometry& geom = *mGeometry[mCurrentBuffer];
-            nv->pushOntoNodePath(&geom);
-            nv->apply(geom);
-            nv->popFromNodePath();
-            if (mSurfaceDecals)
-                mSurfaceDecals->cull(geom, *static_cast<osgUtil::CullVisitor*>(nv));
-            return;
-        }
+            return mGeometry[mCurrentBuffer].get();
         if (mLastFrameNumber != 0)
             mCurrentBuffer ^= 1u;
         mLastFrameNumber = traversalNumber;
@@ -635,7 +643,7 @@ namespace SceneUtil
 
 //## VR_PATCH BEGIN
         // Tracking in VR updates bone matrices out of order, and forces bounds to be recalculated during cull.
-        if (mSkeleton->isTracked())
+        if (mSkeleton->isTracked() && nv)
             updateBounds(nv);
 
 //## VR_PATCH END
@@ -731,8 +739,10 @@ namespace SceneUtil
             }
         }
 
-        if (Settings::game().mSelfContactDeform)
-            applySelfContact(*positionDst, transform);
+        mLastTransform = transform;
+
+        if (mContactRole == 1 && (Settings::game().mSelfContactDeform || Settings::game().mSelfContactDebug))
+            applySelfContact(geom, traversalNumber);
 
         positionDst->dirty();
         if (normalDst)
@@ -741,41 +751,81 @@ namespace SceneUtil
             tangentDst->dirty();
 
         geom.osg::Drawable::dirtyGLObjects();
-
-        nv->pushOntoNodePath(&geom);
-        nv->apply(geom);
-        nv->popFromNodePath();
-        if (mSurfaceDecals)
-            mSurfaceDecals->cull(geom, *static_cast<osgUtil::CullVisitor*>(nv));
+        return &geom;
     }
 
-    // Self contact ("pillow"). After skinning, push this mesh's vertices out of soft capsules around the actor's
-    // own arms: upper arm (its shoulder third left out, it starts inside the torso), forearm, and hand + fingers.
-    // Push magnitude for a vertex at distance d from a capsule axis of radius R, softness s (C1, Huber-like):
-    //   d >= R + s : 0;   R - s < d < R + s : (R + s - d)^2 / 4s;   d <= R - s : R - d
-    // so the surface eases in around the limb (a cushioned dent, not a hard cut) and is capped at "max push".
-    // Influence groups weighted to an arm (clavicle .. fingers of one side, share > 0.15) are never pushed by that
-    // side's capsules, so an arm never pushes its own skin.
-    void RigGeometry::applySelfContact(osg::Vec3Array& positions, const osg::Matrixf& transform)
+    // ---------------------------------------------------------------------------------------------------------
+    // Self contact ("pillow") on the REAL arm geometry.
+    //
+    // Colliders: this actor's own skinned arm parts (shape names "Tri Left/Right Upper Arm|Forearm|Wrist|Hand ...").
+    // Receivers: shapes whose name contains "pillow" (or every other skinned shape with "self contact all meshes").
+    // Each frame, for a receiver:
+    //  1. every collider is skinned for this frame (on demand, so there is no one-frame lag) and its vertices and
+    //     normals are brought into the receiver's output space through skeleton space;
+    //  2. the collider triangles go into a uniform hash grid; each receiver vertex near them finds the closest point
+    //     on the real arm surface, and the interpolated collider normal there says inside (< 0) or outside;
+    //  3. signed distance sd -> push along that normal, C1 and Huber-like around the target sd = margin:
+    //       sd >= m + s : 0;   m - s < sd < m + s : (m + s - sd)^2 / 4s;   sd <= m - s : m - sd
+    //     so skin inside the arm ends up on its surface and skin just outside eases away (soft contact rim);
+    //  4. pillow spread: the push dilates over the receiver mesh (welded across UV seams) ring by ring with a
+    //     falloff, never below a vertex's own direct push, so the flesh around a contact rounds into it;
+    //  5. normals of moved vertices follow the change of the local surface, so the dent shows in the shading.
+    // Skin that is itself weighted to an arm (share > 0.15) is never pushed by that arm.
+    // ---------------------------------------------------------------------------------------------------------
+    void RigGeometry::registerContactRole()
     {
-        const auto& cfg = Settings::game();
-        if (mContactEligible < 0)
+        if (mContactRole < 0)
         {
-            const std::string lower = Misc::StringUtils::lowerCase(getName());
-            mContactEligible = lower.find("pillow") != std::string::npos ? 1 : 0;
+            const std::string n = Misc::StringUtils::lowerCase(getName());
+            const bool left = n.rfind("tri left", 0) == 0, right = n.rfind("tri right", 0) == 0;
+            const bool arm = n.find("upper arm") != std::string::npos || n.find("forearm") != std::string::npos
+                || n.find("wrist") != std::string::npos || n.find(" hand") != std::string::npos;
+            if ((left || right) && arm)
+            {
+                mContactRole = 2;
+                mContactSide = left ? 0 : 1;
+            }
+            else if (n.find("pillow") != std::string::npos || Settings::game().mSelfContactAllMeshes)
+                mContactRole = 1;
+            else
+                mContactRole = 0;
         }
-        if (!mContactEligible && !cfg.mSelfContactAllMeshes)
-            return;
-
-        if (mContactSkeleton != mSkeleton)
+        if (mContactRole >= 1 && mSkeleton && mContactRegisteredOn != mSkeleton)
         {
-            static const std::array<const char*, 8> names = { "Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand",
-                "Bip01 L Finger2", "Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand", "Bip01 R Finger2" };
-            for (std::size_t i = 0; i < names.size(); ++i)
-                mContactBones[i] = mSkeleton->getBone(names[i]);
-            mContactSkeleton = mSkeleton;
+            if (mContactRole == 2)
+                mSkeleton->addContactCollider(this);
+            else
+                mSkeleton->addContactReceiver(this);
+            mContactRegisteredOn = mSkeleton;
         }
+    }
 
+    const std::vector<unsigned int>& RigGeometry::contactTriangles()
+    {
+        if (!mContactTrisBuilt && mSourceGeometry)
+        {
+            struct Collect
+            {
+                std::vector<unsigned int>* out = nullptr;
+                void operator()(unsigned i1, unsigned i2, unsigned i3)
+                {
+                    if (i1 == i2 || i2 == i3 || i1 == i3)
+                        return;
+                    out->push_back(i1);
+                    out->push_back(i2);
+                    out->push_back(i3);
+                }
+            };
+            osg::TriangleIndexFunctor<Collect> collect;
+            collect.out = &mContactTris;
+            mSourceGeometry->accept(collect);
+            mContactTrisBuilt = true;
+        }
+        return mContactTris;
+    }
+
+    const std::vector<std::uint8_t>& RigGeometry::contactVertexMask()
+    {
         if (mContactMaskData != mData.get())
         {
             mContactMask.assign(mData->mInfluences.size(), 0);
@@ -796,113 +846,868 @@ namespace SceneUtil
             {
                 float share[2] = { 0.f, 0.f };
                 for (const auto& [index, weight] : mData->mInfluences[g].first)
-                {
-                    if (index >= mData->mBones.size())
-                        continue;
-                    const int side = armSide(mData->mBones[index].mName);
-                    if (side >= 0)
-                        share[side] += weight;
-                }
+                    if (index < mData->mBones.size())
+                        if (const int side = armSide(mData->mBones[index].mName); side >= 0)
+                            share[side] += weight;
                 mContactMask[g] = (share[0] > 0.15f ? 1u : 0u) | (share[1] > 0.15f ? 2u : 0u);
             }
             mContactMaskData = mData.get();
+            const osg::Vec3Array* src = static_cast<const osg::Vec3Array*>(mSourceGeometry->getVertexArray());
+            mContactVertexMask.assign(src ? src->size() : 0, 3u); // unskinned vertices: never pushed
+            for (std::size_t g = 0; g < mData->mInfluences.size(); ++g)
+                for (unsigned short v : mData->mInfluences[g].second)
+                    if (v < mContactVertexMask.size())
+                        mContactVertexMask[v] = mContactMask[g];
         }
+        return mContactVertexMask;
+    }
 
-        struct Capsule
+    namespace
+    {
+        // Ericson, Real-Time Collision Detection 5.1.5: closest point on triangle abc to p, with barycentrics.
+        osg::Vec3f closestOnTriangle(const osg::Vec3f& p, const osg::Vec3f& a, const osg::Vec3f& b,
+            const osg::Vec3f& c, float& u, float& v, float& w)
         {
-            osg::Vec3f a, b;
-            float r;
-            int side;
-        };
-        std::array<Capsule, 6> caps;
-        std::size_t numCaps = 0;
-        const float soft = cfg.mSelfContactSoftness;
-        const float maxPush = cfg.mSelfContactMaxPush;
-        const auto pos = [&](std::size_t i) -> osg::Vec3f {
-            return transform.preMult(osg::Vec3f(mContactBones[i]->mMatrixInSkeletonSpace.getTrans()));
-        };
-        for (int side = 0; side < 2; ++side)
-        {
-            const std::size_t o = side * 4;
-            if (!mContactBones[o] || !mContactBones[o + 1] || !mContactBones[o + 2])
-                continue;
-            const osg::Vec3f upper = pos(o), fore = pos(o + 1), hand = pos(o + 2);
-            const osg::Vec3f handDir = mContactBones[o + 3] ? (pos(o + 3) - hand) * 1.6f : (hand - fore) * 0.4f;
-            const float ru = cfg.mSelfContactUpperArmRadius, rf = cfg.mSelfContactForearmRadius,
-                        rh = cfg.mSelfContactHandRadius;
-            if (ru > 0.f)
-                caps[numCaps++] = { upper + (fore - upper) * 0.35f, fore, ru, side };
-            if (rf > 0.f)
-                caps[numCaps++] = { fore, hand, rf, side };
-            if (rh > 0.f)
-                caps[numCaps++] = { hand, hand + handDir, rh, side };
-        }
-        if (numCaps == 0)
-            return;
-
-        osg::BoundingBoxf reach;
-        for (std::size_t c = 0; c < numCaps; ++c)
-        {
-            const float e = caps[c].r + soft;
-            reach.expandBy(caps[c].a - osg::Vec3f(e, e, e));
-            reach.expandBy(caps[c].a + osg::Vec3f(e, e, e));
-            reach.expandBy(caps[c].b - osg::Vec3f(e, e, e));
-            reach.expandBy(caps[c].b + osg::Vec3f(e, e, e));
-        }
-
-        std::size_t pushed = 0;
-        float worst = 0.f;
-        const auto timeStart = std::chrono::steady_clock::now();
-        for (std::size_t g = 0; g < mData->mInfluences.size(); ++g)
-        {
-            const std::uint8_t mask = mContactMask[g];
-            if (mask == 3u)
-                continue;
-            for (unsigned short vertex : mData->mInfluences[g].second)
+            const osg::Vec3f ab = b - a, ac = c - a, ap = p - a;
+            const float d1 = ab * ap, d2 = ac * ap;
+            if (d1 <= 0.f && d2 <= 0.f) { u = 1; v = 0; w = 0; return a; }
+            const osg::Vec3f bp = p - b;
+            const float d3 = ab * bp, d4 = ac * bp;
+            if (d3 >= 0.f && d4 <= d3) { u = 0; v = 1; w = 0; return b; }
+            const float vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f)
             {
-                if (vertex >= positions.size())
+                const float t = d1 / (d1 - d3);
+                u = 1 - t; v = t; w = 0;
+                return a + ab * t;
+            }
+            const osg::Vec3f cp = p - c;
+            const float d5 = ab * cp, d6 = ac * cp;
+            if (d6 >= 0.f && d5 <= d6) { u = 0; v = 0; w = 1; return c; }
+            const float vb = d5 * d2 - d1 * d6;
+            if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f)
+            {
+                const float t = d2 / (d2 - d6);
+                u = 1 - t; v = 0; w = t;
+                return a + ac * t;
+            }
+            const float va = d3 * d6 - d5 * d4;
+            if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f)
+            {
+                const float t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                u = 0; v = 1 - t; w = t;
+                return b + (c - b) * t;
+            }
+            const float denom = 1.f / (va + vb + vc);
+            v = vb * denom; w = vc * denom; u = 1.f - v - w;
+            return a + ab * v + ac * w;
+        }
+
+    }
+
+    namespace
+    {
+        // CPU time of this thread in microseconds (wall clock where no thread clock is available); debug only
+        double contactCpuMicros()
+        {
+#if defined(__linux__)
+            timespec ts;
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+            return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+#else
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+        }
+    }
+
+    struct ContactFrameCache
+    {
+        unsigned int frame{ ~0u };
+        int colliders{ 0 };
+        double buildUs{ 0.0 };
+        std::vector<osg::Vec3f> v, n;
+        std::vector<unsigned int> tri;
+        std::vector<std::uint8_t> side;
+        std::vector<osg::Vec4f> sphere; // per triangle: centre, radius
+        osg::BoundingBoxf box;
+        float cell{ 3.f };
+        osg::Vec3f origin;
+        int dim[3]{ 0, 0, 0 };
+        std::vector<unsigned int> start, items; // CSR: cell -> triangle ids
+        // the receivers' welded union surface (rebuilt when the set of receivers changes)
+        unsigned int solveFrame{ ~0u };
+        bool solving{ false };
+        std::vector<const RigGeometry*> unionRigs;
+        std::vector<std::size_t> unionBase; // first union vertex of each rig
+        std::vector<unsigned int> weldOf; // union vertex -> weld id
+        std::vector<std::uint16_t> rigOf; // union vertex -> receiver index
+        std::vector<std::vector<unsigned int>> weldNb, weldVerts, weldTris; // weld id -> ...
+        std::vector<unsigned int> unionTris; // union vertex ids
+        std::vector<std::uint8_t> weldMask; // arm-side mask per weld id
+        std::vector<unsigned int> weldRep; // one union vertex per weld id
+        std::vector<std::uint8_t> weldBoundary; // on an open edge of the union (seam to an untagged part): held at 0
+        int cellOf(float f, int axis) const
+        {
+            const int c = static_cast<int>(std::floor((f - origin[axis]) / cell));
+            return std::clamp(c, 0, dim[axis] - 1);
+        }
+        std::size_t index(int x, int y, int z) const
+        {
+            return (static_cast<std::size_t>(z) * dim[1] + y) * dim[0] + x;
+        }
+    };
+
+    const ContactFrameCache* RigGeometry::contactCacheFor(Skeleton& skel, unsigned int traversalNumber)
+    {
+        std::shared_ptr<ContactFrameCache>& slot = skel.contactCache();
+        if (!slot)
+            slot = std::make_shared<ContactFrameCache>();
+        ContactFrameCache& c = *slot;
+        if (c.frame == traversalNumber)
+            return &c;
+        c.frame = traversalNumber;
+        const double buildStart = contactCpuMicros();
+        c.v.clear(); c.n.clear(); c.tri.clear(); c.side.clear(); c.sphere.clear(); c.items.clear(); c.start.clear();
+        c.box.init();
+        c.colliders = 0;
+        const auto& cfg = Settings::game();
+        for (RigGeometry* r : skel.getContactColliders())
+        {
+            if (r->mSkeleton != &skel)
+                continue;
+            osg::Geometry* g = r->skinIfNeeded(traversalNumber, nullptr);
+            if (!g)
+                continue;
+            const osg::Vec3Array* pos = static_cast<const osg::Vec3Array*>(g->getVertexArray());
+            const osg::Vec3Array* nor = static_cast<const osg::Vec3Array*>(g->getNormalArray());
+            if (!pos || pos->empty())
+                continue;
+            ++c.colliders;
+            const osg::Matrixf toSkel = osg::Matrixf::inverse(r->mLastTransform);
+            const std::size_t base = c.v.size();
+            for (std::size_t i = 0; i < pos->size(); ++i)
+            {
+                c.v.push_back(toSkel.preMult((*pos)[i]));
+                osg::Vec3f nn = nor && i < nor->size() ? osg::Matrixf::transform3x3((*nor)[i], toSkel) : osg::Vec3f();
+                nn.normalize();
+                c.n.push_back(nn);
+                c.box.expandBy(c.v.back());
+            }
+            const std::vector<unsigned int>& tris = r->contactTriangles();
+            for (std::size_t t = 0; t + 2 < tris.size(); t += 3)
+            {
+                if (tris[t] >= pos->size() || tris[t + 1] >= pos->size() || tris[t + 2] >= pos->size())
                     continue;
-                osg::Vec3f& v = positions[vertex];
-                if (!reach.contains(v))
-                    continue;
-                osg::Vec3f push;
-                for (std::size_t c = 0; c < numCaps; ++c)
+                for (int k = 0; k < 3; ++k)
+                    c.tri.push_back(static_cast<unsigned int>(base + tris[t + k]));
+                c.side.push_back(static_cast<std::uint8_t>(r->mContactSide));
+            }
+        }
+        if (c.tri.empty())
+            return &c;
+        c.sphere.resize(c.tri.size() / 3);
+        for (std::size_t t = 0; t < c.sphere.size(); ++t)
+        {
+            const osg::Vec3f &a = c.v[c.tri[t * 3]], &b = c.v[c.tri[t * 3 + 1]], &cc = c.v[c.tri[t * 3 + 2]];
+            const osg::Vec3f ctr = (a + b + cc) / 3.f;
+            const float r = std::sqrt(std::max({ (a - ctr).length2(), (b - ctr).length2(), (cc - ctr).length2() }));
+            c.sphere[t] = osg::Vec4f(ctr, r);
+        }
+        const float e = cfg.mSelfContactMargin + cfg.mSelfContactSoftness + cfg.mSelfContactMaxDepth;
+        c.box.expandBy(c.box._min - osg::Vec3f(e, e, e));
+        c.box.expandBy(c.box._max + osg::Vec3f(e, e, e));
+        // triangle grid for the targeted deep-inside queries (each triangle in the cells its own box touches)
+        c.cell = 2.5f;
+        c.origin = c.box._min;
+        for (int k = 0; k < 3; ++k)
+            c.dim[k] = std::clamp(static_cast<int>(std::ceil((c.box._max[k] - c.box._min[k]) / c.cell)), 1, 256);
+        const std::size_t ncell = static_cast<std::size_t>(c.dim[0]) * c.dim[1] * c.dim[2];
+        const std::size_t ntri = c.tri.size() / 3;
+        std::vector<unsigned int> count(ncell + 1, 0);
+        const auto forCells = [&](std::size_t t, auto&& fn) {
+            osg::BoundingBoxf tb;
+            for (int k = 0; k < 3; ++k)
+                tb.expandBy(c.v[c.tri[t * 3 + k]]);
+            for (int z = c.cellOf(tb.zMin(), 2); z <= c.cellOf(tb.zMax(), 2); ++z)
+                for (int y = c.cellOf(tb.yMin(), 1); y <= c.cellOf(tb.yMax(), 1); ++y)
+                    for (int x = c.cellOf(tb.xMin(), 0); x <= c.cellOf(tb.xMax(), 0); ++x)
+                        fn(c.index(x, y, z));
+        };
+        for (std::size_t t = 0; t < ntri; ++t)
+            forCells(t, [&](std::size_t ci) { ++count[ci + 1]; });
+        for (std::size_t i = 0; i < ncell; ++i)
+            count[i + 1] += count[i];
+        c.start = count;
+        c.items.resize(count[ncell]);
+        std::vector<unsigned int> fill(count.begin(), count.end() - 1);
+        for (std::size_t t = 0; t < ntri; ++t)
+            forCells(t, [&](std::size_t ci) { c.items[fill[ci]++] = static_cast<unsigned int>(t); });
+        c.buildUs = contactCpuMicros() - buildStart;
+        return &c;
+    }
+
+    namespace
+    {
+        // true when triangle t (bounding sphere) cannot come closer to p than sqrt(best2)
+        inline bool sphereFar(const osg::Vec4f& sph, const osg::Vec3f& p, float best2)
+        {
+            const osg::Vec3f d = p - osg::Vec3f(sph.x(), sph.y(), sph.z());
+            const float dl = d.length() - sph.w();
+            return dl > 0.f && dl * dl >= best2;
+        }
+    }
+
+    // Self contact solve, once per skeleton and frame, over the welded union of all its pillow receivers.
+    // 1. every receiver is skinned for this frame (the first one culled drives the solve);
+    // 2. contact: each union vertex near an arm finds the closest arm surface that FACES it (arm normal . body
+    //    normal < -facing; the far side of a finger never counts), signed distance sd -> required push t along the
+    //    bisector of the body's inward normal and the arm normal (Huber-like soft band around sd = margin);
+    //    phase A = contact band around every arm triangle, phase B = flood inwards for skin deeper than the band,
+    //    then up to two re-measure / correct passes;
+    // 3. pillow: a membrane solve over "spread" rings around the contacts: contact vertices must keep their push
+    //    along their direction, the ring beyond is held at zero, everything between relaxes (Jacobi) into a smooth
+    //    rounded dent - no seams between parts (they are welded), no steps, no spikes;
+    // 4. each receiver gets its share; normals follow the change of the welded surface.
+    void RigGeometry::applySelfContact(osg::Geometry& /*geom*/, unsigned int traversalNumber)
+    {
+        const auto& cfg = Settings::game();
+        Skeleton& skel = *mSkeleton;
+        const ContactFrameCache* cache = contactCacheFor(skel, traversalNumber);
+        ContactFrameCache& U = *skel.contactCache();
+        if (U.solving || U.solveFrame == traversalNumber)
+            return;
+        U.solveFrame = traversalNumber;
+        if (!cache || cache->tri.empty())
+            return;
+        U.solving = true;
+        const bool debug = cfg.mSelfContactDebug;
+        const bool apply = cfg.mSelfContactDeform; // debug without deform: measure only
+        const auto now = [debug]() { return debug ? contactCpuMicros() : 0.0; };
+        const double timeStart = now();
+
+        // 1. receivers, skinned for this frame
+        std::vector<RigGeometry*> rigs;
+        std::vector<osg::Geometry*> geoms;
+        for (RigGeometry* r : skel.getContactReceivers())
+        {
+            if (r->mSkeleton != &skel || !r->mData || !r->mSourceGeometry)
+                continue;
+            osg::Geometry* g = r == this ? mGeometry[mCurrentBuffer].get() : r->skinIfNeeded(traversalNumber, nullptr);
+            if (!g || r->mLastFrameNumber != traversalNumber)
+                continue; // not re-skinned this frame (frozen): its buffer already holds a solved result
+            rigs.push_back(r);
+            geoms.push_back(g);
+        }
+        // union topology (welded by bind position) when the receiver set changed
+        bool same = U.unionRigs.size() == rigs.size();
+        for (std::size_t i = 0; same && i < rigs.size(); ++i)
+            same = U.unionRigs[i] == rigs[i];
+        if (!same)
+        {
+            U.unionRigs.assign(rigs.begin(), rigs.end());
+            U.unionBase.assign(rigs.size() + 1, 0);
+            for (std::size_t i = 0; i < rigs.size(); ++i)
+            {
+                const osg::Vec3Array* src = static_cast<const osg::Vec3Array*>(rigs[i]->mSourceGeometry->getVertexArray());
+                U.unionBase[i + 1] = U.unionBase[i] + (src ? src->size() : 0);
+            }
+            const std::size_t nv = U.unionBase.back();
+            U.weldOf.assign(nv, 0);
+            U.rigOf.assign(nv, 0);
+            std::unordered_map<std::uint64_t, unsigned int> byPos;
+            const auto key = [](const osg::Vec3f& p) {
+                const auto q = [](float f) {
+                    return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::lround(f * 1000.f)) & 0x1fffff);
+                };
+                return (q(p.x()) << 42) | (q(p.y()) << 21) | q(p.z());
+            };
+            std::vector<std::uint8_t> maskOfVertex(nv, 3u);
+            for (std::size_t i = 0; i < rigs.size(); ++i)
+            {
+                const osg::Vec3Array* src = static_cast<const osg::Vec3Array*>(rigs[i]->mSourceGeometry->getVertexArray());
+                const std::vector<std::uint8_t>& vm = rigs[i]->contactVertexMask();
+                for (std::size_t v = 0; src && v < src->size(); ++v)
                 {
-                    const Capsule& cap = caps[c];
-                    if (mask & (1u << cap.side))
-                        continue;
-                    const osg::Vec3f ab = cap.b - cap.a;
-                    const float len2 = ab.length2();
-                    const float t = len2 > 0.f ? std::clamp(((v - cap.a) * ab) / len2, 0.f, 1.f) : 0.f;
-                    const osg::Vec3f closest = cap.a + ab * t;
-                    osg::Vec3f away = v - closest;
-                    const float d = away.length();
-                    if (d >= cap.r + soft || d < 1e-4f)
-                        continue;
-                    float m = d <= cap.r - soft ? cap.r - d : (cap.r + soft - d) * (cap.r + soft - d) / (4.f * soft);
-                    m = std::min(m, maxPush);
-                    push += away * (m / d);
+                    const std::size_t u = U.unionBase[i] + v;
+                    U.rigOf[u] = static_cast<std::uint16_t>(i);
+                    auto [it, inserted] = byPos.emplace(key((*src)[v]), static_cast<unsigned int>(byPos.size()));
+                    U.weldOf[u] = it->second;
+                    maskOfVertex[u] = v < vm.size() ? vm[v] : 3u;
                 }
-                const float pl = push.length();
-                if (pl > maxPush)
-                    push *= maxPush / pl;
-                v += push;
-                if (pl > 0.f)
+            }
+            const std::size_t nw = byPos.size();
+            U.weldNb.assign(nw, {});
+            U.weldVerts.assign(nw, {});
+            U.weldTris.assign(nw, {});
+            U.weldMask.assign(nw, 0);
+            for (std::size_t u = 0; u < nv; ++u)
+            {
+                U.weldVerts[U.weldOf[u]].push_back(static_cast<unsigned int>(u));
+                U.weldMask[U.weldOf[u]] |= maskOfVertex[u];
+            }
+            U.weldRep.assign(nw, 0);
+            for (std::size_t w = 0; w < nw; ++w)
+                if (!U.weldVerts[w].empty())
+                    U.weldRep[w] = U.weldVerts[w].front();
+            U.unionTris.clear();
+            for (std::size_t i = 0; i < rigs.size(); ++i)
+            {
+                const std::vector<unsigned int>& tris = rigs[i]->contactTriangles();
+                const std::size_t n = U.unionBase[i + 1] - U.unionBase[i];
+                for (std::size_t t = 0; t + 2 < tris.size(); t += 3)
                 {
-                    ++pushed;
-                    worst = std::max(worst, std::min(pl, maxPush));
+                    if (tris[t] >= n || tris[t + 1] >= n || tris[t + 2] >= n)
+                        continue;
+                    for (int k = 0; k < 3; ++k)
+                        U.unionTris.push_back(static_cast<unsigned int>(U.unionBase[i] + tris[t + k]));
+                }
+            }
+            {
+                std::unordered_map<std::uint64_t, int> edgeUse;
+                for (std::size_t t = 0; t < U.unionTris.size() / 3; ++t)
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        unsigned int a = U.weldOf[U.unionTris[t * 3 + k]], b = U.weldOf[U.unionTris[t * 3 + (k + 1) % 3]];
+                        if (a > b)
+                            std::swap(a, b);
+                        ++edgeUse[(static_cast<std::uint64_t>(a) << 32) | b];
+                    }
+                U.weldBoundary.assign(nw, 0);
+                for (const auto& [e, n] : edgeUse)
+                    if (n == 1)
+                    {
+                        U.weldBoundary[static_cast<unsigned int>(e >> 32)] = 1;
+                        U.weldBoundary[static_cast<unsigned int>(e & 0xffffffffu)] = 1;
+                    }
+            }
+            for (std::size_t t = 0; t < U.unionTris.size() / 3; ++t)
+            {
+                unsigned int w[3];
+                for (int k = 0; k < 3; ++k)
+                    w[k] = U.weldOf[U.unionTris[t * 3 + k]];
+                for (int k = 0; k < 3; ++k)
+                {
+                    U.weldTris[w[k]].push_back(static_cast<unsigned int>(t));
+                    for (int j = 0; j < 3; ++j)
+                        if (j != k && std::find(U.weldNb[w[k]].begin(), U.weldNb[w[k]].end(), w[j]) == U.weldNb[w[k]].end())
+                            U.weldNb[w[k]].push_back(w[j]);
                 }
             }
         }
-        if (cfg.mSelfContactDebug)
+        const std::size_t nw = U.weldVerts.size();
+        if (nw == 0)
         {
-            static std::unordered_map<const RigGeometry*, unsigned int> lastLog;
-            unsigned int& n = lastLog[this];
-            if (++n % 120 == 1)
-                Log(Debug::Warning) << "Self contact: " << getName() << " pushed " << pushed << " vertices, max "
-                                    << worst << " units, "
-                                    << std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - timeStart).count()
-                                    << " us";
+            U.solving = false;
+            return;
+        }
+        std::vector<osg::Matrixf> toSkel(rigs.size()), toOut(rigs.size());
+        std::vector<osg::Vec3Array*> pos(rigs.size()), nor(rigs.size());
+        for (std::size_t i = 0; i < rigs.size(); ++i)
+        {
+            toOut[i] = rigs[i]->mLastTransform;
+            toSkel[i] = osg::Matrixf::inverse(toOut[i]);
+            pos[i] = static_cast<osg::Vec3Array*>(geoms[i]->getVertexArray());
+            nor[i] = static_cast<osg::Vec3Array*>(geoms[i]->getNormalArray());
+        }
+        const auto local = [&](unsigned int u) { return u - static_cast<unsigned int>(U.unionBase[U.rigOf[u]]); };
+        const auto skelPos = [&](unsigned int u) {
+            const std::uint16_t r = U.rigOf[u];
+            return toSkel[r].preMult((*pos[r])[local(u)]);
+        };
+
+        const float soft = cfg.mSelfContactSoftness, margin = cfg.mSelfContactMargin, maxPush = cfg.mSelfContactMaxPush;
+        const float maxDepth = cfg.mSelfContactMaxDepth, facing = cfg.mSelfContactFacing;
+        const float reach = margin + soft;
+
+        // signed distance of p to the nearest arm surface facing normal nb within radius (shell search)
+        // hint: a triangle found earlier for this vertex (or -1); its distance bounds the search (in/out)
+        const auto facingSd = [&](const osg::Vec3f& p, const osg::Vec3f& nb, std::uint8_t mask, float radius, float& sd,
+                                  osg::Vec3f& naOut, int& hint) -> bool {
+            float best = radius * radius;
+            bool found = false;
+            const auto tryTri = [&](unsigned int t) {
+                const unsigned int ia = cache->tri[t * 3], ib = cache->tri[t * 3 + 1], ic = cache->tri[t * 3 + 2];
+                float u, v, ww;
+                const osg::Vec3f q = closestOnTriangle(p, cache->v[ia], cache->v[ib], cache->v[ic], u, v, ww);
+                const float d2 = (p - q).length2();
+                if (d2 >= best)
+                    return;
+                osg::Vec3f na = cache->n[ia] * u + cache->n[ib] * v + cache->n[ic] * ww;
+                if (!(na.length2() > 1e-8f))
+                    return;
+                na.normalize();
+                if (!(na * nb < -facing))
+                    return;
+                best = d2;
+                sd = (p - q) * na;
+                naOut = na;
+                hint = static_cast<int>(t);
+                found = true;
+            };
+            if (hint >= 0 && !(mask & (1u << cache->side[hint])))
+                tryTri(static_cast<unsigned int>(hint));
+            const int reachCells = static_cast<int>(std::ceil(std::sqrt(best) / cache->cell));
+            const int gx = cache->cellOf(p.x(), 0), gy = cache->cellOf(p.y(), 1), gz = cache->cellOf(p.z(), 2);
+            for (int r = 0; r <= reachCells; ++r)
+            {
+                for (int z = gz - r; z <= gz + r; ++z)
+                    for (int y = gy - r; y <= gy + r; ++y)
+                        for (int x = gx - r; x <= gx + r; ++x)
+                        {
+                            if (std::max({ std::abs(x - gx), std::abs(y - gy), std::abs(z - gz) }) != r)
+                                continue;
+                            if (x < 0 || y < 0 || z < 0 || x >= cache->dim[0] || y >= cache->dim[1] || z >= cache->dim[2])
+                                continue;
+                            const std::size_t ci = cache->index(x, y, z);
+                            for (unsigned int k = cache->start[ci]; k < cache->start[ci + 1]; ++k)
+                            {
+                                const unsigned int t = cache->items[k];
+                                if (mask & (1u << cache->side[t]))
+                                    continue;
+                                if (sphereFar(cache->sphere[t], p, best))
+                                    continue;
+                                tryTri(t);
+                            }
+                        }
+                if (found && std::sqrt(best) <= r * cache->cell)
+                    break;
+            }
+            return found;
+        };
+
+        // 2. candidates (weld ids) inside the colliders' reach box, skeleton space
+        struct Cand
+        {
+            unsigned int weld;
+            std::uint8_t mask;
+            osg::Vec3f p, nb;
+            float best;
+            osg::Vec3f q, n;
+            int tri;
+        };
+        std::vector<Cand> cand;
+        std::vector<int> candOf(nw, -1);
+        osg::BoundingBoxf candBox;
+        // per receiver: the collider box in its own output space, so most vertices are rejected before any transform
+        std::vector<osg::BoundingBoxf> boxOut(rigs.size());
+        for (std::size_t i = 0; i < rigs.size(); ++i)
+            for (int c = 0; c < 8; ++c)
+                boxOut[i].expandBy(toOut[i].preMult(cache->box.corner(c)));
+        for (unsigned int w = 0; w < nw; ++w)
+        {
+            if (U.weldMask[w] == 3u || U.weldBoundary[w])
+                continue;
+            const unsigned int u = U.weldRep[w];
+            const std::uint16_t r = U.rigOf[u];
+            const osg::Vec3f& po = (*pos[r])[u - U.unionBase[r]];
+            if (!boxOut[r].contains(po))
+                continue;
+            const osg::Vec3f p = toSkel[r].preMult(po);
+            if (!cache->box.contains(p))
+                continue;
+            osg::Vec3f nb = nor[r] && local(u) < nor[r]->size()
+                ? osg::Matrixf::transform3x3((*nor[r])[local(u)], toSkel[r])
+                : osg::Vec3f();
+            nb.normalize();
+            candOf[w] = static_cast<int>(cand.size());
+            cand.push_back({ w, U.weldMask[w], p, nb, std::numeric_limits<float>::max(), osg::Vec3f(), osg::Vec3f(), -1 });
+            candBox.expandBy(p);
+        }
+        const double tCand = now() - timeStart;
+        double tA = 0, tB = 0, tFix = 0, tSolve = 0, tApply = 0, tMark = now();
+
+        std::vector<osg::Vec3f> needDir(nw);
+        std::vector<float> needT(nw, 0.f);
+        std::vector<std::uint8_t> contact(nw, 0);
+        std::vector<unsigned int> contacts;
+        std::size_t insideBefore = 0, insideAfter = 0;
+        if (!cand.empty())
+        {
+            // phase A: candidate CSR grid; each arm triangle updates the candidates within the contact band
+            const float E = reach, E2 = E * E;
+            const float cs = std::max(1.5f, E);
+            int dim[3];
+            for (int k = 0; k < 3; ++k)
+                dim[k] = std::clamp(static_cast<int>(std::floor((candBox._max[k] - candBox._min[k]) / cs)) + 1, 1, 512);
+            const auto cellOf = [&](float f, int k) {
+                return std::clamp(static_cast<int>(std::floor((f - candBox._min[k]) / cs)), 0, dim[k] - 1);
+            };
+            const std::size_t ncell = static_cast<std::size_t>(dim[0]) * dim[1] * dim[2];
+            const auto index = [&](int x, int y, int z) { return (static_cast<std::size_t>(z) * dim[1] + y) * dim[0] + x; };
+            std::vector<unsigned int> start(ncell + 1, 0), items(cand.size());
+            for (const Cand& c : cand)
+                ++start[index(cellOf(c.p.x(), 0), cellOf(c.p.y(), 1), cellOf(c.p.z(), 2)) + 1];
+            for (std::size_t i = 0; i < ncell; ++i)
+                start[i + 1] += start[i];
+            {
+                std::vector<unsigned int> fill(start.begin(), start.end() - 1);
+                for (std::size_t i = 0; i < cand.size(); ++i)
+                    items[fill[index(cellOf(cand[i].p.x(), 0), cellOf(cand[i].p.y(), 1), cellOf(cand[i].p.z(), 2))]++]
+                        = static_cast<unsigned int>(i);
+            }
+            const std::size_t ntri = cache->tri.size() / 3;
+            for (std::size_t t = 0; t < ntri; ++t)
+            {
+                const osg::Vec3f& a = cache->v[cache->tri[t * 3]];
+                const osg::Vec3f& b = cache->v[cache->tri[t * 3 + 1]];
+                const osg::Vec3f& c = cache->v[cache->tri[t * 3 + 2]];
+                const float minx = std::min({ a.x(), b.x(), c.x() }) - E, maxx = std::max({ a.x(), b.x(), c.x() }) + E;
+                const float miny = std::min({ a.y(), b.y(), c.y() }) - E, maxy = std::max({ a.y(), b.y(), c.y() }) + E;
+                const float minz = std::min({ a.z(), b.z(), c.z() }) - E, maxz = std::max({ a.z(), b.z(), c.z() }) + E;
+                if (maxx < candBox.xMin() || minx > candBox.xMax() || maxy < candBox.yMin() || miny > candBox.yMax()
+                    || maxz < candBox.zMin() || minz > candBox.zMax())
+                    continue;
+                const std::uint8_t sideBit = static_cast<std::uint8_t>(1u << cache->side[t]);
+                const unsigned int ia = cache->tri[t * 3], ib = cache->tri[t * 3 + 1], ic = cache->tri[t * 3 + 2];
+                for (int z = cellOf(minz, 2); z <= cellOf(maxz, 2); ++z)
+                    for (int y = cellOf(miny, 1); y <= cellOf(maxy, 1); ++y)
+                        for (int x = cellOf(minx, 0); x <= cellOf(maxx, 0); ++x)
+                        {
+                            const std::size_t ci = index(x, y, z);
+                            for (unsigned int k = start[ci]; k < start[ci + 1]; ++k)
+                            {
+                                Cand& cd = cand[items[k]];
+                                if (cd.mask & sideBit)
+                                    continue;
+                                if (sphereFar(cache->sphere[t], cd.p, std::min(cd.best, E2)))
+                                    continue;
+                                float u, v, ww;
+                                const osg::Vec3f q = closestOnTriangle(cd.p, a, b, c, u, v, ww);
+                                const float d2 = (cd.p - q).length2();
+                                if (d2 >= cd.best || d2 > E2)
+                                    continue;
+                                osg::Vec3f na = cache->n[ia] * u + cache->n[ib] * v + cache->n[ic] * ww;
+                                if (na.length2() < 1e-8f)
+                                    na = (b - a) ^ (c - a);
+                                if (!(na.length2() > 1e-12f)) // degenerate triangle: no usable normal (also NaN)
+                                    continue;
+                                na.normalize();
+                                if (!(na * cd.nb < -facing))
+                                    continue;
+                                cd.best = d2;
+                                cd.q = q;
+                                cd.n = na;
+                                cd.tri = static_cast<int>(t);
+                            }
+                        }
+            }
+            tA = now() - tMark;
+            tMark = now();
+            // phase B: flood inwards from vertices more than half the band deep; targeted facing queries
+            {
+                const float floodDepth = reach * 0.5f;
+                const auto deepInside = [&](const Cand& cd) {
+                    return cd.best != std::numeric_limits<float>::max() && (cd.p - cd.q) * cd.n < -floodDepth;
+                };
+                std::vector<unsigned int> queue;
+                std::vector<std::uint8_t> queued(cand.size(), 0);
+                for (std::size_t i = 0; i < cand.size(); ++i)
+                    if (deepInside(cand[i]))
+                    {
+                        queue.push_back(static_cast<unsigned int>(i));
+                        queued[i] = 1;
+                    }
+                for (std::size_t head = 0; head < queue.size() && head < 20000; ++head)
+                {
+                    const unsigned int from = cand[queue[head]].weld;
+                    for (unsigned int nbw : U.weldNb[from])
+                    {
+                        const int ci = candOf[nbw];
+                        if (ci < 0 || queued[ci])
+                            continue;
+                        queued[ci] = 1;
+                        Cand& cd = cand[ci];
+                        if (cd.best == std::numeric_limits<float>::max())
+                        {
+                            float sd;
+                            osg::Vec3f na;
+                            // warm start from the neighbour it was flooded from
+                            int hint = cand[queue[head]].tri;
+                            if (facingSd(cd.p, cd.nb, cd.mask, maxDepth, sd, na, hint))
+                            {
+                                // facingSd returns the signed distance; rebuild q for the record
+                                cd.n = na;
+                                cd.q = cd.p - na * sd;
+                                cd.best = sd * sd;
+                                cd.tri = hint;
+                            }
+                        }
+                        if (deepInside(cd))
+                            queue.push_back(static_cast<unsigned int>(ci));
+                    }
+                }
+            }
+            tB = now() - tMark;
+            tMark = now();
+            // required push per contact vertex (skeleton space)
+            for (const Cand& cd : cand)
+            {
+                if (cd.best == std::numeric_limits<float>::max())
+                    continue;
+                const float dist = std::sqrt(cd.best);
+                const float sd = (cd.p - cd.q) * cd.n >= 0.f ? dist : -dist;
+                if (sd >= margin + soft || sd < -maxDepth)
+                    continue;
+                const float f = sd <= margin - soft ? margin - sd : (margin + soft - sd) * (margin + soft - sd) / (4.f * soft);
+                osg::Vec3f dir = cd.nb.length2() > 0.5f ? (cd.n - cd.nb) : cd.n;
+                if (dir.length2() < 1e-6f)
+                    dir = cd.n;
+                dir.normalize();
+                if (sd < 0.f)
+                    ++insideBefore;
+                const float tneed = std::min(f / std::max(dir * cd.n, 0.5f), maxPush);
+                if (!std::isfinite(tneed) || !std::isfinite(dir.x()) || !std::isfinite(dir.y()) || !std::isfinite(dir.z()))
+                    continue;
+                needDir[cd.weld] = dir;
+                needT[cd.weld] = tneed;
+                contact[cd.weld] = 1;
+                contacts.push_back(cd.weld);
+            }
+            // re-measure / correct: after the move, any vertex still inside a facing surface needs more
+            for (int pass = 0; pass < 1; ++pass)
+            {
+                int fixedN = 0;
+                for (unsigned int w : contacts)
+                {
+                    Cand& cd = cand[candOf[w]];
+                    const osg::Vec3f p = cd.p + needDir[w] * needT[w];
+                    float sd;
+                    osg::Vec3f na;
+                    if (!facingSd(p, cd.nb, cd.mask, reach + 2.5f, sd, na, cd.tri) || sd >= margin * 0.5f)
+                        continue;
+                    const float c = std::max(needDir[w] * na, 0.3f);
+                    needT[w] = std::min(needT[w] + (margin - sd) / c, maxPush);
+                    ++fixedN;
+                }
+                if (fixedN == 0)
+                    break;
+            }
+            tFix = now() - tMark;
+        }
+        if (contacts.empty())
+        {
+            if (debug)
+            {
+                static unsigned int quiet = 0;
+                if (++quiet % 240 == 1)
+                    Log(Debug::Warning) << "Self contact: " << rigs.size() << " receivers, no contact";
+            }
+            U.solving = false;
+            return;
+        }
+        tMark = now();
+
+        // 3. pillow membrane: region = contacts + "spread" rings; ring beyond held at 0; Jacobi relaxation with the
+        // contact constraints (displacement . dir >= t) re-imposed after every sweep
+        const int rings = cfg.mSelfContactSpread;
+        std::vector<int> ring(nw, -1);
+        std::vector<float> depthNear(nw, 0.f); // push of the nearest contact, carried outwards ring by ring
+        std::vector<unsigned int> region = contacts;
+        for (unsigned int w : contacts)
+        {
+            ring[w] = 0;
+            depthNear[w] = needT[w];
+        }
+        {
+            std::vector<unsigned int> frontier = contacts;
+            for (int r = 1; r <= rings && !frontier.empty(); ++r)
+            {
+                std::vector<unsigned int> next;
+                for (unsigned int w : frontier)
+                    for (unsigned int nbw : U.weldNb[w])
+                    {
+                        if (ring[nbw] < 0 && U.weldMask[nbw] != 3u && !U.weldBoundary[nbw])
+                        {
+                            ring[nbw] = r;
+                            next.push_back(nbw);
+                        }
+                        if (ring[nbw] == r)
+                            depthNear[nbw] = std::max(depthNear[nbw], depthNear[w]);
+                    }
+                region.insert(region.end(), next.begin(), next.end());
+                frontier.swap(next);
+            }
+        }
+        std::vector<osg::Vec3f> d(nw);
+        for (unsigned int w : contacts)
+            d[w] = needDir[w] * needT[w];
+        const int iters = cfg.mSelfContactIterations;
+        // Gauss-Seidel sweeps (in place): free vertices take the mean of their neighbours (outside the region = 0),
+        // contact vertices too, then re-impose their constraint
+        for (int it = 0; it < iters; ++it)
+        {
+            float change = 0.f;
+            for (unsigned int w : region)
+            {
+                osg::Vec3f acc;
+                int k = 0;
+                for (unsigned int nbw : U.weldNb[w])
+                {
+                    if (ring[nbw] >= 0)
+                        acc += d[nbw];
+                    ++k;
+                }
+                osg::Vec3f q = k ? acc / static_cast<float>(k) : d[w];
+                if (contact[w])
+                {
+                    const float along = q * needDir[w];
+                    if (along < needT[w])
+                        q += needDir[w] * (needT[w] - along);
+                }
+                const float l = q.length();
+                if (l > maxPush)
+                    q *= maxPush / l;
+                change = std::max(change, (q - d[w]).length2());
+                d[w] = q;
+            }
+            if (change < 1e-4f) // settled to 0.01 units
+                break;
+        }
+        // post-solve correction: the relaxation can carry a contact vertex sideways; re-measure and push straight out
+        for (unsigned int w : contacts)
+        {
+            Cand& cd = cand[candOf[w]];
+            float sd;
+            osg::Vec3f na;
+            if (!facingSd(cd.p + d[w], cd.nb, cd.mask, reach + 2.5f, sd, na, cd.tri) || sd >= margin * 0.5f)
+                continue;
+            d[w] += na * (margin - sd);
+            const float l = d[w].length();
+            if (l > maxPush)
+                d[w] *= maxPush / l;
+        }
+        // pillow bulge: pressed flesh rises a little around the press (peak a couple of rings out, zero at the edge)
+        if (const float bulge = cfg.mSelfContactBulge; bulge > 0.f && rings > 1)
+            for (unsigned int w : region)
+            {
+                if (contact[w] || ring[w] <= 0)
+                    continue;
+                const unsigned int u = U.weldRep[w];
+                const std::uint16_t r = U.rigOf[u];
+                const unsigned int lv = local(u);
+                if (!nor[r] || lv >= nor[r]->size())
+                    continue;
+                osg::Vec3f nb = osg::Matrixf::transform3x3((*nor[r])[lv], toSkel[r]);
+                if (!(nb.length2() > 1e-8f))
+                    continue;
+                nb.normalize();
+                const float x = static_cast<float>(ring[w]) / static_cast<float>(rings + 1);
+                const float profile = std::sin(x * 3.14159265f) * (1.f - x * 0.5f); // rises fast, fades to 0 at the edge
+                d[w] += nb * (bulge * depthNear[w] * profile);
+            }
+        float maxNeed = 0.f, maxD = 0.f;
+        for (unsigned int w : contacts)
+        {
+            maxNeed = std::max(maxNeed, needT[w]);
+            maxD = std::max(maxD, d[w].length());
+        }
+        tSolve = now() - tMark;
+        double tCheck = now();
+        if (debug && apply)
+            for (unsigned int w : contacts)
+            {
+                const Cand& cd = cand[candOf[w]];
+                float sd;
+                osg::Vec3f na;
+                int noHint = -1; // a full search: the check must not trust the warm start
+                if (facingSd(cd.p + d[w], cd.nb, cd.mask, maxDepth, sd, na, noHint) && sd < -0.05f)
+                    ++insideAfter;
+            }
+        tCheck = now() - tCheck;
+        tMark = now();
+
+        // 4. apply to every copy of every moved weld; normals follow the welded surface's change
+        float worst = 0.f;
+        std::vector<std::uint8_t> rigTouched(rigs.size(), 0);
+        if (apply)
+        {
+            for (unsigned int w : region)
+            {
+                if (d[w].length2() < 1e-10f)
+                    continue;
+                worst = std::max(worst, d[w].length());
+                for (unsigned int u : U.weldVerts[w])
+                {
+                    const std::uint16_t r = U.rigOf[u];
+                    const unsigned int lv = local(u);
+                    if (lv < pos[r]->size())
+                    {
+                        (*pos[r])[lv] += osg::Matrixf::transform3x3(d[w], toOut[r]);
+                        rigTouched[r] = 1;
+                    }
+                }
+            }
+            if (cfg.mSelfContactNormals)
+            {
+                // welded copies share one skinned position: transform each weld once
+                std::vector<osg::Vec3f> afterW(nw);
+                std::vector<std::uint8_t> haveW(nw, 0);
+                const auto after = [&](unsigned int u) -> const osg::Vec3f& {
+                    const unsigned int w = U.weldOf[u];
+                    if (!haveW[w])
+                    {
+                        afterW[w] = skelPos(U.weldRep[w]);
+                        haveW[w] = 1;
+                    }
+                    return afterW[w];
+                };
+                const auto before = [&](unsigned int u) { return after(u) - d[U.weldOf[u]]; };
+                for (unsigned int w : region)
+                {
+                    if (d[w].length2() < 1e-10f)
+                        continue;
+                    osg::Vec3f nb, na;
+                    for (unsigned int t : U.weldTris[w])
+                    {
+                        const unsigned int a = U.unionTris[t * 3], b = U.unionTris[t * 3 + 1], c = U.unionTris[t * 3 + 2];
+                        na += (after(b) - after(a)) ^ (after(c) - after(a));
+                        nb += (before(b) - before(a)) ^ (before(c) - before(a));
+                    }
+                    if (na.length2() < 1e-12f || nb.length2() < 1e-12f)
+                        continue;
+                    na.normalize();
+                    nb.normalize();
+                    for (unsigned int u : U.weldVerts[w])
+                    {
+                        const std::uint16_t r = U.rigOf[u];
+                        const unsigned int lv = local(u);
+                        if (!nor[r] || lv >= nor[r]->size())
+                            continue;
+                        osg::Vec3f n = (*nor[r])[lv];
+                        const float len = n.length();
+                        if (len <= 0.f)
+                            continue;
+                        // skeleton-space change of the surface normal, taken into this rig's output space
+                        const osg::Vec3f delta = osg::Matrixf::transform3x3(na - nb, toOut[r]);
+                        n = n / len + delta;
+                        n.normalize();
+                        (*nor[r])[lv] = n * len;
+                    }
+                }
+            }
+            for (std::size_t r = 0; r < rigs.size(); ++r)
+                if (rigTouched[r])
+                {
+                    pos[r]->dirty();
+                    if (nor[r])
+                        nor[r]->dirty();
+                    geoms[r]->osg::Drawable::dirtyGLObjects();
+                }
+        }
+        tApply = now() - tMark;
+        U.solving = false;
+
+        if (debug)
+        {
+            static unsigned int n = 0;
+            if (++n % 60 == 1)
+                Log(Debug::Warning) << (apply ? "Self contact: " : "Self contact (measure only): ") << rigs.size()
+                                    << " receivers, " << cache->colliders << " colliders, " << cache->tri.size() / 3
+                                    << " arm tris; inside arm before " << insideBefore << " after " << insideAfter
+                                    << "; contacts " << contacts.size() << ", moved " << region.size() << ", max "
+                                    << worst << " units (need max " << maxNeed << ", solved contact max " << maxD << "); " << now() - timeStart << " us cpu [cand " << cand.size() << " "
+                                    << tCand << ", A " << tA << ", B " << tB << ", fix " << tFix << ", solve " << tSolve
+                                    << ", apply " << tApply << ", debug check " << tCheck << "] + collider build " << cache->buildUs << " us";
         }
     }
 

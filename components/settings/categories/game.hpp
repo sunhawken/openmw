@@ -254,21 +254,24 @@ namespace Settings
         SettingValue<bool> mJiggleAutoRigDebug{ mIndex, "Game", "jiggle auto rig debug" };
         SettingValue<bool> mJiggleSeamWelding{ mIndex, "Game", "jiggle seam welding" };
         // Self contact ("pillow"): skinned meshes whose shape name contains "pillow" (or every skinned mesh
-        // with "self contact all meshes") are pushed out of soft capsules around the actor's own arms and
-        // hands after skinning, so the body dents around a touching limb instead of the limb passing through.
+        // with "self contact all meshes") are pushed out of the actor's own skinned arm / hand meshes (real
+        // geometry, closest point + normal) after skinning, so the body forms around a touching limb.
         SettingValue<bool> mSelfContactDeform{ mIndex, "Game", "self contact deform" };
         SettingValue<bool> mSelfContactAllMeshes{ mIndex, "Game", "self contact all meshes" };
         SettingValue<bool> mSelfContactDebug{ mIndex, "Game", "self contact debug" };
-        SettingValue<float> mSelfContactUpperArmRadius{ mIndex, "Game", "self contact upper arm radius",
-            makeClampSanitizerFloat(0.f, 30.f) };
-        SettingValue<float> mSelfContactForearmRadius{ mIndex, "Game", "self contact forearm radius",
-            makeClampSanitizerFloat(0.f, 30.f) };
-        SettingValue<float> mSelfContactHandRadius{ mIndex, "Game", "self contact hand radius",
-            makeClampSanitizerFloat(0.f, 30.f) };
         SettingValue<float> mSelfContactSoftness{ mIndex, "Game", "self contact softness",
             makeClampSanitizerFloat(0.05f, 20.f) };
         SettingValue<float> mSelfContactMaxPush{ mIndex, "Game", "self contact max push",
             makeClampSanitizerFloat(0.f, 50.f) };
+        SettingValue<float> mSelfContactMargin{ mIndex, "Game", "self contact margin",
+            makeClampSanitizerFloat(0.f, 5.f) };
+        SettingValue<float> mSelfContactMaxDepth{ mIndex, "Game", "self contact max depth",
+            makeClampSanitizerFloat(0.5f, 30.f) };
+        SettingValue<int> mSelfContactSpread{ mIndex, "Game", "self contact spread", makeClampSanitizerInt(0, 12) };
+        SettingValue<bool> mSelfContactNormals{ mIndex, "Game", "self contact normals" };
+        SettingValue<int> mSelfContactIterations{ mIndex, "Game", "self contact iterations", makeClampSanitizerInt(0, 64) };
+        SettingValue<float> mSelfContactFacing{ mIndex, "Game", "self contact facing", makeClampSanitizerFloat(-1.f, 1.f) };
+        SettingValue<float> mSelfContactBulge{ mIndex, "Game", "self contact bulge", makeClampSanitizerFloat(0.f, 1.f) };
         SettingValue<bool> mJiggleSeamWeldDebug{ mIndex, "Game", "jiggle seam weld debug" };
         SettingValue<float> mJiggleSeamWeldThreshold{ mIndex, "Game", "jiggle seam weld threshold",
             makeClampSanitizerFloat(0.01f, 10.f) };

@@ -6,9 +6,12 @@
 
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace SceneUtil
 {
+    class RigGeometry;
+    struct ContactFrameCache;
 
     /// @brief Defines a Bone hierarchy, used for updating of skeleton-space bone matrices.
     /// @note To prevent unnecessary updates, only bones that are used for skinning will be added to this hierarchy.
@@ -79,6 +82,14 @@ namespace SceneUtil
         bool isTracked() const { return mTracked; }
 
 //## VR_PATCH END
+        /// Self contact ("pillow"): the arm / hand rigs of this skeleton register as colliders so pillow-tagged
+        /// body rigs can push their skin out of the real arm surface.
+        void addContactCollider(RigGeometry* rig);
+        std::vector<RigGeometry*> getContactColliders();
+        void addContactReceiver(RigGeometry* rig);
+        std::vector<RigGeometry*> getContactReceivers();
+        std::shared_ptr<ContactFrameCache>& contactCache() { return mContactCache; }
+
         void childInserted(unsigned int) override;
         void childRemoved(unsigned int, unsigned int) override;
 
@@ -104,6 +115,10 @@ namespace SceneUtil
         float mLastCullDistance = 0.f;
 
         static float sUpdateLodDistance;
+
+        std::vector<osg::observer_ptr<RigGeometry>> mContactColliders;
+        std::vector<osg::observer_ptr<RigGeometry>> mContactReceivers;
+        std::shared_ptr<ContactFrameCache> mContactCache;
     };
 
 }
