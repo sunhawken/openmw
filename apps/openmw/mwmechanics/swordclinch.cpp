@@ -10,16 +10,19 @@
 #include "../mwbase/environment.hpp"
 #include "../mwbase/inputmanager.hpp"
 #include "../mwbase/luamanager.hpp"
+#include "../mwbase/soundmanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 #include "../mwphysics/raycasting.hpp"
 #include "../mwrender/animation.hpp"
 #include "../mwrender/npcanimation.hpp"
 #include "../mwworld/class.hpp"
+#include "../mwworld/datetimemanager.hpp"
 #include "../mwworld/inventorystore.hpp"
 
 #include "actorutil.hpp"
 #include "brutaloptions.hpp"
+#include "brutalstamina.hpp"
 #include "character.hpp"
 #include "creaturestats.hpp"
 #include "damagesourcetype.hpp"
@@ -38,13 +41,13 @@ namespace MWMechanics
             if (right == inventory.end() || right->getType() != ESM::Weapon::sRecordId)
                 return {};
             const int type = right->get<ESM::Weapon>()->mBase->mData.mType;
-            // The player's dagger and staff sets carry their own contest clips; an NPC opponent
-            // still needs the sword it has clips for.
-            const bool playerSet = player && (type == ESM::Weapon::SpearTwoWide || type == ESM::Weapon::BluntTwoWide);
+            // The player can use the imported two-handed contest. The NPC still
+            // needs a sword suitable for its side of the paired animation.
+            const bool playerSet = player && (brutalStaffWeapon(type) || brutalPairedWeapon(type));
             if (!playerSet && type != ESM::Weapon::ShortBladeOneHand && type != ESM::Weapon::LongBladeOneHand
                 && (player || type != ESM::Weapon::LongBladeTwoHand))
                 return {};
-            if (player)
+            if (player && !playerSet)
             {
                 const auto left = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
                 if (left != inventory.end() && left->getType() == ESM::Armor::sRecordId)
@@ -81,6 +84,33 @@ namespace MWMechanics
             return std::max(
                 0.f, animation->getTextKeyTime(name + ": stop") - animation->getTextKeyTime(name + ": start"));
         }
+
+        int scaledClinchClicks(const MWWorld::Ptr& player, const MWWorld::Ptr& opponent,
+            const MWWorld::Ptr& playerWeapon, const MWWorld::Ptr& opponentWeapon, int baseRequired)
+        {
+            const auto& pStats = player.getClass().getCreatureStats(player);
+            const auto& oStats = opponent.getClass().getCreatureStats(opponent);
+            const float pStr = pStats.getAttribute(ESM::Attribute::Strength).getModified();
+            const float oStr = oStats.getAttribute(ESM::Attribute::Strength).getModified();
+            const float pSkill = !playerWeapon.isEmpty()
+                ? player.getClass().getSkill(player, playerWeapon.getClass().getEquipmentSkill(playerWeapon))
+                : 0.f;
+            const float oSkill = !opponentWeapon.isEmpty()
+                ? opponent.getClass().getSkill(opponent, opponentWeapon.getClass().getEquipmentSkill(opponentWeapon))
+                : 0.f;
+            const float diff = (oStr + oSkill) - (pStr + pSkill);
+            const int extra = diff > 20.f ? 2 : (diff > -10.f ? 1 : 0);
+            return std::clamp(baseRequired + extra, 1, 30);
+        }
+
+        float clinchLossDamage(const MWWorld::Ptr& opponentWeapon, bool scaleDamage)
+        {
+            if (!scaleDamage || opponentWeapon.isEmpty() || opponentWeapon.getType() != ESM::Weapon::sRecordId)
+                return 10.f;
+            const auto& data = opponentWeapon.get<ESM::Weapon>()->mBase->mData;
+            const float maxDmg = static_cast<float>(std::max({ data.mSlash[1], data.mChop[1], data.mThrust[1] }));
+            return std::clamp(maxDmg * 0.45f, 10.f, 28.f);
+        }
     }
 
     bool Actors::requestSwordClinch(const MWWorld::Ptr& player, const MWWorld::Ptr& opponent)
@@ -90,6 +120,18 @@ namespace MWMechanics
         const auto& playerStats = player.getClass().getCreatureStats(player);
         if (!Settings::game().mBrutalClinch || !playerStats.mBrutalClinchEnabled || !Settings::game().mDarkMessiahSwordParry || !brutalDmFirstPerson())
             return false;
+        auto world = MWBase::Environment::get().getWorld();
+        const double now = world->getTimeManager()->getSimulationTime();
+        const auto& opponentStats = opponent.getClass().getCreatureStats(opponent);
+        if (now < playerStats.mBrutalClinchCooldownUntil || now < opponentStats.mBrutalClinchCooldownUntil)
+            return false;
+        if (Settings::game().mBrutalStamina && Settings::game().mBrutalStaminaCombat && !world->getGodModeState()
+            && playerStats.mBrutalClinchMinStamina > 0.f)
+        {
+            const float fatBase = playerStats.getFatigue().getBase();
+            if (fatBase > 0.f && playerStats.getFatigue().getCurrent() < fatBase * playerStats.mBrutalClinchMinStamina)
+                return false;
+        }
         const auto playerIt = mIndex.find(player.mRef), opponentIt = mIndex.find(opponent.mRef);
         if (playerIt == mIndex.end() || opponentIt == mIndex.end()
             || !playerIt->second->getCharacterController().canSwordClinch()
@@ -98,7 +140,13 @@ namespace MWMechanics
         const auto playerWeapon = clinchSword(player, true), opponentWeapon = clinchSword(opponent, false);
         if (playerWeapon.isEmpty() || opponentWeapon.isEmpty())
             return false;
-        auto world = MWBase::Environment::get().getWorld();
+        // The contest is authored for a pair on one level. A step, ledge or crate
+        // can put blade contact outside the paired pose's reach; the timed
+        // parry then ends as an ordinary deflection with the attacker's recoil.
+        constexpr float maximumHeightDifference = 24.f;
+        if (std::abs(opponent.getRefData().getPosition().pos[2] - player.getRefData().getPosition().pos[2])
+            > maximumHeightDifference)
+            return false;
         auto* playerAnimation = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(player));
         auto* opponentAnimation = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(opponent));
         if (!playerAnimation || !opponentAnimation || !playerAnimation->canFitSwordClinchPose(*opponentAnimation))
@@ -120,8 +168,11 @@ namespace MWMechanics
         session.forward = osg::Vec3f(std::sin(playerYaw), std::cos(playerYaw), 0.f);
         session.distance = playerStats.mBrutalClinchDistance;
         session.opponentGoal = session.playerOrigin + session.direction * session.distance;
-        session.requiredClicks = playerStats.mBrutalClinchRequiredClicks;
+        session.requiredClicks = playerStats.mBrutalClinchScaleClicks
+            ? scaledClinchClicks(player, opponent, playerWeapon, opponentWeapon, playerStats.mBrutalClinchRequiredClicks)
+            : playerStats.mBrutalClinchRequiredClicks;
         session.duration = playerStats.mBrutalClinchDuration;
+        session.entryGrace = playerStats.mBrutalClinchEntryGrace;
         session.waitingRelease = mSwordClinchUseHeld;
         mSwordClinch = session;
         if (!validSwordClinch(false) || !world->isOnGround(player) || !world->isOnGround(opponent))
@@ -131,8 +182,8 @@ namespace MWMechanics
         }
         // Claim both actors at the contact callback. Ordinary combat cannot steal
         // the pending pair before its authored animation starts next update.
-        player.getClass().getCreatureStats(player).mBrutalClinchOpponent = opponent;
-        opponent.getClass().getCreatureStats(opponent).mBrutalClinchOpponent = player;
+        player.getClass().getCreatureStats(player).mBrutalClinchOpponent = MWWorld::SafePtr(opponent);
+        opponent.getClass().getCreatureStats(opponent).mBrutalClinchOpponent = MWWorld::SafePtr(player);
         // Deliberately defer animation changes until the next actor update. This
         // request is called inside the opponent's running melee text-key callback.
         return true;
@@ -147,6 +198,9 @@ namespace MWMechanics
         };
         if (!mSwordClinch)
             return invalid("missing_session");
+        if (!Settings::game().mBrutalEnabled || !Settings::game().mBrutalClinch
+            || !Settings::game().mDarkMessiahSwordParry)
+            return invalid("settings");
         const auto& session = *mSwordClinch;
         auto world = MWBase::Environment::get().getWorld();
         for (const MWWorld::Ptr& actor : { session.player, session.opponent })
@@ -206,7 +260,9 @@ namespace MWMechanics
             return;
         if (!pressed)
             mSwordClinch->waitingRelease = false;
-        if (rising && mSwordClinch->phase <= 2 && !mSwordClinch->waitingRelease
+        const bool entryReady = mSwordClinch->entryGrace <= 0.f
+            || (mSwordClinch->phase >= 1 && mSwordClinch->age >= mSwordClinch->entryGrace);
+        if (rising && entryReady && mSwordClinch->phase <= 2 && !mSwordClinch->waitingRelease
             && !MWBase::Environment::get().getWindowManager()->isGuiMode()
             && MWBase::Environment::get().getInputManager()->getControlSwitch("playercontrols"))
         {
@@ -231,7 +287,7 @@ namespace MWMechanics
             auto& stats = actor.getClass().getCreatureStats(actor);
             stats.mBrutalClinchActive = true;
             stats.mBrutalClinchId = session.id;
-            stats.mBrutalClinchOpponent = actor == session.player ? session.opponent : session.player;
+            stats.mBrutalClinchOpponent = MWWorld::SafePtr(actor == session.player ? session.opponent : session.player);
             stats.mBrutalClinchPhase = session.phase;
             stats.mBrutalClinchClicks = session.clicks;
             stats.mBrutalClinchTarget = session.requiredClicks;
@@ -246,12 +302,19 @@ namespace MWMechanics
             return;
         auto& session = *mSwordClinch;
         session.resolved = true;
+        const auto playerIt = session.player.isEmpty() ? mIndex.end() : mIndex.find(session.player.mRef);
+        if (playerIt == mIndex.end() || playerIt->second->isInvalid() || !session.player.getRefData().getCustomData())
+            return;
         auto& stats = session.player.getClass().getCreatureStats(session.player);
         stats.mBrutalClinchLastResultId = session.id;
         stats.mBrutalClinchLastResult = result;
         stats.mBrutalClinchLastReason = reason;
+        const auto oppIt = session.opponent.isEmpty() ? mIndex.end() : mIndex.find(session.opponent.mRef);
+        const MWWorld::Ptr safeOpponent = (oppIt != mIndex.end() && !oppIt->second->isInvalid())
+            ? session.opponent
+            : MWWorld::Ptr();
         MWBase::Environment::get().getLuaManager()->swordClinchResolved(
-            session.player, session.opponent, session.id, result, reason, session.clicks, session.requiredClicks);
+            session.player, safeOpponent, session.id, result, reason, session.clicks, session.requiredClicks);
     }
 
     void Actors::finishSwordClinch(std::string_view reason, bool preserveRecovery)
@@ -263,7 +326,10 @@ namespace MWMechanics
         mSwordClinch.reset();
         for (const MWWorld::Ptr& actor : { session.player, session.opponent })
         {
-            if (actor.isEmpty())
+            if (actor.isEmpty() || !actor.getRefData().getCustomData())
+                continue;
+            const auto it = mIndex.find(actor.mRef);
+            if (it == mIndex.end() || it->second->isInvalid())
                 continue;
             auto& stats = actor.getClass().getCreatureStats(actor);
             stats.mBrutalClinchActive = false;
@@ -275,24 +341,25 @@ namespace MWMechanics
             stats.mBrutalClinchVelocity = {};
             if (actor == session.player)
                 stats.mBrutalClinchReleaseUse = mSwordClinchUseHeld;
-            const auto it = mIndex.find(actor.mRef);
-            if (it != mIndex.end() && !it->second->isInvalid())
-                it->second->getCharacterController().finishSwordClinch(
-                    preserveRecovery && actor == session.opponent && session.phase == 3);
+            it->second->getCharacterController().finishSwordClinch(
+                preserveRecovery && actor == session.opponent && session.phase == 3);
             auto& movement = actor.getClass().getMovementSettings(actor);
             std::fill(std::begin(movement.mPosition), std::end(movement.mPosition), 0.f);
             std::fill(std::begin(movement.mRotation), std::end(movement.mRotation), 0.f);
             MWBase::Environment::get().getWorld()->queueMovement(actor, {});
         }
-        if (session.phase == 0 && !session.opponent.getClass().getCreatureStats(session.opponent).isDead())
-            session.opponent.getClass().getCreatureStats(session.opponent).mBrutalParried = true;
+        if (session.phase == 0 && !session.opponent.isEmpty() && session.opponent.getRefData().getCustomData())
+        {
+            const auto oppIt = mIndex.find(session.opponent.mRef);
+            if (oppIt != mIndex.end() && !oppIt->second->isInvalid()
+                && !session.opponent.getClass().getCreatureStats(session.opponent).isDead())
+                session.opponent.getClass().getCreatureStats(session.opponent).mBrutalParried = true;
+        }
     }
 
     void Actors::cancelSwordClinch(const MWWorld::Ptr& participant, std::string_view reason)
     {
-        // Gameplay events never cancel an accepted contest. Scene teardown
-        // still releases references when an actor is actually removed.
-        if (reason == "removed" && mSwordClinch
+        if (mSwordClinch
             && (participant == mSwordClinch->player || participant == mSwordClinch->opponent))
             finishSwordClinch(reason);
     }
@@ -301,20 +368,14 @@ namespace MWMechanics
     {
         if (!mSwordClinch)
             return;
+        std::string reason;
+        if (!validSwordClinch(false, &reason))
+        {
+            finishSwordClinch(reason);
+            return;
+        }
         if (paused || MWBase::Environment::get().getWindowManager()->isGuiMode())
             return;
-        // Eligibility was decided by the parry. Once accepted, only Attack
-        // presses and the original animation deadline decide its outcome.
-        for (const auto& actor : { mSwordClinch->player, mSwordClinch->opponent })
-        {
-            const auto it = mIndex.find(actor.mRef);
-            if (it == mIndex.end() || it->second->isInvalid() || !actor.isInCell()
-                || !actor.getRefData().isEnabled() || !actor.getRefData().getBaseNode())
-            {
-                finishSwordClinch("actor_unavailable");
-                return;
-            }
-        }
         auto& session = *mSwordClinch;
         auto world = MWBase::Environment::get().getWorld();
         auto& playerController = mIndex.at(session.player.mRef)->getCharacterController();
@@ -332,9 +393,38 @@ namespace MWMechanics
             session.age = 0.f;
             session.lastPlayerPosition = session.player.getRefData().getPosition().asVec3();
             session.lastOpponentPosition = session.opponent.getRefData().getPosition().asVec3();
+            {
+                auto& pStats = session.player.getClass().getCreatureStats(session.player);
+                if (Settings::game().mBrutalStamina && Settings::game().mBrutalStaminaCombat
+                    && !world->getGodModeState() && pStats.mBrutalClinchStaminaCost > 0.f)
+                {
+                    auto fat = pStats.getFatigue();
+                    const float fatBase = fat.getBase();
+                    if (fatBase > 0.f)
+                    {
+                        const float next = std::max(0.f, fat.getCurrent() - fatBase * pStats.mBrutalClinchStaminaCost);
+                        fat.setCurrent(next);
+                        pStats.setFatigue(fat);
+                        BrutalStamina::updateExhaustion(pStats.mBrutalStamina, next, fatBase);
+                        const double now = world->getTimeManager()->getSimulationTime();
+                        pStats.mBrutalStamina.mRecoveryUntil
+                            = std::max(pStats.mBrutalStamina.mRecoveryUntil, now + BrutalStamina::RecoveryDelay);
+                    }
+                }
+            }
             publishSwordClinch();
-            playerController.playSwordClinch("brutal_clinch", 0.f);
-            opponentController.playSwordClinch("brutal_clinch", 0.f);
+            // Start the arms and their item-grip keys together, as in DM. The
+            // placement below must not freeze or later restart that animation.
+            playerController.playSwordClinch("brutal_clinch");
+            opponentController.playSwordClinch("brutal_clinch");
+            // A timed parry can be ineligible or lose its pending claim before
+            // this update. Play the versus grind once, with the committed pair.
+            if (Settings::game().mBrutalCombatSounds)
+            {
+                const auto sounds = MWBase::Environment::get().getSoundManager();
+                if (!sounds->playSound3D(session.player, ESM::RefId::stringRefId("Brutal Sword Parry"), 1.f, 1.f))
+                    sounds->playSound3D(session.player, ESM::RefId::stringRefId("Heavy Armor Hit"), 1.f, 1.f);
+            }
             world->clearActorExternalVelocity(session.player);
             world->clearActorExternalVelocity(session.opponent);
             // As the original: at once, facing the player, on the floor below the spot, and
@@ -352,8 +442,8 @@ namespace MWMechanics
                 session.direction = session.forward;
                 session.distance = (floor.mHitPos - session.lastPlayerPosition)
                     * session.forward;
-                // The original teleports. Here the same placement is a short glide, with the
-                // guard still held, so the opponent never visibly jumps.
+                // The original teleports. Here the same placement is a short glide
+                // alongside the entry animation, so the opponent never visibly jumps.
                 session.placeFrom = session.lastOpponentPosition;
                 session.placeTo = floor.mHitPos;
                 session.placeYawFrom = session.opponent.getRefData().getPosition().rot[2];
@@ -377,6 +467,17 @@ namespace MWMechanics
             opponentController.playSwordClinch(won ? "brutal_clinch_lose" : "brutal_clinch_win");
             resolveSwordClinch(won ? "win" : "lose", won ? "contest_complete" : "timeout");
             publishSwordClinch();
+            {
+                const double now = world->getTimeManager()->getSimulationTime();
+                auto& pStats = session.player.getClass().getCreatureStats(session.player);
+                auto& oStats = session.opponent.getClass().getCreatureStats(session.opponent);
+                if (pStats.mBrutalClinchGlobalCooldown > 0.f)
+                    pStats.mBrutalClinchCooldownUntil
+                        = std::max(pStats.mBrutalClinchCooldownUntil, now + pStats.mBrutalClinchGlobalCooldown);
+                if (pStats.mBrutalClinchCooldownPerTarget > 0.f)
+                    oStats.mBrutalClinchCooldownUntil
+                        = std::max(oStats.mBrutalClinchCooldownUntil, now + pStats.mBrutalClinchCooldownPerTarget);
+            }
             if (!won)
             {
                 // Use the normal attributed health-hit sink once. The scoped
@@ -385,20 +486,43 @@ namespace MWMechanics
                 const auto player = session.player;
                 const auto attacker = session.opponent;
                 const auto weapon = session.opponentWeapon.getCellRef().getRefId();
+                auto& pStats = player.getClass().getCreatureStats(player);
+                const float lossDmg = clinchLossDamage(session.opponentWeapon, pStats.mBrutalClinchScaleLossDamage);
                 struct LossDamageScope
                 {
                     bool& flag;
                     explicit LossDamageScope(bool& value) : flag(value) { flag = true; }
                     ~LossDamageScope() { flag = false; }
-                } lossDamage(player.getClass().getCreatureStats(player).mBrutalClinchApplyingLossDamage);
+                } lossDamage(pStats.mBrutalClinchApplyingLossDamage);
                 world->addActorExternalVelocity(player, -session.direction * (400.f * 1.842655477f));
-                player.getClass().onHit(player, { { "health", 10.f } }, weapon, attacker, true, DamageSourceType::Melee);
+                player.getClass().onHit(player, { { "health", lossDmg } }, weapon, attacker, true, DamageSourceType::Melee);
             }
         };
 
+        // DM's versus input handler aims from the player's eyes at the
+        // opponent's animated chest throughout entry and contest. Levelling
+        // the pitch loses that framing as the opponent leans into the pair.
+        const float pairYaw = std::atan2(session.direction.x(), session.direction.y());
+        osg::Vec3f playerLook(0.f, 0.f, pairYaw);
+        if (session.phase <= 2)
+        {
+            const auto* playerAnimation = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(session.player));
+            const auto* body = playerAnimation ? playerAnimation->getBodyAwarenessAnimation() : nullptr;
+            const auto* opponentAnimation = world->getAnimation(session.opponent);
+            const auto eye = body ? body->getBoneWorldMatrix("Bip01 Head") : std::nullopt;
+            const auto chest = opponentAnimation ? opponentAnimation->getBoneWorldMatrix("Bip01 Spine2") : std::nullopt;
+            if (eye && chest)
+            {
+                const osg::Vec3f direction = chest->getTrans() - eye->getTrans();
+                const float horizontal = std::hypot(direction.x(), direction.y());
+                if (horizontal > 1.f)
+                    playerLook.set(
+                        std::atan2(-direction.z(), horizontal), 0.f, std::atan2(direction.x(), direction.y()));
+            }
+        }
         if (session.phase == 1)
         {
-            const float yaw = std::atan2(session.direction.x(), session.direction.y());
+            const float yaw = pairYaw;
             bool facing = true;
             if (session.placing)
             {
@@ -422,10 +546,10 @@ namespace MWMechanics
             {
                 if (session.placing && actor == session.opponent)
                     continue;
-                const float targetYaw = actor == session.player ? yaw : yaw + osg::PIf;
+                const float targetYaw = actor == session.player ? playerLook.z() : yaw + osg::PIf;
                 const auto& position = actor.getRefData().getPosition();
                 const float difference = std::remainder(targetYaw - position.rot[2], 2.f * osg::PIf);
-                const float pitch = actor == session.player ? -position.rot[0] : 0.f;
+                const float pitch = actor == session.player ? playerLook.x() - position.rot[0] : 0.f;
                 facing = facing && std::abs(difference) < .035f && std::abs(pitch) < .035f;
                 const float maxTurn = 7.f * dt;
                 world->rotateObject(actor,
@@ -472,16 +596,23 @@ namespace MWMechanics
                 session.playerOrigin = playerPosition;
                 session.opponentGoal = opponentPosition;
                 session.phase = 2;
-                session.age = 0.f;
                 velocity = {};
-                // Preserve the original complete hold and tempo for both actors.
-                // The three-press progress is compared only at its deadline.
-                playerController.playSwordClinch("brutal_clinch", 1.f);
-                opponentController.playSwordClinch("brutal_clinch", 1.f);
+                // Placement is settled; the original clip and click window keep
+                // running from contact, without replaying the entry grip keys.
             }
         }
-        else if (session.phase == 2)
+        if (session.phase <= 2)
         {
+            if (session.phase == 2)
+            {
+                const auto& position = session.player.getRefData().getPosition();
+                const float maxTurn = 7.f * dt;
+                world->rotateObject(session.player,
+                    osg::Vec3f(std::clamp(playerLook.x() - position.rot[0], -maxTurn, maxTurn), 0.f,
+                        std::clamp(
+                            std::remainder(playerLook.z() - position.rot[2], 2.f * osg::PIf), -maxTurn, maxTurn)),
+                    true);
+            }
             if (session.age >= session.duration)
                 endContest(session.clicks >= session.requiredClicks);
         }

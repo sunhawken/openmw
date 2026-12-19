@@ -2,6 +2,8 @@
 #define OPENMW_COMPONENTS_OSGAEXTENSION_RIGGEOMETRY_H
 
 #include <array>
+#include <string>
+#include <vector>
 
 #include <osg/Drawable>
 #include <osgAnimation/RigGeometry>
@@ -40,6 +42,11 @@ namespace SceneUtil
 
         void setSourceRigGeometry(osg::ref_ptr<OsgaRigGeometry> sourceRigGeometry);
         osg::ref_ptr<OsgaRigGeometry> getSourceRigGeometry() const;
+
+        std::vector<std::string> getInfluencingBoneNames() const;
+        // First-person arm instance: retain arm-owned triangles and normalize
+        // their weights without modifying the cached rig or its bind geometry.
+        void retainTrianglesOfBones(const std::vector<std::string>& bones);
 
         /// @brief Modified rig update, code based on osgAnimation::UpdateRigGeometry : public
         /// osg::Drawable::UpdateCallback

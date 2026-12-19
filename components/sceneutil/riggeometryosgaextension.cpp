@@ -4,11 +4,15 @@
 
 #include <osg/Drawable>
 #include <osg/NodeVisitor>
+#include <osg/TriangleIndexFunctor>
 
 #include <osgUtil/CullVisitor>
 
 #include <components/debug/debuglog.hpp>
+#include <components/misc/strings/algorithm.hpp>
 #include <components/resource/scenemanager.hpp>
+
+#include <algorithm>
 
 namespace SceneUtil
 {
@@ -153,6 +157,116 @@ namespace SceneUtil
     osg::ref_ptr<OsgaRigGeometry> RigGeometryHolder::getSourceRigGeometry() const
     {
         return mSourceRigGeometry;
+    }
+
+    std::vector<std::string> RigGeometryHolder::getInfluencingBoneNames() const
+    {
+        std::vector<std::string> names;
+        if (mSourceRigGeometry && mSourceRigGeometry->getInfluenceMap())
+            for (const auto& [name, weights] : *mSourceRigGeometry->getInfluenceMap())
+                names.push_back(name);
+        return names;
+    }
+
+    void RigGeometryHolder::retainTrianglesOfBones(const std::vector<std::string>& bones)
+    {
+        if (!mSourceRigGeometry || !mSourceRigGeometry->getInfluenceMap() || !mSourceRigGeometry->getVertexArray())
+            return;
+        const auto& source = *mSourceRigGeometry;
+        const auto& influences = *source.getInfluenceMap();
+        const auto isRetained = [&](const std::string& name) {
+            return std::any_of(bones.begin(), bones.end(),
+                [&](const std::string& bone) { return Misc::StringUtils::ciEqual(name, bone); });
+        };
+        const auto count = source.getVertexArray()->getNumElements();
+        std::vector<float> total(count, 0.f), retained(count, 0.f);
+        for (const auto& [name, weights] : influences)
+        {
+            const bool keep = isRetained(name);
+            for (const auto& [vertex, weight] : weights)
+                if (vertex < count)
+                {
+                    total[vertex] += weight;
+                    if (keep)
+                        retained[vertex] += weight;
+                }
+        }
+        std::vector<bool> owned(count, false);
+        for (unsigned int vertex = 0; vertex < count; ++vertex)
+            owned[vertex] = retained[vertex] > total[vertex] * .5f && retained[vertex] > 0.f;
+
+        osg::ref_ptr<osgAnimation::VertexInfluenceMap> fitted = new osgAnimation::VertexInfluenceMap;
+        for (const auto& [name, weights] : influences)
+        {
+            const bool keep = isRetained(name);
+            osgAnimation::VertexInfluence kept;
+            kept.setName(weights.getName());
+            for (const auto& [vertex, weight] : weights)
+                if (vertex < count)
+                {
+                    // OSG skins the entire array, including vertices outside the
+                    // retained topology. Preserve their original weights to avoid
+                    // introducing empty vertex groups and per-frame warnings.
+                    if (!owned[vertex])
+                        kept.emplace_back(vertex, weight);
+                    else if (keep && weight > 0.f)
+                        kept.emplace_back(vertex, weight / retained[vertex]);
+                }
+            if (!kept.empty())
+                fitted->emplace(name, std::move(kept));
+        }
+        bool changed = *fitted != influences;
+        for (unsigned int set = 0; !changed && set < source.getNumPrimitiveSets(); ++set)
+        {
+            const auto* primitives = source.getPrimitiveSet(set);
+            for (unsigned int i = 0; i < primitives->getNumIndices(); ++i)
+            {
+                const auto vertex = primitives->index(i);
+                if (vertex >= count || !owned[vertex])
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed)
+            return;
+
+        struct ArmTriangles
+        {
+            const std::vector<bool>* vertices;
+            osg::DrawElementsUInt* indices;
+            void operator()(unsigned int a, unsigned int b, unsigned int c)
+            {
+                if (a < vertices->size() && b < vertices->size() && c < vertices->size()
+                    && (*vertices)[a] && (*vertices)[b] && (*vertices)[c])
+                {
+                    indices->push_back(a);
+                    indices->push_back(b);
+                    indices->push_back(c);
+                }
+            }
+        };
+        osg::ref_ptr<osg::DrawElementsUInt> indices = new osg::DrawElementsUInt(GL_TRIANGLES);
+        osg::TriangleIndexFunctor<ArmTriangles> triangles;
+        triangles.vertices = &owned;
+        triangles.indices = indices;
+        source.accept(triangles);
+        osg::ref_ptr<OsgaRigGeometry> geometry = new OsgaRigGeometry(source, osg::CopyOp::SHALLOW_COPY);
+        geometry->setInfluenceMap(fitted);
+        geometry->removePrimitiveSet(0, geometry->getNumPrimitiveSets());
+        if (!indices->empty())
+            geometry->addPrimitiveSet(indices);
+        // OSG's skinning implementation can copy topology from the bind source
+        // while preparing the rig. Detach that source as well as the influence map.
+        if (const auto* bind = source.getSourceGeometry())
+        {
+            osg::ref_ptr<osg::Geometry> bindGeometry = new osg::Geometry(*bind, osg::CopyOp::SHALLOW_COPY);
+            bindGeometry->setPrimitiveSetList(geometry->getPrimitiveSetList());
+            geometry->setSourceGeometry(bindGeometry);
+        }
+        setSourceRigGeometry(std::move(geometry));
+        mLastFrameNumber = ~0u;
     }
 
     void RigGeometryHolder::updateRigGeometry(OsgaRigGeometry* geom, osg::NodeVisitor* nv)

@@ -18,6 +18,7 @@
 #include <components/vfs/pathutil.hpp>
 
 #include <osg/MatrixTransform>
+#include <osg/observer_ptr>
 #include <optional>
 #include <map>
 #include <span>
@@ -49,6 +50,20 @@ namespace SceneUtil
 
 namespace MWRender
 {
+
+    struct ProjectileContact
+    {
+        osg::Vec3f mPosition;
+        osg::Vec3f mNormal;
+        int mPart = -1;
+    };
+
+    enum class ProjectileAttachment
+    {
+        NoSurface,
+        Attached,
+        Crowded,
+    };
 
     class ResetAccumRootCallback;
     class RotateController;
@@ -100,6 +115,12 @@ namespace MWRender
         std::string mEffectId;
         bool mLoop;
         std::string mBoneName;
+        osg::observer_ptr<osg::Group> mInsertRoot;
+        osg::observer_ptr<osg::Node> mRagdollTrackBone;
+        std::shared_ptr<bool> mRagdollActive;
+        osg::Vec3f mBaseOffset;
+        osg::Vec3f mStandingTrackLocal;
+        bool mTrackRagdollTorso = false;
     };
 
     class Animation : public osg::Referenced
@@ -197,6 +218,37 @@ namespace MWRender
 
         osg::ref_ptr<osg::Group> mInsert;
 
+        struct StuckProjectile
+        {
+            osg::observer_ptr<osg::Group> mParent;
+            osg::ref_ptr<osg::MatrixTransform> mNode;
+            ESM::RefId mItem;
+            std::string mBone;
+            osg::Vec3f mTipInParent;
+        };
+        std::vector<StuckProjectile> mStuckProjectiles;
+        // Phase-matched (playing, original) key times per group and playing source.
+        struct GroupTimeMap
+        {
+            std::vector<std::pair<float, float>> mTable;
+            std::vector<std::pair<float, float>> mFastBowTable;
+            float mPlayingStart = 0.f;
+            float mOriginalStart = 0.f;
+        };
+        mutable std::map<std::pair<std::string, const AnimSource*>, GroupTimeMap, std::less<>> mGroupTimeMaps;
+        float mStuckProjectileCheck = 0.f;
+        /// Remove stuck missiles whose items are no longer carried.
+        void syncStuckProjectiles();
+        void saveBodyProjectiles() const;
+        void restoreBodyProjectiles();
+        void restoreStuckProjectile(osg::Group& parent, const ESM::RefId& item, const osg::Matrixf& transform,
+            std::string_view bone = {});
+        void mountProjectile(osg::Node& projectile, osg::Group& parent, const osg::Matrixf& transform,
+            const ESM::RefId& item, std::string_view bone, float modelTip);
+        ProjectileAttachment addStuckProjectile(VFS::Path::NormalizedView model, const osg::Vec3f& tipPosition,
+            const osg::Vec3f& flight, const ESM::RefId& item, osg::Group& parent, const osg::Matrixf& parentToWorld,
+            std::string_view bone = {});
+
         osg::ref_ptr<osg::Group> mObjectRoot;
         SceneUtil::Skeleton* mSkeleton;
 
@@ -225,9 +277,11 @@ namespace MWRender
         bool mRagdollPose = false;
         std::shared_ptr<float> mRagdollRecoveryProgress;
         float mRagdollRecoveryDuration=0.f;
+        float mRagdollRecoveryExtensionBudget = 0.f;
         ActiveControllersVector mRagdollRecoveryControllers;
         int mRequestedActive = 2;
         std::vector<std::pair<osg::ref_ptr<osg::MatrixTransform>, osg::Matrixf>> mRagdollLocalPose;
+        std::shared_ptr<bool> mRagdollActive = std::make_shared<bool>(false);
 
         MWWorld::Ptr mPtr;
 
@@ -247,6 +301,10 @@ namespace MWRender
         float mBodyPitchRadians;
 
         osg::ref_ptr<RotateController> addRotateController(std::string_view bone);
+        void updateRotationControllers();
+        bool usesNpcCombatPoseHistory() const;
+        std::optional<Nif::Matrix3> mNpcRootBindRotation;
+        osg::ref_ptr<osg::Callback> mUnkeyedNpcRoot;
 
         /// Scans this actor's skeleton for known jiggle-bone names (breast/butt
         /// secondary-motion bones added by some body-replacer meshes) and attaches
@@ -267,6 +325,11 @@ namespace MWRender
         float mAlpha;
 
         mutable std::map<std::string, float, std::less<>> mAnimVelocities;
+
+        // Sources from animations/brutal_npc_wounded/ take part only while this is set.
+        bool mBrutalWounded = false;
+        bool mNpcCombatWalking = false;
+        bool sourceInUse(const AnimSource& source) const;
 
         osg::ref_ptr<SceneUtil::LightListCallback> mLightListCallback;
 
@@ -295,11 +358,14 @@ namespace MWRender
          * the marker is not found, or if the markers are the same, it returns
          * false.
          */
-        bool reset(AnimState& state, const SceneUtil::TextKeyMap& keys, std::string_view groupname,
+        static bool reset(AnimState& state, const SceneUtil::TextKeyMap& keys, std::string_view groupname,
             std::string_view start, std::string_view stop, float startpoint, bool loopfallback);
 
         void handleTextKey(AnimState& state, std::string_view groupname, SceneUtil::TextKeyMap::ConstIterator key,
             const SceneUtil::TextKeyMap& map);
+        /// Returns false if a text-key listener removed or replaced the playing state.
+        bool handleTextKeys(AnimState& state, SceneUtil::TextKeyMap::ConstIterator& key);
+        osg::Vec3f advanceAnimationStates(float duration);
 
         /** Sets the root model of the object.
          *
@@ -315,6 +381,8 @@ namespace MWRender
             const std::string& model, bool forceskeleton, bool baseonly, bool isCreature, bool enableJiggleBones = false);
 
         void loadAdditionalAnimations(VFS::Path::NormalizedView model, const std::string& baseModel);
+        // Lets a subclass leave out single clips of an additional-animation folder.
+        virtual bool skipAdditionalAnimation(const VFS::Path::Normalized& kf) const { return false; }
 
         /** Adds the keyframe controllers in the specified model as a new animation source.
          * @note Later added animation sources have the highest priority when it comes to finding a particular
@@ -323,7 +391,8 @@ namespace MWRender
          * @param baseModel The filename of the mObjectRoot, only used for error messages.
          */
         void addAnimSource(std::string_view model, const std::string& baseModel);
-        std::shared_ptr<AnimSource> addSingleAnimSource(const std::string& model, const std::string& baseModel);
+        std::shared_ptr<AnimSource> addSingleAnimSource(
+            const std::string& model, const std::string& baseModel, bool bodySyncOnly = false);
 
         /** Adds an additional light to the given node using the specified ESM record. */
         void addExtraLight(osg::ref_ptr<osg::Group> parent, const SceneUtil::LightCommon& light);
@@ -398,6 +467,12 @@ namespace MWRender
 
         bool hasAnimation(std::string_view anim) const;
 
+        // Dark Messiah's wounded NPC: prefer the wounded clips of the same groups. Ends the
+        // playing states those clips redefine; true when that changes the clips in use.
+        bool setBrutalWounded(bool wounded);
+        bool setNpcCombatWalking(bool inCombat);
+        bool isBrutalWounded() const { return mBrutalWounded; }
+
         bool isLoopingAnimation(std::string_view group) const;
 
         // Specifies the axis' to accumulate on. Non-accumulated axis will just
@@ -440,6 +515,9 @@ namespace MWRender
         /// Returns true if no important animations are currently playing on the upper body.
         bool upperBodyReady() const;
 
+        /// Compare the playing walk with the source that will own the next one.
+        bool canCarryNpcWalkPhase(std::string_view from, std::string_view to) const;
+
         /** Gets info about the given animation group.
          * \param groupname Animation group to check.
          * \param complete Stores completion amount (0 = at start key, 0.5 = half way between start and stop keys), etc.
@@ -457,6 +535,7 @@ namespace MWRender
 
         /// Get the absolute position in the animation track of the text key
         float getTextKeyTime(std::string_view textKey) const;
+        float getTextKeyTime(std::string_view group, std::string_view action) const;
         // Whether the top source holding `owner` also holds `key`. getTextKeyTime searches every source, so
         // a key missing from the active weapon set would otherwise be found in a set beneath it.
         bool activeSourceHasTextKey(std::string_view owner, std::string_view key) const;
@@ -504,17 +583,40 @@ namespace MWRender
 
         virtual osg::Vec3f runAnimation(float duration);
 
+        virtual int getPartForNodePath(const osg::NodePath&) const { return -1; }
+        /// Trace the flight through the visible body, or through the given shield (\a within).
+        std::optional<ProjectileContact> findProjectileContact(
+            const osg::Vec3f& hitPosition, const osg::Vec3f& direction, osg::Node* within = nullptr) const;
+        /// Embed a missile at the visible contact, on the bone nearest the tip.
+        /// The stuck missile disappears when its inventory item is taken.
+        ProjectileAttachment attachStuckProjectile(VFS::Path::NormalizedView model, const ProjectileContact& contact,
+            const osg::Vec3f& direction, const ESM::RefId& item, osg::Node* within = nullptr);
+        void removeStuckProjectiles();
+        /// Time on the first (original) source's timeline of \a group for a time of the source now playing it,
+        /// matched phase by phase through their shared text keys. Weapon models keep their own animation on the
+        /// original timeline (a bow's bend and arrow bone), while a replacement may time the phases differently.
+        /// With \a relative, both times count from their sources' group starts.
+        float mapToOriginalGroupTime(std::string_view group, float time, bool relative = false) const;
+
+        /// The first point where the world-space segment meets what is shown of \a node's subtree.
+        std::optional<osg::Vec3f> intersectNode(osg::Node* node, const osg::Vec3f& from, const osg::Vec3f& to) const;
+        std::size_t getStuckProjectileCount() const { return mStuckProjectiles.size(); }
+
         // Remove a rendered-only correction before controllers capture or advance their source pose.
         virtual void restoreTransientPose() {}
 
         // World transforms are applied parents first after physics moves the actor root.
         std::optional<osg::Matrixf> getBoneWorldMatrix(std::string_view bone) const;
+        bool hasBoneController(std::string_view bone) const;
+        std::optional<osg::Matrixf> sampleBoneInModelSpace(
+            std::string_view group, std::string_view bone, float time) const;
         void setBoneWorldMatrix(std::string_view bone, const osg::Matrixf& world);
         void stopAllAnimations();
         // Explicit ownership keeps animation callbacks from replacing Bullet's pose.
         void beginRagdollPose();
         void endRagdollPose(float recoveryDuration=0.f);
         bool isRagdollPose() const { return mRagdollPose; }
+        bool isRagdollRecovering() const { return mRagdollRecoveryProgress != nullptr; }
         // Current world-space hand/foot surfaces, including equipped gloves/boots.
         // Called once after beginRagdollPose freezes their descendant transforms.
         using RagdollExtremityVertices = std::map<std::string, std::vector<osg::Vec3f>, std::less<>>;
@@ -552,6 +654,7 @@ namespace MWRender
         virtual void setVampire(bool vampire) {}
         /// A value < 1 makes the animation translucent, 1.f = fully opaque
         void setAlpha(float alpha);
+        float getAlpha() const { return mAlpha; }
         virtual void setPitchFactor(float factor) {}
         virtual void attachArrow() {}
         virtual void detachArrow() {}
@@ -571,6 +674,7 @@ namespace MWRender
         virtual void setLegsYawRadians(float v) { mLegsYawRadians = v; }
         virtual float getUpperBodyYawRadians() const { return mUpperBodyYawRadians; }
         virtual float getLegsYawRadians() const { return mLegsYawRadians; }
+        bool hasRootRotationControllerForAudit() const { return mRootController.valid(); }
         virtual void setBodyPitchRadians(float v) { mBodyPitchRadians = v; }
         virtual float getBodyPitchRadians() const { return mBodyPitchRadians; }
 
@@ -600,12 +704,14 @@ namespace MWRender
     public:
         UpdateVfxCallback(EffectParams& params)
             : mFinished(false)
+            , mHasLooped(false)
             , mParams(params)
             , mStartingTime(0)
         {
         }
 
         bool mFinished;
+        bool mHasLooped;
         EffectParams mParams;
 
         void operator()(osg::Node* node, osg::NodeVisitor* nv);

@@ -1,6 +1,7 @@
 #include "player.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 #include <components/debug/debuglog.hpp>
 
@@ -28,6 +29,7 @@
 #include "../mwmechanics/npcstats.hpp"
 #include "../mwmechanics/spellutil.hpp"
 
+#include "../mwrender/animation.hpp"
 #include "../mwrender/camera.hpp"
 #include "../mwrender/renderingmanager.hpp"
 
@@ -164,6 +166,26 @@ namespace MWWorld
         ptr.getClass().getNpcStats(ptr).setDrawState(state);
     }
 
+    void Player::requestWeaponWipe(bool manual)
+    {
+        const auto state = getDrawState();
+        if (manual)
+        {
+            if (state == MWMechanics::DrawState::Weapon)
+                mWeaponWipeRequested = WeaponWipeRequest::Manual;
+        }
+        else
+        {
+            mWeaponWipeRequested
+                = state == MWMechanics::DrawState::Nothing ? WeaponWipeRequest::Sheath : WeaponWipeRequest::None;
+        }
+    }
+
+    Player::WeaponWipeRequest Player::takeWeaponWipeRequest()
+    {
+        return std::exchange(mWeaponWipeRequested, WeaponWipeRequest::None);
+    }
+
     void Player::yaw(float yaw)
     {
         MWWorld::Ptr ptr = getPlayer();
@@ -262,6 +284,7 @@ namespace MWWorld
         mMarkedCell = nullptr;
         mTeleported = false;
         mJumping = false;
+        mWeaponWipeRequested = WeaponWipeRequest::None;
         mCurrentCrimeId = -1;
         mPaidCrimeId = -1;
         mPreviousItems.clear();
@@ -487,7 +510,12 @@ namespace MWWorld
         }
 
         // Sink the camera while sneaking
-        bool sneaking = playerClass.getCreatureStats(player).getStance(MWMechanics::CreatureStats::Stance_Sneak);
+        const auto* anim = world->getAnimation(player);
+        const bool brutalKicking = anim
+            && (anim->isPlaying("brutal_kick") || anim->isPlaying("brutal_kick1h")
+                || anim->isPlaying("brutal_kick1h_low"));
+        bool sneaking
+            = !brutalKicking && playerClass.getCreatureStats(player).getStance(MWMechanics::CreatureStats::Stance_Sneak);
         bool swimming = world->isSwimming(player);
         bool flying = world->isFlying(player);
 

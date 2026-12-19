@@ -1,4 +1,7 @@
 #include "dynamicobject.hpp"
+
+#include "../mwworld/class.hpp"
+#include "../mwworld/surfacematerial.hpp"
 #include "collisionshapeconfig.hpp"
 #include "mtphysics.hpp"
 #include "physicssystem.hpp"
@@ -355,7 +358,17 @@ namespace MWPhysics
         // - buoyancy: 1.0 = neutral, < 1.0 sinks, > 1.0 floats
         // - linearDrag: ~0.3-0.5 for water resistance
         // - angularDrag: ~0.01-0.05 for rotational damping
-        constexpr float buoyancy = 1.2f;      // Slightly buoyant (most objects float)
+        // Bru 0.5.2: only clearly identified wooden props float; metal equipment and the rest sink
+        if (mBuoyancy < 0.f)
+        {
+            const MWWorld::Ptr ptr = getPtr();
+            const float density = ptr.isEmpty()
+                ? 1.f
+                : MWWorld::propWaterDensity(ptr.getClass().getCorrectedModel(ptr).value(),
+                    ptr.getCellRef().getRefId().getRefIdString());
+            mBuoyancy = std::clamp(1.f / std::max(density, .05f), .2f, 2.f);
+        }
+        const float buoyancy = mBuoyancy;
         constexpr float linearDrag = 0.5f;    // Water resistance
         constexpr float angularDrag = 0.05f;  // Rotational damping
         JPH::Vec3 fluidVelocity = JPH::Vec3::sZero();  // Still water

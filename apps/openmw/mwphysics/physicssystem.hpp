@@ -1,6 +1,7 @@
 #ifndef OPENMW_MWPHYSICS_PHYSICSSYSTEM_H
 #define OPENMW_MWPHYSICS_PHYSICSSYSTEM_H
 
+#include "../mwworld/detachedfragment.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -15,6 +16,7 @@
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/BodyID.h>
+#include <Jolt/Physics/Body/MotionType.h>
 
 #include <osg/BoundingBox>
 #include <osg/Matrixf>
@@ -48,6 +50,7 @@ namespace osg
 
 namespace MWRender
 {
+    class Animation;
     class JoltDebugDrawer;
 }
 
@@ -147,6 +150,68 @@ namespace MWPhysics
         osg::Vec3f mStormDirection;
     };
 
+    // Bru 0.5 held/thrown object and impact data (shared with world, render and Lua code)
+    struct HeldObjectInfo
+    {
+        osg::Vec3f halfExtents;
+        float mass = 1.f;
+        float radius = 4.f;
+        bool dualGrip = false;
+    };
+
+    struct HeldObjectGrip
+    {
+        osg::Vec3f center, half, contact;
+        int lengthAxis = 0;
+        int depthAxis = 2;
+        float span = 0.f;
+        float thickness = 0.f;
+        float shieldDepth = 0.f;
+        // In model space, right hand first. The empty array is used for rim grips.
+        std::array<osg::Vec3f, 2> shieldGrips{};
+        std::array<float, 2> shieldGripRadii{};
+        osg::Vec3f headForward, headUp;
+        bool head = false;
+        bool narrowEnd = false;
+        bool dual = false;
+        bool shaft = false;
+        bool uprightShaft = false;
+        bool shield = false;
+        bool shieldStraps = false;
+    };
+
+    struct ThrownObjectHit
+    {
+        MWWorld::Ptr item;
+        MWWorld::Ptr victim;
+        MWWorld::Ptr attacker;
+        osg::Vec3f hitPos;
+        osg::Vec3f velocity;
+        osg::Vec3f hitNormal;
+        float mass = 1.f;
+        bool adrenaline = false;
+        int ragdollPart = -1;
+    };
+
+    struct DynamicObjectImpact
+    {
+        MWWorld::Ptr item;
+        osg::Vec3f position;
+        osg::Vec3f normal;
+        float speed = 0.f;
+    };
+
+    struct ThrownObjectHitResult
+    {
+        bool applied = false;
+        bool headHit = false;
+        bool knockedDown = false;
+        float damage = 0.f;
+        std::string reaction;
+    };
+
+    struct ProjectileShield;
+
     template <class Ptr, class FrameData>
     class SimulationImpl
     {
@@ -230,20 +295,87 @@ namespace MWPhysics
         void moveActors();
         /// Apply new positions to dynamic objects (from Jolt simulation)
         void moveDynamicObjects();
-        void applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass);
+        // contactOrigin: where the blow lands (world space); the impulse then also spins the prop
+        void applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass,
+            const std::optional<osg::Vec3f>& contactOrigin = std::nullopt);
+        float getDynamicMass(const MWWorld::ConstPtr& ptr) const;
+
+        std::optional<float> getWaterHeight() const
+        {
+            return mWaterEnabled ? std::optional<float>(mWaterHeight) : std::nullopt;
+        }
+        // Raised shields for this frame; flying projectiles test them before the bodies behind
+        void setProjectileShields(std::shared_ptr<const std::vector<ProjectileShield>> shields)
+        {
+            mProjectileShields = std::move(shields);
+        }
+
+        // Held objects (Bru 0.5 object grabbing): items and severed fragments carried in the hands
+        bool canHoldObject(const MWWorld::ConstPtr& ptr) const;
+        std::vector<std::pair<osg::Vec3f, osg::Vec3f>> getDynamicPropPromotionBoxes(float dt) const;
+        bool promoteSleepingProp(const MWWorld::Ptr& ptr);
+        bool wakeDynamicProp(const MWWorld::Ptr& ptr);
+        std::pair<MWWorld::Ptr, unsigned> findDetachedGrabFragment(
+            const MWWorld::Ptr& player, const osg::Vec3f& from, const osg::Vec3f& to) const;
+        bool holdObject(const MWWorld::Ptr& ptr, const MWWorld::Ptr& holder, HeldObjectInfo* info = nullptr,
+            unsigned fragment = 0);
+        const HeldObjectGrip& getHeldGrip() const { return mHeldGrip; }
+        const osg::Matrixf& getHeldPickupTransform() const { return mHeldPickupTransform; }
+        unsigned getHeldFragment() const { return mHeldFragment; }
+        void poseHeldFragment(MWRender::Animation& animation) const;
+        void placeHeldObject(const osg::Vec3f& origin, const osg::Quat& rotation, float duration);
+        float sweepHeldObject(const osg::Vec3f& from, const osg::Vec3f& to, const osg::Quat& rotation) const;
+        bool heldObjectPoseClear(const osg::Vec3f& origin, const osg::Quat& rotation, const osg::Vec3f& eye) const;
+        bool releaseHeldObject(const MWWorld::Ptr& holder, const osg::Vec3f& eyePos, const osg::Vec3f& throwDir,
+            float throwSpeed, bool adrenaline);
+        bool settleHeldObjectForTransition(const MWWorld::Ptr& holder, osg::Vec3f& outOrigin, osg::Quat& outRotation,
+            unsigned& outFragment);
+        void clearHeldObject();
+        bool hasHeldObject() const;
+        MWWorld::Ptr getHeldObject() const;
+        std::vector<ThrownObjectHit> takeThrownObjectHits();
+        std::vector<DynamicObjectImpact> takeDynamicImpacts();
+        ThrownObjectHitResult applyNpcThrownHit(const ThrownObjectHit& hit);
+
+        // Detached fragments (severed heads, limbs, bisected halves)
+        float getMinDetachedFragmentDistance(const MWWorld::Ptr& ptr, const osg::Vec3f& from) const;
+        MWWorld::DetachedFragmentValues getDetachedFragmentDistances(
+            const MWWorld::Ptr& ptr, const osg::Vec3f& from) const;
+
+        // Ragdoll hits (Bru 0.5 corpse contacts)
+        bool applyNpcRagdollKick(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity, const osg::Vec3f& point);
+        bool applyNpcMeleeLedgePush(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity, const MWWorld::Ptr& attacker);
+        bool isNpcGroundedRagdoll(const MWWorld::Ptr& ptr) const;
+        bool applyNpcRagdollGroundFinisherImpulse(
+            const MWWorld::Ptr& ptr, const osg::Vec3f& point, float strength, bool pullOut);
+        bool applyMeleeRagdollHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, int attackType,
+            float attackStrength, bool charged, bool weak, bool slashRight, const osg::Vec3f& origin,
+            const osg::Vec3f& forward, float reach);
+        bool applyProjectileRagdollHit(const MWWorld::Ptr& target, const osg::Vec3f& hitPosition,
+            const osg::Vec3f& velocity, const MWWorld::Ptr& projectile);
         void addReleasedEquipment(const MWWorld::Ptr& ptr);
         void initializeReleasedEquipment(const MWWorld::Ptr& item, const MWWorld::Ptr& actor,
             const osg::Vec3f& linear, const osg::Vec3f& angular);
         bool getRagdollEquipmentFrame(const MWWorld::Ptr& actor, bool left,
             osg::Matrixf& frame, osg::Vec3f& linear, osg::Vec3f& angular) const;
         std::vector<osg::Vec3f> getReleasedEquipmentState(const MWWorld::Ptr& item) const;
-        void createNpcRagdoll(const MWWorld::Ptr& ptr,
-            const std::map<std::string, osg::Matrixf, std::less<>>& bones, const osg::Vec3f& kick);
+        // How a ragdoll comes about: a death, or a corpse restored from a save (with its saved pose, without
+        // one, or with one that no longer fits the model)
+        enum class RagdollSpawn
+        {
+            Death,
+            SavedPose,
+            MissingPose,
+            RejectedPose
+        };
+        void createNpcRagdoll(const MWWorld::Ptr& ptr, const std::map<std::string, osg::Matrixf, std::less<>>& bones,
+            const osg::Vec3f& kick, const std::optional<osg::Vec3f>& contact = std::nullopt,
+            RagdollSpawn spawn = RagdollSpawn::Death);
         void stopNpcRagdoll(const MWWorld::Ptr& ptr);
         bool detachNpcRagdollHead(const MWWorld::Ptr& ptr, const osg::Vec3f& cutVelocity,
-            const osg::Vec3f& headAngularImpulse);
+            const osg::Vec3f& headAngularImpulse, bool corpseCut = false);
         bool detachNpcRagdollTorso(const MWWorld::Ptr& ptr, const osg::Vec3f& cutVelocity,
-            const osg::Vec3f& upperSeparation, const std::string& savedPose = {});
+            const osg::Vec3f& upperSeparation, const std::string& savedPose = {}, bool corpseCut = false);
         std::string getNpcBisectionPoseData(const MWWorld::Ptr& ptr) const;
         bool detachNpcRagdollLimbs(const MWWorld::Ptr& ptr, unsigned mask,
             const osg::Vec3f& cutVelocity, const std::string& savedPose = {});
@@ -474,6 +606,45 @@ namespace MWPhysics
         std::unordered_map<const MWWorld::LiveCellRefBase*, KickWatch> mKickWatches;
         ObjectMap mObjects;
         std::unordered_map<const MWWorld::LiveCellRefBase*, std::unique_ptr<Ragdoll>> mBrutalRagdolls;
+
+        // Held object state (Jolt): the item's (or fragment's) bodies are kinematic while held
+        struct HeldBody
+        {
+            JPH::BodyID body;
+            osg::Matrixf relative; // body pose relative to the held root body
+            JPH::ObjectLayer layer = 0;
+            JPH::EMotionType motion = JPH::EMotionType::Dynamic;
+        };
+        std::vector<HeldBody> mHeldBodies;
+        MWWorld::Ptr mHeldObject;
+        unsigned mHeldFragment = 0;
+        float mHeldMass = 1.f;
+        bool mHeldPoseReady = false;
+        osg::Vec3f mHeldVelocity, mHeldLastCenter;
+        HeldObjectGrip mHeldGrip;
+        osg::Matrixf mHeldPickupTransform;
+        osg::Vec3f mHeldCenterOffset; // body center relative to the item origin, in the item frame
+        // Thrown objects in flight, swept every frame for the actors and corpses they strike
+        struct FlyingObject
+        {
+            MWWorld::Ptr item;
+            MWWorld::Ptr owner;
+            JPH::BodyID body;
+            osg::Vec3f previous, lastVelocity;
+            float age = 0.f, mass = 1.f, lastSpeed = 0.f;
+            bool adrenaline = false;
+            std::vector<const MWWorld::LiveCellRefBase*> struck;
+        };
+        std::vector<FlyingObject> mFlyingObjects;
+        std::vector<ThrownObjectHit> mThrownObjectHits;
+        std::vector<DynamicObjectImpact> mDynamicImpacts;
+        std::shared_ptr<const std::vector<ProjectileShield>> mProjectileShields;
+        void applyObjectImpulseImpl(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass);
+        void updateFlyingObjects(float duration);
+        void updateProjectileShields(float duration);
+        void restoreHeldBodies(const osg::Vec3f& linear, const osg::Vec3f& angular);
+        std::string chooseThrownReaction(const MWWorld::Ptr& ptr, const MWWorld::Ptr& attacker,
+            const osg::Vec3f& hitPos, const osg::Vec3f& direction) const;
         struct RagdollAnimationSample
         {
             std::map<std::string, osg::Matrixf, std::less<>> bones;

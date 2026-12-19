@@ -37,6 +37,8 @@ namespace MWMechanics
         ESM::RefId mId; // ID of spell, potion, item etc
         std::string mSourceName; // Display name for spell, potion, etc
         osg::Vec3f mHitPosition{ 0, 0, 0 }; // Used for spawning area orb
+        osg::Vec3f mImpactDirection{ 0, 0, 0 }; // Optional normalized flight direction for target magic bolts
+        bool mDeferLethalToWeaponHit{ false }; // True when weapon HitAction owns primary target lethal ragdoll
         bool mAlwaysSucceed{
             false
         }; // Always succeed spells casted by NPCs/creatures regardless of their chance (default: false)

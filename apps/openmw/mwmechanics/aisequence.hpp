@@ -5,6 +5,7 @@
 #include <memory>
 #include <vector>
 
+#include "../mwbase/luamanager.hpp"
 #include "aipackagetypeid.hpp"
 #include "aistate.hpp"
 
@@ -120,6 +121,7 @@ namespace MWMechanics
 
         /// Is the actor fleeing?
         bool isFleeing() const;
+        bool isBrutalFleeing() const; // Dark Messiah's timed flight, not the vanilla decision
 
         /// Removes all packages using the specified id.
         void removePackagesById(AiPackageTypeId id);
@@ -148,6 +150,10 @@ namespace MWMechanics
         /// Execute current package, switching if needed.
         void execute(const MWWorld::Ptr& actor, CharacterController& characterController, float duration,
             bool outOfRange = false);
+
+        /// Run Brutal Morrowind's tactical combat overlay when an external Lua AI disables native AI.
+        int executeBrutalExternalAI(const MWWorld::Ptr& actor, CharacterController& characterController,
+            float duration, const MWBase::LuaManager::ActorControls& luaControls);
 
         /// Simulate the passing of time using the currently active AI package
         void fastForward(const MWWorld::Ptr& actor);

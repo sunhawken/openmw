@@ -381,10 +381,30 @@ namespace ESM
             record.blank();
             record.mLastHitAttemptObject = generateRandomRefId();
             record.mLastHitObject = generateRandomRefId();
+            record.mBrutalFleeUntil = 1234.56789;
             CreatureStats result;
             saveAndLoadRecord(record, GetParam(), result);
             EXPECT_EQ(record.mLastHitAttemptObject, result.mLastHitAttemptObject);
             EXPECT_EQ(record.mLastHitObject, result.mLastHitObject);
+            EXPECT_EQ(record.mBrutalFleeUntil, result.mBrutalFleeUntil);
+        }
+
+        TEST_P(Esm3SaveLoadRecordTest, creatureStatsWithoutRetreatShouldClearDeadline)
+        {
+            CreatureStats record;
+            record.blank();
+            CreatureStats result;
+            result.mBrutalFleeUntil = 1234.56789;
+            saveAndLoadRecord(record, GetParam(), result);
+            EXPECT_EQ(result.mBrutalFleeUntil, 0.0);
+        }
+
+        TEST_F(Esm3SaveLoadRecordTest, creatureStatsBlankShouldClearRetreat)
+        {
+            CreatureStats record;
+            record.mBrutalFleeUntil = 1234.56789;
+            record.blank();
+            EXPECT_EQ(record.mBrutalFleeUntil, 0.0);
         }
 
         TEST_P(Esm3SaveLoadRecordTest, containerShouldNotChange)

@@ -1,5 +1,7 @@
 #ifndef GAME_MWBASE_WORLD_H
 #define GAME_MWBASE_WORLD_H
+#include <optional>
+
 #include <map>
 
 #include "rotationflags.hpp"
@@ -13,6 +15,7 @@
 #include <components/misc/rng.hpp>
 #include <components/vfs/pathutil.hpp>
 
+#include "../mwworld/detachedfragment.hpp"
 #include "../mwworld/doorstate.hpp"
 #include "../mwworld/globalvariablename.hpp"
 #include "../mwworld/ptr.hpp"
@@ -65,6 +68,7 @@ namespace MWPhysics
 {
     class RayCastingResult;
     class RayCastingInterface;
+    struct HeldObjectInfo;
 }
 
 namespace MWRender
@@ -139,7 +143,6 @@ namespace MWBase
 
         virtual void readRecord(ESM::ESMReader& reader, uint32_t type) = 0;
 
-        virtual void useDeathCamera() = 0;
 
         virtual void setWaterHeight(const float height) = 0;
 
@@ -307,15 +310,18 @@ namespace MWBase
         /// obstructed).
 
         virtual bool canStartNpcRagdoll(const MWWorld::Ptr& ptr) = 0;
-        virtual bool startNpcRagdoll(const MWWorld::Ptr& ptr, const osg::Vec3f& kick) = 0;
+        virtual bool startNpcRagdoll(const MWWorld::Ptr& ptr, const osg::Vec3f& kick,
+            const std::optional<osg::Vec3f>& contact = std::nullopt, const std::string& savedPose = {},
+            bool fromSave = false) = 0;
         virtual bool startNpcDecapitation(const MWWorld::Ptr& ptr, const osg::Vec3f& kick,
-            const osg::Vec3f& cutDirection) = 0;
+            const osg::Vec3f& cutDirection, bool corpseCut = false) = 0;
         virtual bool startNpcBisection(const MWWorld::Ptr& ptr, const osg::Vec3f& kick,
-            const osg::Vec3f& cutDirection, const std::string& savedPose = {}) = 0;
+            const osg::Vec3f& cutDirection, const std::string& savedPose = {}, bool corpseCut = false) = 0;
         virtual std::string getNpcBisectionPoseData(const MWWorld::Ptr& ptr) const = 0;
         virtual bool startNpcLimbSevering(const MWWorld::Ptr& ptr, unsigned mask, const osg::Vec3f& kick,
-            const osg::Vec3f& cutDirection, const std::string& savedPose = {}) = 0;
+            const osg::Vec3f& cutDirection, const std::string& savedPose = {}, bool corpseCut = false) = 0;
         virtual std::string getNpcLimbSeveringPoseData(const MWWorld::Ptr& ptr) const = 0;
+        virtual std::string getNpcRagdollPoseData(const MWWorld::Ptr& ptr) const = 0;
         virtual unsigned getNpcSeveredLimbsMask(const MWWorld::Ptr& ptr) const = 0;
         // knockDown: a living ragdoll fall on open ground (Dark Messiah's chancetofall).
         // slideTrip: the sliding boot enters at the shins; other knockdowns use the chest.
@@ -325,18 +331,46 @@ namespace MWBase
             = 0;
         virtual bool applyNpcSuperKick(const MWWorld::Ptr& ptr, const osg::Vec3f& kick,
             const MWWorld::Ptr& attacker, std::uint64_t kickId) = 0;
+        // A surviving charged melee hit only falls over a ledge, never over furniture.
+        virtual bool applyNpcMeleeLedgePush(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity,
+            const MWWorld::Ptr& attacker) = 0;
         virtual std::map<std::string, double> getNpcSuperKickState(const MWWorld::Ptr& ptr) const = 0;
         virtual std::vector<osg::Vec3f> getNpcRagdollDynamics(const MWWorld::Ptr& ptr) const = 0;
+        virtual bool isNpcGroundedRagdoll(const MWWorld::Ptr& ptr) const = 0;
         virtual std::vector<osg::Vec3f> getNpcRagdollState(const MWWorld::Ptr& ptr) const = 0;
         virtual std::map<std::string, double> getNpcRagdollEnhancementState(const MWWorld::Ptr& ptr) const = 0;
-        virtual void releaseNpcRagdollEquipment(const MWWorld::Ptr& ptr) = 0;
+        virtual void releaseNpcRagdollEquipment(const MWWorld::Ptr& ptr, bool afterKnockdown = false) = 0;
+        virtual bool disarmNpcWeapon(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity) = 0;
+        virtual bool disarmNpcShield(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity) = 0;
+        /// Enabled weapons and armor lying in the active cells within \a radius of \a center.
+        virtual void getLooseEquipmentInRange(
+            const osg::Vec3f& center, float radius, std::vector<MWWorld::Ptr>& out) = 0;
         virtual std::vector<MWWorld::RagdollDroppedItem> getNpcRagdollDroppedItems(const MWWorld::Ptr& ptr) const = 0;
         virtual std::vector<osg::Vec3f> getReleasedEquipmentState(const MWWorld::Ptr& ptr) const = 0;
         virtual bool applyNpcRagdollImpact(const MWWorld::Ptr& ptr, std::size_t part, const osg::Vec3f& point,
             const osg::Vec3f& impulse, std::uint64_t id) = 0;
+        virtual bool applyNpcRagdollGroundFinisherImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& point,
+            float strength, bool pullOut) = 0;
+        virtual bool applyMeleeRagdollHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, int attackType,
+            float attackStrength, bool charged, bool weak, bool slashRight,
+            const osg::Vec3f& origin, const osg::Vec3f& forward, float reach) = 0;
+        virtual bool applyMeleePropHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon, int attackType,
+            float attackStrength, bool charged, bool weak, bool slashRight,
+            const osg::Vec3f& origin, const osg::Vec3f& forward, float reach) = 0;
         virtual MWWorld::Ptr kickNpcRagdoll(const osg::Vec3f& origin, const osg::Vec3f& forward, float reach,
             float minimumDot, const osg::Vec3f& velocity, bool& headHit, osg::Vec3f& hitPoint, std::size_t& hitPart) = 0;
-        virtual void applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass) = 0;
+        virtual void applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass,
+            const std::optional<osg::Vec3f>& contactOrigin = std::nullopt) = 0;
+        virtual bool canHoldObject(const MWWorld::ConstPtr& ptr) const = 0;
+        virtual std::pair<MWWorld::Ptr, unsigned> findDetachedGrabFragment(const MWWorld::Ptr& player,
+            const osg::Vec3f& from, const osg::Vec3f& to) const = 0;
+        virtual bool holdObject(const MWWorld::Ptr& ptr, const MWWorld::Ptr& holder,
+            MWPhysics::HeldObjectInfo* info = nullptr, unsigned fragment = 0) = 0;
+        virtual bool releaseHeldObject(const MWWorld::Ptr& holder, const osg::Vec3f& eyePos, const osg::Vec3f& throwDir,
+            float throwSpeed, bool adrenaline, std::uint64_t throwId = 0) = 0;
+        virtual void forceDropHeldObject() = 0;
+        virtual bool wakeDynamicProp(const MWWorld::Ptr& ptr) { return false; }
+        virtual MWWorld::Ptr getHeldObject() const = 0;
         virtual void syncDynamicObject(const MWWorld::Ptr& ptr, const osg::Vec3f& position, const osg::Quat& rotation,
             const osg::Vec3f& renderedPosition, const osg::Quat& renderedRotation, bool authoritativeChanged) = 0;
         virtual void queueMovement(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity) = 0;
@@ -673,6 +707,11 @@ namespace MWBase
         virtual MWWorld::DateTimeManager* getTimeManager() = 0;
 
         virtual void setActorActive(const MWWorld::Ptr& ptr, bool value) = 0;
+
+        virtual float getMinDetachedFragmentDistance(const MWWorld::Ptr& ptr, const osg::Vec3f& from) const = 0;
+
+        virtual MWWorld::DetachedFragmentValues getDetachedFragmentDistances(
+            const MWWorld::Ptr& ptr, const osg::Vec3f& from) const = 0;
     };
 }
 

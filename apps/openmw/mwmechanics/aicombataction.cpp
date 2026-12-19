@@ -2,6 +2,7 @@
 
 #include <components/esm3/loadench.hpp>
 #include <components/esm3/loadmgef.hpp>
+#include <components/settings/values.hpp>
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
@@ -159,7 +160,7 @@ namespace MWMechanics
         return mWeapon.get<ESM::Weapon>()->mBase;
     }
 
-    std::unique_ptr<Action> prepareNextAction(const MWWorld::Ptr& actor, const MWWorld::Ptr& enemy)
+    std::unique_ptr<Action> chooseNextAction(const MWWorld::Ptr& actor, const MWWorld::Ptr& enemy)
     {
         Spells& spells = actor.getClass().getCreatureStats(actor).getSpells();
 
@@ -169,7 +170,6 @@ namespace MWMechanics
         std::unique_ptr<Action> bestAction = std::make_unique<ActionWeapon>(MWWorld::Ptr());
         if (actor.getClass().isNpc() && actor.getClass().getNpcStats(actor).isWerewolf())
         {
-            bestAction->prepare(actor);
             return bestAction;
         }
 
@@ -239,13 +239,39 @@ namespace MWMechanics
             }
         }
 
+        // A pure spellcaster must not switch to fists and charge the enemy just
+        // because its last spell is still ticking. Keep the spell's combat range
+        // while waiting; AiCombat will only press cast once the effect permits it.
+        // A usable weapon or another ready action still takes precedence.
+        if (bestActionRating <= 0.f && Settings::game().mBrutalEnabled && actor.getClass().isNpc()
+            && actor != getPlayer())
+        {
+            for (const ESM::Spell* spell : spells)
+            {
+                if (!(getRangeTypes(spell->mEffects) & (RangeTypes::Touch | RangeTypes::Target)))
+                    continue;
+                const float rating = rateSpell(spell, actor, enemy, true, false);
+                if (rating > bestActionRating)
+                {
+                    bestActionRating = rating;
+                    bestAction = std::make_unique<ActionSpell>(spell->mId);
+                    antiFleeRating = vanillaRateSpell(spell, actor, enemy);
+                }
+            }
+        }
+
         if (makeFleeDecision(actor, enemy, antiFleeRating))
             bestAction = std::make_unique<ActionFlee>();
 
-        if (bestAction.get())
-            bestAction->prepare(actor);
-
         return bestAction;
+    }
+
+    std::unique_ptr<Action> prepareNextAction(const MWWorld::Ptr& actor, const MWWorld::Ptr& enemy)
+    {
+        auto action = chooseNextAction(actor, enemy);
+        if (action)
+            action->prepare(actor);
+        return action;
     }
 
     float getBestActionRating(const MWWorld::Ptr& actor, const MWWorld::Ptr& enemy)

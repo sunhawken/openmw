@@ -12,6 +12,13 @@ file(GLOB UNITTEST_SRC_FILES
     mwworld/testptr.cpp
     mwworld/testweather.cpp
 
+    mwmechanics/testactiontiming.cpp
+
+    mwrender/testbrutalblood.cpp
+
+    mwphysics/testprojectileshield.cpp
+    mwphysics/testsettling.cpp
+
     mwdialogue/testkeywordsearch.cpp
 
     mwgui/tooltips.cpp

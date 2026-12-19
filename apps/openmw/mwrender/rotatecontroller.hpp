@@ -3,6 +3,11 @@
 
 #include <components/sceneutil/nodecallback.hpp>
 #include <osg/Quat>
+#include <osg/Vec3f>
+#include <osg/observer_ptr>
+#include <osg/MatrixTransform>
+
+#include <functional>
 
 namespace osg
 {
@@ -29,7 +34,34 @@ namespace MWRender
             mUseRotationPivot = true;
         }
 
+        void setPostPivotOffset(const osg::Vec3f& offset) { mPostPivotOffset = offset; }
+
+        void setPivotTarget(const osg::Node* target, float blend)
+        {
+            mPivotTarget = target;
+            mPivotTargetBlend = blend;
+        }
+
         void setRotationCarrier(const osg::MatrixTransform* carrier) { mRotationCarrier = carrier; }
+
+        // Optional additive-pose lifetime for bones whose animation may omit
+        // translation or the entire track. Restore before the next animation
+        // update, rather than feeding our previous output back into the rig.
+        void setTransientPose(bool enabled) { mTransientPose = enabled; }
+        bool restoreTransientPose();
+
+        /// Dynamic pivot in relativeTo space, evaluated during update traversal.
+        void setPivotProvider(std::function<osg::Vec3f()> provider)
+        {
+            mPivotProvider = std::move(provider);
+            mUseRotationPivot = true;
+        }
+
+        /// An extra offset evaluated during the update traversal, after nodes traversed earlier are posed.
+        void setOffsetProvider(std::function<osg::Vec3f()> provider) { mOffsetProvider = std::move(provider); }
+
+        /// Post-rotation and post-offset world-space position of the pivot applied on the latest update traversal.
+        const osg::Vec3f& getLastPostPivot() const { return mLastPostPivot; }
 
         const osg::Vec3f& getOffset() const { return mOffset; }
 
@@ -43,8 +75,17 @@ namespace MWRender
         bool mEnabled;
         osg::Vec3f mOffset;
         osg::Vec3f mRotationPivot;
+        osg::Vec3f mPostPivotOffset;
+        osg::Vec3f mLastPostPivot;
         bool mUseRotationPivot = false;
-        const osg::MatrixTransform* mRotationCarrier = nullptr;
+        osg::observer_ptr<const osg::Node> mPivotTarget;
+        float mPivotTargetBlend = 0.f;
+        osg::observer_ptr<const osg::MatrixTransform> mRotationCarrier;
+        bool mTransientPose = false;
+        osg::observer_ptr<osg::MatrixTransform> mSourceNode;
+        osg::Matrix mSourceMatrix;
+        std::function<osg::Vec3f()> mPivotProvider;
+        std::function<osg::Vec3f()> mOffsetProvider;
         osg::Quat mRotate;
         osg::Node* mRelativeTo;
     };

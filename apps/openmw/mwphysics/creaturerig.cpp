@@ -1,25 +1,61 @@
 #include "creaturerig.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <istream>
+#include <cstddef>
+#include <limits>
 #include <map>
-#include <sstream>
-#include <stdexcept>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Geometry/ConvexHullBuilder.h>
+#include <osg/Geometry>
+#include <osg/LightSource>
+#include <osg/MatrixTransform>
+#include <osg/NodeVisitor>
+#include <osg/PositionAttitudeTransform>
+
 #include <components/debug/debuglog.hpp>
 #include <components/esm3/loadcrea.hpp>
+#include <components/misc/resourcehelpers.hpp>
+#include <components/misc/strings/algorithm.hpp>
 #include <components/misc/strings/lower.hpp>
+#include <components/nifosg/nifloader.hpp>
 #include <components/resource/resourcesystem.hpp>
+#include <components/resource/scenemanager.hpp>
+#include <components/sceneutil/morphgeometry.hpp>
+#include <components/sceneutil/positionattitudetransform.hpp>
+#include <components/sceneutil/riggeometry.hpp>
 #include <components/vfs/manager.hpp>
 #include <components/vfs/pathutil.hpp>
+
 #include "../mwbase/environment.hpp"
+#include "../mwbase/world.hpp"
+#include "../mwmechanics/actorutil.hpp"
+#include "../mwmechanics/creaturestats.hpp"
+#include "../mwrender/actoranimation.hpp"
+#include "../mwrender/animation.hpp"
+#include "../mwworld/class.hpp"
 #include "../mwworld/livecellref.hpp"
 #include "../mwworld/ptr.hpp"
+
 namespace MWPhysics
 {
     namespace
     {
-        constexpr VFS::Path::NormalizedView sRigFile("brutal/creature_rigs.txt");
-        constexpr float sHumanMass = 64.f; // total mass of the NPC ragdoll
+        constexpr float sHumanMass = 64.f;
+        constexpr float sHumanVolume = 50000.f;
+        constexpr std::size_t sMaxParts = 18;
+        constexpr std::size_t sMaxHullVertices = 20;
+        constexpr float sMinHullThickness = 1.6f;
 
         std::string rigKey(std::string_view model)
         {
@@ -28,98 +64,2302 @@ namespace MWPhysics
             return key;
         }
 
-        std::vector<std::string> split(const std::string& line)
+        bool isFiniteVec(const osg::Vec3f& v)
         {
-            std::vector<std::string> fields;
-            std::stringstream stream(line);
-            std::string field;
-            while (std::getline(stream, field, '\t'))
-                fields.push_back(field);
-            return fields;
+            return std::isfinite(v.x()) && std::isfinite(v.y()) && std::isfinite(v.z());
         }
 
-        CreatureRigPart parsePart(const std::vector<std::string>& fields, std::size_t index)
+        bool isIgnoredNodeName(std::string_view name)
         {
-            if (fields.size() != 14)
-                throw std::runtime_error("expected 14 fields in a part line");
-            CreatureRigPart part;
-            part.mBone = fields[0];
-            part.mParent = std::stoi(fields[1]);
-            part.mCenter = osg::Vec3f(std::stof(fields[2]), std::stof(fields[3]), std::stof(fields[4]));
-            part.mAxis = osg::Vec3f(std::stof(fields[5]), std::stof(fields[6]), std::stof(fields[7]));
-            part.mHalfLength = std::stof(fields[8]);
-            part.mRadius = std::stof(fields[9]);
-            part.mMass = std::stof(fields[10]);
-            part.mSwing1 = std::stof(fields[11]);
-            part.mSwing2 = std::stof(fields[12]);
-            part.mTwist = std::stof(fields[13]);
-            if ((index == 0) != (part.mParent < 0) || part.mParent >= static_cast<int>(index) || part.mMass <= 0.f
-                || part.mRadius <= 0.f || part.mAxis.normalize() < 1e-3f)
-                throw std::runtime_error("invalid part " + part.mBone);
-            return part;
+            const std::string lower = Misc::StringUtils::lowerCase(name);
+            if (lower.empty())
+                return false;
+            constexpr std::array<std::string_view, 16> prefixes = {
+                "shadow",
+                "tri shadow",
+                "bounding box",
+                "rootcollisionnode",
+                "collision",
+                "attachlight",
+                "bip01 footsteps",
+                "weapon bone",
+                "shield bone",
+                "quiver",
+                "scabbard",
+                "__ndl_",
+                "particle",
+                "emitter",
+                "marker",
+                "editor",
+            };
+            for (const auto prefix : prefixes)
+                if (lower.starts_with(prefix))
+                    return true;
+            return false;
         }
 
-        std::map<std::string, CreatureRig> loadRigs()
+        bool containsAny(std::string_view lower, std::initializer_list<std::string_view> tokens)
         {
-            std::map<std::string, CreatureRig> rigs;
-            const auto* vfs = MWBase::Environment::get().getResourceSystem()->getVFS();
-            if (!vfs->exists(sRigFile))
-                return rigs;
-            const auto stream = vfs->get(sRigFile);
-            std::string line, model;
-            std::size_t remaining = 0;
-            CreatureRig current;
-            while (std::getline(*stream, line))
+            for (const auto token : tokens)
+                if (lower.find(token) != std::string_view::npos)
+                    return true;
+            return false;
+        }
+
+        // Canonical 3x3 symmetric eigensolver (Jacobi) for PCA axes & thin-sheet padding.
+        void pcaAxes(const std::vector<osg::Vec3f>& pts, const osg::Vec3f& mean,
+            std::array<osg::Vec3f, 3>& outAxes, std::array<float, 3>& outVars)
+        {
+            double cov[3][3] = {};
+            for (const auto& p : pts)
             {
-                if (!line.empty() && line.back() == '\r')
-                    line.pop_back();
-                if (line.empty() || line[0] == '#')
-                    continue;
-                const auto fields = split(line);
-                try
+                const double dx = p.x() - mean.x();
+                const double dy = p.y() - mean.y();
+                const double dz = p.z() - mean.z();
+                cov[0][0] += dx * dx;
+                cov[0][1] += dx * dy;
+                cov[0][2] += dx * dz;
+                cov[1][1] += dy * dy;
+                cov[1][2] += dy * dz;
+                cov[2][2] += dz * dz;
+            }
+            const double invN = pts.empty() ? 1.0 : 1.0 / static_cast<double>(pts.size());
+            cov[0][0] *= invN;
+            cov[0][1] *= invN;
+            cov[0][2] *= invN;
+            cov[1][1] *= invN;
+            cov[1][2] *= invN;
+            cov[2][2] *= invN;
+            cov[1][0] = cov[0][1];
+            cov[2][0] = cov[0][2];
+            cov[2][1] = cov[1][2];
+
+            double v[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+            for (int iter = 0; iter < 18; ++iter)
+            {
+                int p = 0, q = 1;
+                double maxOff = std::abs(cov[0][1]);
+                if (std::abs(cov[0][2]) > maxOff) { p = 0; q = 2; maxOff = std::abs(cov[0][2]); }
+                if (std::abs(cov[1][2]) > maxOff) { p = 1; q = 2; maxOff = std::abs(cov[1][2]); }
+                if (maxOff < 1e-10)
+                    break;
+                const double diff = cov[q][q] - cov[p][p];
+                const double t = std::abs(cov[p][q]) < 1e-18 ? 0.0
+                    : (std::abs(diff) < 1e-18 ? (cov[p][q] >= 0 ? 1.0 : -1.0)
+                                              : std::copysign(1.0 / (std::abs(diff / (2.0 * cov[p][q]))
+                                                                     + std::sqrt(1.0 + (diff / (2.0 * cov[p][q])) * (diff / (2.0 * cov[p][q])))),
+                                                    diff / (2.0 * cov[p][q])));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                const double tau = s / (1.0 + c);
+                const double h = t * cov[p][q];
+                cov[p][p] -= h;
+                cov[q][q] += h;
+                cov[p][q] = cov[q][p] = 0.0;
+                for (int r = 0; r < 3; ++r)
                 {
-                    if (remaining == 0)
-                    {
-                        if (fields.size() != 3 || fields[0] != "rig")
-                            throw std::runtime_error("expected a rig line");
-                        model = fields[1];
-                        remaining = std::stoul(fields[2]);
-                        current = {};
-                        if (remaining == 0)
-                            throw std::runtime_error("rig without parts");
+                    if (r == p || r == q)
                         continue;
-                    }
-                    CreatureRigPart part = parsePart(fields, current.mParts.size());
-                    current.mTotalMass += part.mMass;
-                    current.mParts.push_back(std::move(part));
-                    if (--remaining == 0)
-                        rigs.emplace(rigKey(model), std::move(current));
+                    const double g = cov[r][p];
+                    const double k = cov[r][q];
+                    cov[r][p] = cov[p][r] = g - s * (k + g * tau);
+                    cov[r][q] = cov[q][r] = k + s * (g - k * tau);
                 }
-                catch (const std::exception& error)
+                for (int r = 0; r < 3; ++r)
                 {
-                    Log(Debug::Error) << "Creature rig file rejected, creatures keep their death animations: "
-                                      << error.what() << " in: " << line;
-                    return {};
+                    const double g = v[r][p];
+                    const double k = v[r][q];
+                    v[r][p] = g - s * (k + g * tau);
+                    v[r][q] = k + s * (g - k * tau);
                 }
             }
-            Log(Debug::Info) << "Loaded " << rigs.size() << " creature ragdoll rigs";
-            return rigs;
+            std::array<int, 3> ord = { 0, 1, 2 };
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return cov[a][a] > cov[b][b]; });
+            for (int i = 0; i < 3; ++i)
+            {
+                const int idx = ord[i];
+                osg::Vec3f ax(static_cast<float>(v[0][idx]), static_cast<float>(v[1][idx]), static_cast<float>(v[2][idx]));
+                if (ax.normalize() < 1e-5f)
+                    ax = i == 0 ? osg::Vec3f(1, 0, 0) : (i == 1 ? osg::Vec3f(0, 1, 0) : osg::Vec3f(0, 0, 1));
+                outAxes[i] = ax;
+                outVars[i] = static_cast<float>(std::max(0.0, cov[idx][idx]));
+            }
+        }
+
+        const std::vector<osg::Vec3f>& fibonacciDirections()
+        {
+            static const std::vector<osg::Vec3f> dirs = []() {
+                std::vector<osg::Vec3f> out;
+                constexpr int count = 38;
+                out.reserve(count + 6);
+                out.emplace_back(1, 0, 0);
+                out.emplace_back(-1, 0, 0);
+                out.emplace_back(0, 1, 0);
+                out.emplace_back(0, -1, 0);
+                out.emplace_back(0, 0, 1);
+                out.emplace_back(0, 0, -1);
+                constexpr float goldenAngle = 2.39996322972865332f;
+                for (int i = 0; i < count; ++i)
+                {
+                    const float z = 1.f - 2.f * (static_cast<float>(i) + 0.5f) / static_cast<float>(count);
+                    const float r = std::sqrt(std::max(0.f, 1.f - z * z));
+                    const float theta = goldenAngle * static_cast<float>(i);
+                    out.emplace_back(r * std::cos(theta), r * std::sin(theta), z);
+                }
+                return out;
+            }();
+            return dirs;
+        }
+
+        CreatureHull makeFallbackBoxHull(const osg::Vec3f& center, const osg::Vec3f& halfExtents)
+        {
+            const osg::Vec3f he(std::max(halfExtents.x(), 1.2f), std::max(halfExtents.y(), 1.2f), std::max(halfExtents.z(), 1.2f));
+            CreatureHull hull;
+            hull.mCenter = center;
+            hull.mVolume = 8.f * he.x() * he.y() * he.z();
+            hull.mMinThickness = std::min({ he.x(), he.y(), he.z() });
+            hull.mVertices.reserve(8);
+            for (int sx : { -1, 1 })
+                for (int sy : { -1, 1 })
+                    for (int sz : { -1, 1 })
+                        hull.mVertices.emplace_back(center.x() + sx * he.x(), center.y() + sy * he.y(), center.z() + sz * he.z());
+            return hull;
+        }
+
+        // Compute an exact, bounded-vertex, non-degenerate 3D convex hull with exact polyhedron volume.
+        CreatureHull computeConvexHull(const std::vector<osg::Vec3f>& rawPoints, float minThickness = sMinHullThickness)
+        {
+            if (rawPoints.size() < 4)
+            {
+                osg::Vec3f mean(0, 0, 0);
+                for (const auto& p : rawPoints)
+                    mean += p;
+                if (!rawPoints.empty())
+                    mean /= static_cast<float>(rawPoints.size());
+                return makeFallbackBoxHull(mean, osg::Vec3f(2.f, 2.f, 2.f));
+            }
+
+            // Deduplicate / thin large clouds gently while preserving all outer extremes.
+            std::vector<osg::Vec3f> pts;
+            if (rawPoints.size() > 700)
+            {
+                osg::Vec3f lo = rawPoints[0], hi = rawPoints[0];
+                for (const auto& p : rawPoints)
+                {
+                    lo.x() = std::min(lo.x(), p.x()); lo.y() = std::min(lo.y(), p.y()); lo.z() = std::min(lo.z(), p.z());
+                    hi.x() = std::max(hi.x(), p.x()); hi.y() = std::max(hi.y(), p.y()); hi.z() = std::max(hi.z(), p.z());
+                }
+                const float cell = std::max((hi - lo).length() / 40.f, 0.25f);
+                const float invCell = 1.f / cell;
+                using Cell = std::tuple<int, int, int>;
+                std::vector<std::pair<Cell, std::size_t>> cells;
+                cells.reserve(rawPoints.size());
+                for (std::size_t i = 0; i < rawPoints.size(); ++i)
+                {
+                    const auto& p = rawPoints[i];
+                    cells.emplace_back(Cell(static_cast<int>(std::floor(p.x() * invCell)),
+                        static_cast<int>(std::floor(p.y() * invCell)),
+                        static_cast<int>(std::floor(p.z() * invCell))), i);
+                }
+                std::sort(cells.begin(), cells.end());
+                pts.reserve(cells.size());
+                for (std::size_t i = 0; i < cells.size(); ++i)
+                    if (i == 0 || cells[i].first != cells[i - 1].first)
+                        pts.push_back(rawPoints[cells[i].second]);
+                // Always retain exact extremes along Fibonacci directions so silhouette never shrinks.
+                for (const auto& d : fibonacciDirections())
+                {
+                    float bestDot = -std::numeric_limits<float>::infinity();
+                    osg::Vec3f bestPt = rawPoints[0];
+                    for (const auto& p : rawPoints)
+                    {
+                        const float proj = p * d;
+                        if (proj > bestDot) { bestDot = proj; bestPt = p; }
+                    }
+                    pts.push_back(bestPt);
+                }
+            }
+            else
+                pts = rawPoints;
+
+            // Ensure minimum thickness along thin axes (wings, shields, flat shells) so GJK/EPA is rock solid.
+            osg::Vec3f mean(0, 0, 0);
+            for (const auto& p : pts)
+                mean += p;
+            mean /= static_cast<float>(pts.size());
+            std::array<osg::Vec3f, 3> axes;
+            std::array<float, 3> vars;
+            pcaAxes(pts, mean, axes, vars);
+            std::array<float, 3> minP = { 1e30f, 1e30f, 1e30f };
+            std::array<float, 3> maxP = { -1e30f, -1e30f, -1e30f };
+            for (const auto& p : pts)
+            {
+                const osg::Vec3f d = p - mean;
+                for (int a = 0; a < 3; ++a)
+                {
+                    const float proj = d * axes[a];
+                    minP[a] = std::min(minP[a], proj);
+                    maxP[a] = std::max(maxP[a], proj);
+                }
+            }
+            std::array<float, 3> extents = { maxP[0] - minP[0], maxP[1] - minP[1], maxP[2] - minP[2] };
+            for (int a = 0; a < 3; ++a)
+            {
+                if (extents[a] < minThickness)
+                {
+                    const float pad = 0.5f * (minThickness - extents[a]);
+                    const std::size_t origCount = pts.size();
+                    pts.reserve(origCount + 16);
+                    // Pad extreme points along the other two axes so the hull becomes a clean thick plate.
+                    const osg::Vec3f offset = axes[a] * pad;
+                    for (std::size_t k = 0; k < origCount; k += std::max<std::size_t>(1, origCount / 24))
+                    {
+                        pts.push_back(pts[k] + offset);
+                        pts.push_back(pts[k] - offset);
+                    }
+                    extents[a] = minThickness;
+                }
+            }
+
+            // Jolt's hull builder (the engine's own physics library); a hull needs at least 4 live faces
+            JPH::Array<JPH::Vec3> positions;
+            positions.reserve(pts.size());
+            for (const osg::Vec3f& p : pts)
+                positions.push_back(JPH::Vec3(p.x(), p.y(), p.z()));
+            JPH::ConvexHullBuilder builder(positions);
+            const char* hullError = nullptr;
+            const auto built = builder.Initialize(std::numeric_limits<int>::max(), 1e-3f, hullError);
+            std::vector<osg::Vec3f> hullVertices;
+            std::size_t liveFaces = 0;
+            if (built == JPH::ConvexHullBuilder::EResult::Success
+                || built == JPH::ConvexHullBuilder::EResult::MaxVerticesReached)
+            {
+                std::vector<char> used(positions.size(), 0);
+                for (const JPH::ConvexHullBuilder::Face* face : builder.GetFaces())
+                {
+                    if (face->mRemoved)
+                        continue;
+                    ++liveFaces;
+                    const JPH::ConvexHullBuilder::Edge* edge = face->mFirstEdge;
+                    do
+                    {
+                        used[edge->mStartIdx] = 1;
+                        edge = edge->mNextEdge;
+                    } while (edge != face->mFirstEdge);
+                }
+                for (std::size_t i = 0; i < positions.size(); ++i)
+                    if (used[i])
+                        hullVertices.push_back(pts[i]);
+            }
+            if (hullVertices.size() < 4 || liveFaces < 4)
+            {
+                const osg::Vec3f half(std::max(0.5f * extents[0], 1.2f),
+                    std::max(0.5f * extents[1], 1.2f), std::max(0.5f * extents[2], 1.2f));
+                return makeFallbackBoxHull(mean, half);
+            }
+
+            // Exact convex polyhedron volume and volumetric centroid
+            JPH::Vec3 centerOfMass;
+            float totalVol = 0.f;
+            builder.GetCenterOfMassAndVolume(centerOfMass, totalVol);
+
+            CreatureHull hull;
+            if (std::abs(totalVol) < 1e-3f || !std::isfinite(totalVol))
+            {
+                const osg::Vec3f half(std::max(0.5f * extents[0], 1.2f),
+                    std::max(0.5f * extents[1], 1.2f), std::max(0.5f * extents[2], 1.2f));
+                return makeFallbackBoxHull(mean, half);
+            }
+            hull.mVolume = std::abs(totalVol);
+            hull.mCenter = osg::Vec3f(centerOfMass.GetX(), centerOfMass.GetY(), centerOfMass.GetZ());
+            hull.mMinThickness = std::max(0.5f * std::min({ extents[0], extents[1], extents[2] }), 0.8f);
+
+            const int numHullVerts = static_cast<int>(hullVertices.size());
+            if (static_cast<std::size_t>(numHullVerts) <= sMaxHullVertices)
+                hull.mVertices = std::move(hullVertices);
+            else
+            {
+                // Keep exact extremal hull vertices across uniform sphere directions (preserves tips & contact faces).
+                std::set<int> chosen;
+                for (const auto& d : fibonacciDirections())
+                {
+                    int bestIdx = 0;
+                    float bestDot = -std::numeric_limits<float>::infinity();
+                    for (int i = 0; i < numHullVerts; ++i)
+                    {
+                        const float proj = hullVertices[i] * d;
+                        if (proj > bestDot) { bestDot = proj; bestIdx = i; }
+                    }
+                    chosen.insert(bestIdx);
+                }
+                hull.mVertices.reserve(chosen.size());
+                for (int idx : chosen)
+                    hull.mVertices.push_back(hullVertices[idx]);
+            }
+            return hull;
+        }
+
+        // Fast 2-means spatial bisection seeded along principal axis.
+        bool splitTwoMeans(const std::vector<osg::Vec3f>& pts, std::vector<osg::Vec3f>& outA, std::vector<osg::Vec3f>& outB)
+        {
+            if (pts.size() < 16)
+                return false;
+            osg::Vec3f mean(0, 0, 0);
+            for (const auto& p : pts)
+                mean += p;
+            mean /= static_cast<float>(pts.size());
+            std::array<osg::Vec3f, 3> axes;
+            std::array<float, 3> vars;
+            pcaAxes(pts, mean, axes, vars);
+            float minP = 1e30f, maxP = -1e30f;
+            osg::Vec3f cA = mean, cB = mean;
+            for (const auto& p : pts)
+            {
+                const float proj = (p - mean) * axes[0];
+                if (proj < minP) { minP = proj; cA = p; }
+                if (proj > maxP) { maxP = proj; cB = p; }
+            }
+            if ((cB - cA).length2() < 4.f)
+                return false;
+
+            std::vector<uint8_t> assign(pts.size(), 0);
+            for (int iter = 0; iter < 8; ++iter)
+            {
+                osg::Vec3f sumA(0, 0, 0), sumB(0, 0, 0);
+                std::size_t nA = 0, nB = 0;
+                for (std::size_t i = 0; i < pts.size(); ++i)
+                {
+                    if ((pts[i] - cA).length2() <= (pts[i] - cB).length2())
+                    {
+                        assign[i] = 0;
+                        sumA += pts[i];
+                        ++nA;
+                    }
+                    else
+                    {
+                        assign[i] = 1;
+                        sumB += pts[i];
+                        ++nB;
+                    }
+                }
+                if (nA < 6 || nB < 6)
+                    return false;
+                cA = sumA / static_cast<float>(nA);
+                cB = sumB / static_cast<float>(nB);
+            }
+            outA.clear();
+            outB.clear();
+            outA.reserve(pts.size() / 2);
+            outB.reserve(pts.size() / 2);
+            for (std::size_t i = 0; i < pts.size(); ++i)
+                (assign[i] == 0 ? outA : outB).push_back(pts[i]);
+            return outA.size() >= 6 && outB.size() >= 6;
+        }
+
+        struct LocalGroup
+        {
+            std::string mSource;
+            bool mSkinned = false;
+            std::vector<osg::Vec3f> mPoints;
+        };
+
+        std::vector<osg::Vec3f> removeIsolatedOutliers(const std::vector<osg::Vec3f>& pts)
+        {
+            if (pts.size() < 20)
+                return pts;
+            std::vector<float> xs, ys, zs;
+            xs.reserve(pts.size()); ys.reserve(pts.size()); zs.reserve(pts.size());
+            for (const auto& p : pts) { xs.push_back(p.x()); ys.push_back(p.y()); zs.push_back(p.z()); }
+            auto med = [](std::vector<float>& v) {
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                return v[v.size() / 2];
+            };
+            const osg::Vec3f median(med(xs), med(ys), med(zs));
+            std::vector<float> dists;
+            dists.reserve(pts.size());
+            for (const auto& p : pts)
+                dists.push_back((p - median).length());
+            std::vector<float> sortedD = dists;
+            std::nth_element(sortedD.begin(), sortedD.begin() + (sortedD.size() * 9) / 10, sortedD.end());
+            const float p90 = std::max(sortedD[(sortedD.size() * 9) / 10], 2.f);
+            const float thresh = p90 * 4.0f;
+            const float neighSq = (p90 * 0.5f) * (p90 * 0.5f);
+            if (std::none_of(dists.begin(), dists.end(), [thresh](float d) { return d > thresh; }))
+                return pts;
+            using Cell = std::tuple<int, int, int>;
+            const float invCell = 1.f / std::sqrt(neighSq);
+            const auto cellOf = [invCell](const osg::Vec3f& p) {
+                return Cell(static_cast<int>(std::floor(p.x() * invCell)),
+                    static_cast<int>(std::floor(p.y() * invCell)),
+                    static_cast<int>(std::floor(p.z() * invCell)));
+            };
+            std::map<Cell, std::vector<std::size_t>> buckets;
+            for (std::size_t i = 0; i < pts.size(); ++i)
+                buckets[cellOf(pts[i])].push_back(i);
+            std::vector<osg::Vec3f> clean;
+            clean.reserve(pts.size());
+            for (std::size_t i = 0; i < pts.size(); ++i)
+            {
+                if (dists[i] <= thresh)
+                {
+                    clean.push_back(pts[i]);
+                    continue;
+                }
+                int neighbors = 0;
+                const auto [cx, cy, cz] = cellOf(pts[i]);
+                for (int x = -1; x <= 1 && neighbors < 2; ++x)
+                    for (int y = -1; y <= 1 && neighbors < 2; ++y)
+                        for (int z = -1; z <= 1 && neighbors < 2; ++z)
+                            if (const auto bucket = buckets.find(Cell(cx + x, cy + y, cz + z)); bucket != buckets.end())
+                                for (const auto j : bucket->second)
+                                    if (i != j && (pts[i] - pts[j]).length2() <= neighSq && ++neighbors >= 2)
+                                        break;
+                if (neighbors >= 2)
+                    clean.push_back(pts[i]);
+            }
+            return clean.size() >= 8 ? clean : pts;
+        }
+
+        // A second hull multiplies narrowphase work. Reserve compounds for
+        // pronounced concavity, while retaining the finer aquatic tentacles:
+        // bridging their gaps can interlock adjacent chains on land.
+        std::vector<CreatureHull> buildPartHulls(
+            const std::vector<LocalGroup>& groups, float fallbackRadius, float minThickness, bool simplifyCompounds)
+        {
+            std::vector<osg::Vec3f> allPts;
+            std::size_t totalCount = 0;
+            for (const auto& g : groups)
+                totalCount += g.mPoints.size();
+            allPts.reserve(totalCount);
+            for (const auto& g : groups)
+                allPts.insert(allPts.end(), g.mPoints.begin(), g.mPoints.end());
+
+            if (allPts.size() < 4)
+            {
+                const float r = std::clamp(fallbackRadius, 1.5f, 5.f);
+                return { makeFallbackBoxHull(osg::Vec3f(0, 0, 0), osg::Vec3f(r, r, r)) };
+            }
+
+            allPts = removeIsolatedOutliers(allPts);
+            CreatureHull single = computeConvexHull(allPts, minThickness);
+            if (allPts.size() < 24 || single.mVolume < 64.f)
+                return { std::move(single) };
+
+            float bestRatio = 1.0f;
+            std::vector<CreatureHull> bestSplit;
+
+            auto consider = [&](std::vector<CreatureHull>&& candidate, float maxAcceptRatio) {
+                if (candidate.size() < 2 || candidate.size() > 4)
+                    return;
+                float volSum = 0.f;
+                for (const auto& h : candidate)
+                    volSum += h.mVolume;
+                const float ratio = volSum / std::max(single.mVolume, 1.f);
+                if (ratio < maxAcceptRatio && ratio < bestRatio)
+                {
+                    bestRatio = ratio;
+                    bestSplit = std::move(candidate);
+                }
+            };
+
+            // Candidate A: Natural sub-group split (distinct merged sub-bones / rigid attachments).
+            if (groups.size() >= 2)
+            {
+                std::vector<std::vector<osg::Vec3f>> clusters;
+                std::vector<osg::Vec3f> centroids;
+                std::vector<osg::Vec3f> leftover;
+                for (const auto& g : groups)
+                {
+                    if (g.mPoints.size() >= 8)
+                    {
+                        osg::Vec3f c(0, 0, 0);
+                        for (const auto& p : g.mPoints) c += p;
+                        c /= static_cast<float>(g.mPoints.size());
+                        clusters.push_back(g.mPoints);
+                        centroids.push_back(c);
+                    }
+                    else
+                        leftover.insert(leftover.end(), g.mPoints.begin(), g.mPoints.end());
+                }
+                if (!leftover.empty() && !clusters.empty())
+                {
+                    osg::Vec3f lc(0, 0, 0);
+                    for (const auto& p : leftover) lc += p;
+                    lc /= static_cast<float>(leftover.size());
+                    std::size_t nearest = 0;
+                    float bestD = std::numeric_limits<float>::infinity();
+                    for (std::size_t i = 0; i < centroids.size(); ++i)
+                    {
+                        const float d = (centroids[i] - lc).length2();
+                        if (d < bestD) { bestD = d; nearest = i; }
+                    }
+                    clusters[nearest].insert(clusters[nearest].end(), leftover.begin(), leftover.end());
+                }
+                while (clusters.size() > 2)
+                {
+                    std::size_t bi = 0, bj = 1;
+                    float bestD = std::numeric_limits<float>::infinity();
+                    for (std::size_t i = 0; i < clusters.size(); ++i)
+                        for (std::size_t j = i + 1; j < clusters.size(); ++j)
+                        {
+                            const float d = (centroids[i] - centroids[j]).length2();
+                            if (d < bestD) { bestD = d; bi = i; bj = j; }
+                        }
+                    clusters[bi].insert(clusters[bi].end(), clusters[bj].begin(), clusters[bj].end());
+                    osg::Vec3f c(0, 0, 0);
+                    for (const auto& p : clusters[bi]) c += p;
+                    centroids[bi] = c / static_cast<float>(clusters[bi].size());
+                    clusters.erase(clusters.begin() + static_cast<std::ptrdiff_t>(bj));
+                    centroids.erase(centroids.begin() + static_cast<std::ptrdiff_t>(bj));
+                }
+                if (clusters.size() >= 2)
+                {
+                    std::vector<CreatureHull> hulls;
+                    hulls.reserve(clusters.size());
+                    for (const auto& cl : clusters)
+                        hulls.push_back(computeConvexHull(cl, minThickness));
+                    consider(std::move(hulls), simplifyCompounds ? 0.58f : 0.70f);
+                }
+            }
+
+            // Candidate B: Core + Protrusion lobes (horned/antlered skulls, winged forearms, snouts).
+            {
+                std::vector<float> xs, ys, zs;
+                xs.reserve(allPts.size()); ys.reserve(allPts.size()); zs.reserve(allPts.size());
+                for (const auto& p : allPts) { xs.push_back(p.x()); ys.push_back(p.y()); zs.push_back(p.z()); }
+                auto med = [](std::vector<float>& v) {
+                    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                    return v[v.size() / 2];
+                };
+                const osg::Vec3f median(med(xs), med(ys), med(zs));
+                std::vector<float> dists;
+                dists.reserve(allPts.size());
+                float maxD = 0.f;
+                for (const auto& p : allPts)
+                {
+                    const float d = (p - median).length();
+                    dists.push_back(d);
+                    maxD = std::max(maxD, d);
+                }
+                std::vector<float> sortedD = dists;
+                std::nth_element(sortedD.begin(), sortedD.begin() + (sortedD.size() * 60) / 100, sortedD.end());
+                const float r60 = std::max(sortedD[(sortedD.size() * 60) / 100], 2.f);
+                if (maxD > 1.48f * r60)
+                {
+                    std::vector<osg::Vec3f> corePts, extPts;
+                    corePts.reserve(allPts.size());
+                    extPts.reserve(allPts.size() / 2);
+                    for (std::size_t i = 0; i < allPts.size(); ++i)
+                    {
+                        if (dists[i] <= 1.12f * r60)
+                            corePts.push_back(allPts[i]);
+                        if (dists[i] > 1.00f * r60)
+                            extPts.push_back(allPts[i]);
+                    }
+                    if (corePts.size() >= 8 && extPts.size() >= 8)
+                    {
+                        CreatureHull coreHull = computeConvexHull(corePts, minThickness);
+                        CreatureHull extHull = computeConvexHull(extPts, minThickness);
+                        std::vector<CreatureHull> twoHulls;
+                        twoHulls.push_back(std::move(coreHull));
+                        twoHulls.push_back(std::move(extHull));
+                        consider(std::move(twoHulls), simplifyCompounds ? 0.58f : 0.72f);
+                    }
+                }
+            }
+
+            // Candidate C: Single 2-means spatial bisection (L-shapes, V-shapes, horns, snouts, bent wings).
+            // Cap at 2 child hulls per part so nearly-convex limbs remain single btConvexHullShapes
+            // instead of heavy multi-hull btCompoundShapes on triangle-mesh floors.
+            {
+                std::vector<osg::Vec3f> aPts, bPts;
+                if (splitTwoMeans(allPts, aPts, bPts))
+                {
+                    CreatureHull hA = computeConvexHull(aPts, minThickness);
+                    CreatureHull hB = computeConvexHull(bPts, minThickness);
+                    const float ratio = simplifyCompounds ? 0.58f : 0.72f;
+                    if (hA.mVolume + hB.mVolume < ratio * single.mVolume)
+                    {
+                        std::vector<CreatureHull> hulls;
+                        hulls.push_back(std::move(hA));
+                        hulls.push_back(std::move(hB));
+                        consider(std::move(hulls), ratio);
+                    }
+                }
+            }
+
+            if (!bestSplit.empty())
+                return bestSplit;
+            return { std::move(single) };
+        }
+
+        // Extracts bind-pose bone hierarchy and all visible vertices (skinned + rigid) from an OSG template.
+        struct TemplateData
+        {
+            struct BoneNode
+            {
+                std::string mOriginalName;
+                std::string mParentLower;
+                osg::Matrixf mBindWorld;
+                std::vector<LocalGroup> mModelGroups; // vertices in model space!
+                bool mHasChildTransform = false;
+                bool mHasDirectDrawable = false;
+                bool mHasInlineController = false;
+            };
+            std::map<std::string, BoneNode, std::less<>> mBones;
+            std::vector<std::string> mOrder; // lowercased names in DFS preorder
+            std::set<std::string, std::less<>> mSkinBones; // lowercased
+        };
+
+        class TemplateExtractor : public osg::NodeVisitor
+        {
+        public:
+            TemplateExtractor()
+                : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
+            {
+                setNodeMaskOverride(~0u);
+            }
+
+            void extract(const osg::Node* root)
+            {
+                if (!root)
+                    return;
+                mCurModel.makeIdentity();
+                mCurBone.clear();
+                const_cast<osg::Node*>(root)->accept(*this);
+
+                // Now resolve all skinned RigGeometries with complete bind-pose bone lookup.
+                const std::function<std::optional<osg::Matrixf>(std::string_view)> boneWorld
+                    = [&](std::string_view name) -> std::optional<osg::Matrixf> {
+                    const std::string lower = Misc::StringUtils::lowerCase(name);
+                    if (const auto it = mData.mBones.find(lower); it != mData.mBones.end())
+                        return it->second.mBindWorld;
+                    return std::nullopt;
+                };
+                for (const auto& [rig, path] : mRigGeoms)
+                {
+                    const auto domVerts = rig->collectDominantBoneVertices(path, boneWorld);
+                    std::map<std::string, std::vector<osg::Vec3f>, std::less<>> byBone;
+                    for (const auto& dv : domVerts)
+                    {
+                        const std::string lower = Misc::StringUtils::lowerCase(dv.mBoneName);
+                        if (mData.mBones.contains(lower))
+                        {
+                            mData.mSkinBones.insert(lower);
+                            byBone[lower].push_back(dv.mPosition);
+                        }
+                    }
+                    for (auto& [lower, pts] : byBone)
+                    {
+                        if (!pts.empty())
+                            mData.mBones[lower].mModelGroups.push_back({ lower, true, std::move(pts) });
+                    }
+                }
+            }
+
+            void apply(osg::Node& node) override
+            {
+                if (std::string_view(node.libraryName()) == "osgParticle")
+                    return;
+                if (dynamic_cast<osg::LightSource*>(&node) != nullptr)
+                    return;
+                if (isIgnoredNodeName(node.getName()))
+                    return;
+                const bool prevHidden = mHidden;
+                if (isHiddenMask(node.getNodeMask()))
+                    mHidden = true;
+                traverse(node);
+                mHidden = prevHidden;
+            }
+
+            void apply(osg::Transform& transform) override
+            {
+                if (isIgnoredNodeName(transform.getName()))
+                    return;
+
+                const osg::Matrixf prevModel = mCurModel;
+                const std::string prevBone = mCurBone;
+                const bool prevHidden = mHidden;
+                if (isHiddenMask(transform.getNodeMask()))
+                    mHidden = true;
+
+                osg::Matrix localMat;
+                if (auto* mt = dynamic_cast<osg::MatrixTransform*>(&transform))
+                    localMat = mt->getMatrix();
+                else
+                    transform.computeLocalToWorldMatrix(localMat, this);
+                mCurModel = osg::Matrixf(localMat) * prevModel;
+
+                if (!transform.getName().empty())
+                {
+                    if (!prevBone.empty())
+                        mData.mBones[prevBone].mHasChildTransform = true;
+                    const std::string lower = Misc::StringUtils::lowerCase(transform.getName());
+                    if (!mData.mBones.contains(lower))
+                    {
+                        mData.mBones.emplace(lower, TemplateData::BoneNode{ transform.getName(), prevBone, mCurModel, {} });
+                        mData.mOrder.push_back(lower);
+                    }
+                    if (transform.getUpdateCallback() != nullptr)
+                        mData.mBones[lower].mHasInlineController = true;
+                    mCurBone = lower;
+                }
+
+                traverse(transform);
+                mCurModel = prevModel;
+                mCurBone = prevBone;
+                mHidden = prevHidden;
+            }
+
+            void apply(osg::Drawable& drawable) override
+            {
+                if (mHidden || isHiddenMask(drawable.getNodeMask()))
+                    return;
+                if (std::string_view(drawable.libraryName()) == "osgParticle")
+                    return;
+                if (isIgnoredNodeName(drawable.getName()))
+                    return;
+
+                if (auto* rig = dynamic_cast<SceneUtil::RigGeometry*>(&drawable))
+                {
+                    mRigGeoms.emplace_back(rig, getNodePath());
+                    return;
+                }
+                const osg::Geometry* geom = dynamic_cast<const osg::Geometry*>(&drawable);
+                osg::ref_ptr<osg::Geometry> morphSource;
+                if (!geom)
+                {
+                    if (auto* morph = dynamic_cast<SceneUtil::MorphGeometry*>(&drawable))
+                    {
+                        morphSource = morph->getSourceGeometry();
+                        geom = morphSource.get();
+                    }
+                }
+                if (geom)
+                {
+                    if (mCurBone.empty())
+                        return;
+                    const auto* verts = dynamic_cast<const osg::Vec3Array*>(geom->getVertexArray());
+                    if (!verts || verts->empty())
+                        return;
+                    std::vector<osg::Vec3f> modelPts;
+                    modelPts.reserve(verts->size());
+                    for (const auto& v : *verts)
+                    {
+                        const osg::Vec3f p = v * mCurModel;
+                        if (isFiniteVec(p))
+                            modelPts.push_back(p);
+                    }
+                    if (!modelPts.empty())
+                    {
+                        std::string src = drawable.getName().empty() ? mCurBone : Misc::StringUtils::lowerCase(drawable.getName());
+                        // Skip rigid held weapon/club/spear/log props baked into creature hand bones
+                        // (e.g. Cave Troll's flora_bc_log_01 club or giant hammers) so they never turn
+                        // forearms into giant floor-propping boxes.
+                        const bool inHandOrWeapon = containsAny(mCurBone, { "hand", "weapon", "finger", "wrist", "forearm", "shield" });
+                        const bool isWeaponMesh = containsAny(src, { "weapon", "club", "hammer", "spear", "sword", "axe", "mace", "staff", "bow", "shield", "halberd", "dagger", "flora_", "_log_" });
+                        if (inHandOrWeapon && isWeaponMesh)
+                            return;
+                        mData.mBones[mCurBone].mHasDirectDrawable = true;
+                        mData.mBones[mCurBone].mModelGroups.push_back({ std::move(src), false, std::move(modelPts) });
+                    }
+                }
+            }
+
+            TemplateData mData;
+
+        private:
+            static bool isHiddenMask(osg::Node::NodeMask mask)
+            {
+                const unsigned hiddenMask = NifOsg::Loader::getHiddenNodeMask();
+                return mask == 0 || (hiddenMask != 0 && mask == hiddenMask);
+            }
+
+            osg::Matrixf mCurModel;
+            std::string mCurBone;
+            bool mHidden = false;
+            std::vector<std::pair<const SceneUtil::RigGeometry*, osg::NodePath>> mRigGeoms;
+        };
+
+        std::string resolveTemplateHumanoidBone(const TemplateData& data, std::string_view canonical)
+        {
+            for (const auto& candidate : humanoidBoneCandidates(canonical))
+            {
+                const std::string lower = Misc::StringUtils::lowerCase(candidate);
+                if (data.mBones.contains(lower))
+                    return lower;
+            }
+            return {};
+        }
+
+        // Joint limits tuned by archetype and anatomical role.
+        void assignJointLimits(CreatureArchetype archetype, const std::string& lowerBone,
+            bool isWing, bool isAppendage, bool isThin, float& swing1, float& swing2, float& twist)
+        {
+            if (isThin || containsAny(lowerBone, { "tent", "tongue" }))
+            {
+                // Jellyfish/netch tentacles and whip-tails need >90 deg swing so they drape
+                // completely flat instead of locking into an umbrella tripod on the floor.
+                swing1 = (archetype == CreatureArchetype::Aquatic) ? 140.f : 95.f;
+                swing2 = (archetype == CreatureArchetype::Aquatic) ? 140.f : 95.f;
+                twist = 55.f;
+                return;
+            }
+            if (isWing)
+            {
+                swing1 = 95.f; swing2 = 60.f; twist = 30.f;
+                return;
+            }
+            if (archetype == CreatureArchetype::Arthropod)
+            {
+                if (containsAny(lowerBone, { "head", "body", "thorax", "abdomen", "carapace", "chair" }))
+                { swing1 = 30.f; swing2 = 25.f; twist = 15.f; }
+                else
+                { swing1 = 85.f; swing2 = 85.f; twist = 40.f; }
+                return;
+            }
+            if (archetype == CreatureArchetype::Aquatic)
+            {
+                if (containsAny(lowerBone, { "head", "body", "cowbody", "netch" }))
+                { swing1 = 35.f; swing2 = 35.f; twist = 20.f; }
+                else
+                { swing1 = 135.f; swing2 = 135.f; twist = 55.f; }
+                return;
+            }
+            if (archetype == CreatureArchetype::Flyer)
+            {
+                if (containsAny(lowerBone, { "wing" }))
+                { swing1 = 90.f; swing2 = 60.f; twist = 30.f; }
+                else if (containsAny(lowerBone, { "tail", "rudder" }))
+                { swing1 = 55.f; swing2 = 55.f; twist = 30.f; }
+                else
+                { swing1 = 45.f; swing2 = 40.f; twist = 25.f; }
+                return;
+            }
+            if (archetype == CreatureArchetype::Quadruped)
+            {
+                if (containsAny(lowerBone, { "ponytail" }))
+                { swing1 = 38.f; swing2 = 34.f; twist = 20.f; }
+                else if (containsAny(lowerBone, { "tail" }))
+                { swing1 = 30.f; swing2 = 26.f; twist = 16.f; }
+                else if (containsAny(lowerBone, { "forearm", "lowerarm", "elbow", "calf", "shin", "knee", "lowerleg", "hock" }))
+                { swing1 = 68.f; swing2 = 18.f; twist = 12.f; }
+                else if (containsAny(lowerBone, { "upperarm", "shoulder", "thigh", "hip", "upperleg" }))
+                {
+                    swing1 = 50.f;
+                    swing2 = 20.f;
+                    twist = 12.f;
+                }
+                else if (containsAny(lowerBone, { "head", "neck", "jaw" }))
+                { swing1 = 32.f; swing2 = 28.f; twist = 20.f; }
+                else if (containsAny(lowerBone, { "spine", "pelvis", "torso", "chest" }))
+                { swing1 = 24.f; swing2 = 22.f; twist = 12.f; }
+                else
+                { swing1 = 36.f; swing2 = 26.f; twist = 16.f; }
+                return;
+            }
+            if (isAppendage || containsAny(lowerBone, { "tail", "ponytail", "antena", "antenna", "rudder" }))
+            {
+                swing1 = 65.f; swing2 = 65.f; twist = 35.f;
+                return;
+            }
+            if (containsAny(lowerBone, { "forearm", "lowerarm", "elbow" }))
+            { swing1 = 70.f; swing2 = 20.f; twist = 15.f; }
+            else if (containsAny(lowerBone, { "calf", "shin", "knee", "lowerleg" }))
+            { swing1 = 65.f; swing2 = 15.f; twist = 10.f; }
+            else if (containsAny(lowerBone, { "upperarm", "clavicle", "shoulder" }))
+            { swing1 = 80.f; swing2 = 80.f; twist = 40.f; }
+            else if (containsAny(lowerBone, { "thigh", "hip", "upperleg" }))
+            { swing1 = 65.f; swing2 = 40.f; twist = 20.f; }
+            else if (containsAny(lowerBone, { "head", "jaw", "neck" }))
+            { swing1 = 40.f; swing2 = 40.f; twist = 35.f; }
+            else if (containsAny(lowerBone, { "spine", "pelvis", "torso", "body", "chest" }))
+            { swing1 = 25.f; swing2 = 25.f; twist = 15.f; }
+            else
+            { swing1 = 55.f; swing2 = 45.f; twist = 25.f; }
+        }
+
+        std::optional<CreatureRig> buildRuntimeCreatureRig(
+            const MWWorld::Ptr& ptr, const MWRender::Animation& animation, const std::string& modelKey)
+        {
+            const auto* record = ptr.get<ESM::Creature>()->mBase;
+            if (!record || record->mModel.empty())
+                return std::nullopt;
+
+            const auto resourceSystem = MWBase::Environment::get().getResourceSystem();
+            const auto* vfs = resourceSystem->getVFS();
+            const VFS::Path::Normalized mesh = ptr.getClass().getCorrectedModel(ptr);
+            const VFS::Path::Normalized animMesh = Misc::ResourceHelpers::correctActorModelPath(mesh, vfs);
+
+            osg::ref_ptr<const osg::Node> tmpl;
+            try
+            {
+                tmpl = resourceSystem->getSceneManager()->getTemplate(animMesh, false);
+            }
+            catch (const std::exception&)
+            {
+                try { tmpl = resourceSystem->getSceneManager()->getTemplate(mesh, false); }
+                catch (const std::exception&) { return std::nullopt; }
+            }
+            if (!tmpl)
+                return std::nullopt;
+
+            TemplateExtractor extractor;
+            extractor.extract(tmpl.get());
+            const TemplateData& td = extractor.mData;
+
+            // Compute overall bind-pose bounding box of all visible geometry.
+            osg::Vec3f bodyLo(1e30f, 1e30f, 1e30f), bodyHi(-1e30f, -1e30f, -1e30f);
+            std::size_t totalVerts = 0;
+            for (const auto& [name, node] : td.mBones)
+                for (const auto& g : node.mModelGroups)
+                    for (const auto& p : g.mPoints)
+                    {
+                        bodyLo.x() = std::min(bodyLo.x(), p.x()); bodyLo.y() = std::min(bodyLo.y(), p.y()); bodyLo.z() = std::min(bodyLo.z(), p.z());
+                        bodyHi.x() = std::max(bodyHi.x(), p.x()); bodyHi.y() = std::max(bodyHi.y(), p.y()); bodyHi.z() = std::max(bodyHi.z(), p.z());
+                        ++totalVerts;
+                    }
+            if (totalVerts < 8)
+                return std::nullopt;
+            const osg::Vec3f bodySpan = bodyHi - bodyLo;
+            const float bodyDiag = bodySpan.length();
+            if (!std::isfinite(bodyDiag) || bodyDiag < 4.f)
+                return std::nullopt;
+
+            // Identify which template bones exist in the live animation so every retained part is poseable.
+            std::set<std::string, std::less<>> liveBones;
+            for (const auto& lower : td.mOrder)
+            {
+                const auto& orig = td.mBones.at(lower).mOriginalName;
+                if (animation.getBoneWorldMatrix(orig))
+                    liveBones.insert(lower);
+            }
+            if (liveBones.empty())
+                return std::nullopt;
+
+            // Check canonical 11 humanoid bones in bind pose.
+            constexpr std::array<std::string_view, 11> canonicalBiped = {
+                "Bip01 Pelvis", "Bip01 Spine1", "Bip01 Head",
+                "Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 R UpperArm", "Bip01 R Forearm",
+                "Bip01 L Thigh", "Bip01 L Calf", "Bip01 R Thigh", "Bip01 R Calf"
+            };
+            std::map<std::string_view, std::string> resolvedBiped;
+            for (const auto canon : canonicalBiped)
+            {
+                const std::string found = resolveTemplateHumanoidBone(td, canon);
+                if (!found.empty() && liveBones.contains(found))
+                    resolvedBiped.emplace(canon, found);
+            }
+
+            // Classify CreatureArchetype from live bind-pose geometry + ESM flags.
+            const unsigned flags = record->mFlags;
+            CreatureArchetype archetype = CreatureArchetype::Generic;
+            bool isUprightBiped = false;
+            if (resolvedBiped.size() == canonicalBiped.size())
+            {
+                const osg::Vec3f pelvisP = td.mBones.at(resolvedBiped["Bip01 Pelvis"]).mBindWorld.getTrans();
+                const osg::Vec3f headP = td.mBones.at(resolvedBiped["Bip01 Head"]).mBindWorld.getTrans();
+                const osg::Vec3f lThP = td.mBones.at(resolvedBiped["Bip01 L Thigh"]).mBindWorld.getTrans();
+                const osg::Vec3f rThP = td.mBones.at(resolvedBiped["Bip01 R Thigh"]).mBindWorld.getTrans();
+                const osg::Vec3f lCaP = td.mBones.at(resolvedBiped["Bip01 L Calf"]).mBindWorld.getTrans();
+                const osg::Vec3f rCaP = td.mBones.at(resolvedBiped["Bip01 R Calf"]).mBindWorld.getTrans();
+                const osg::Vec3f midTh = (lThP + rThP) * 0.5f;
+                const osg::Vec3f midCa = (lCaP + rCaP) * 0.5f;
+                const osg::Vec3f hipOrigin = ((pelvisP - midCa).length2() < (midTh - midCa).length2() * 0.25f) ? midTh : pelvisP;
+                osg::Vec3f spineVec = headP - hipOrigin;
+                osg::Vec3f legVec = midCa - midTh;
+                const float spineLen = spineVec.normalize();
+                const float legLen = legVec.normalize();
+                // Distinguish upright & hunched/digitigrade bipeds (minotaurs, trolls, daedroths,
+                // ascended sleepers) from horizontal Bip01 quadrupeds (wolves, bears, rats, nix-hounds).
+                if (spineLen > 5.f && spineVec.z() >= 0.42f && (legLen < 2.f || legVec.z() <= -0.25f))
+                    isUprightBiped = true;
+            }
+
+            bool hasWingBones = false;
+            int arthropodHints = 0;
+            for (const auto& lower : td.mOrder)
+            {
+                if (containsAny(lower, { "wing" }))
+                    hasWingBones = true;
+                if (containsAny(lower, { "mandible", "antena", "antenna", "digit", "crab", "chair", "rbl", "lbl" }))
+                    ++arthropodHints;
+            }
+
+            if (isUprightBiped)
+                archetype = CreatureArchetype::Biped;
+            else if ((flags & ESM::Creature::Flies) && (hasWingBones || std::max(bodySpan.x(), bodySpan.y()) > bodySpan.z() * 1.15f))
+                archetype = CreatureArchetype::Flyer;
+            else if ((flags & ESM::Creature::Flies) && bodySpan.z() > std::max(bodySpan.x(), bodySpan.y()) * 1.15f)
+                archetype = CreatureArchetype::Aquatic; // e.g. Bull/Betty Netch (floating dome + long tentacles)
+            else if ((flags & ESM::Creature::Swims) && !(flags & ESM::Creature::Walks) && !(flags & ESM::Creature::Bipedal))
+                archetype = CreatureArchetype::Aquatic;
+            else if (arthropodHints >= 2 || containsAny(modelKey, { "mudcrab", "shalk", "scrib", "kwama", "spider", "byagram" }))
+                archetype = CreatureArchetype::Arthropod;
+            else if (std::max(bodySpan.x(), bodySpan.y()) > bodySpan.z() * 0.85f
+                && (resolvedBiped.size() >= 6 || containsAny(modelKey, { "wolf", "bear", "guar", "alit", "kagouti", "clannfear", "nixhound", "rat", "mount", "durzog", "boar", "hound" })))
+                archetype = CreatureArchetype::Quadruped;
+            else
+                archetype = CreatureArchetype::Generic;
+
+            // Step 1: Collect bones with vertices (only live poseable bones, bubbling up any non-live bone's verts).
+            auto nearestLiveAncestor = [&](std::string lower) -> std::string {
+                while (!lower.empty())
+                {
+                    if (liveBones.contains(lower))
+                        return lower;
+                    const auto it = td.mBones.find(lower);
+                    if (it == td.mBones.end())
+                        break;
+                    lower = it->second.mParentLower;
+                }
+                return {};
+            };
+
+            // Static leaf geometry transforms (unanimated NiTriShape containers under a real
+            // animated NiNode bone, e.g. Tri Rob / Tri hood / Tri Steam_Cent_body or kitbashed
+            // offset legs) are baked mesh offsets, never skeleton joints. Bubble their geometry
+            // up to their owning NiNode bone so sub-meshes cannot detach on bogus ConeTwist pivots.
+            const bool hasAnyAnimation = std::any_of(td.mOrder.begin(), td.mOrder.end(), [&](const std::string& l) {
+                const auto& n = td.mBones.at(l);
+                return n.mHasInlineController || animation.hasBoneController(n.mOriginalName);
+            });
+            auto isStaticLeafGeometryWrapper = [&](const std::string& lower) -> bool {
+                const auto it = td.mBones.find(lower);
+                if (it == td.mBones.end() || !it->second.mHasDirectDrawable || it->second.mHasChildTransform)
+                    return false;
+                if (td.mSkinBones.contains(lower))
+                    return false;
+                if (it->second.mHasInlineController || animation.hasBoneController(it->second.mOriginalName))
+                    return false;
+                if (it->second.mParentLower.empty())
+                    return false;
+                const auto pit = td.mBones.find(it->second.mParentLower);
+                if (pit == td.mBones.end() || !liveBones.contains(it->second.mParentLower)
+                    || pit->second.mParentLower.empty())
+                    return false;
+                if (hasAnyAnimation)
+                    return true;
+                const osg::Vec3f nodeOrigin = it->second.mBindWorld.getTrans();
+                const osg::Vec3f parentOrigin = pit->second.mBindWorld.getTrans();
+                if ((nodeOrigin - parentOrigin).length() <= std::max(16.f, bodyDiag * 0.12f))
+                    return false;
+                osg::Vec3f centroid(0, 0, 0);
+                std::size_t count = 0;
+                for (const auto& g : it->second.mModelGroups)
+                    for (const auto& p : g.mPoints)
+                    {
+                        centroid += p;
+                        ++count;
+                    }
+                if (count == 0)
+                    return false;
+                centroid /= static_cast<float>(count);
+                return (centroid - nodeOrigin).length() > (centroid - parentOrigin).length() * 1.5f + 12.f;
+            };
+
+            struct WorkingPart
+            {
+                std::string mLower;
+                std::vector<LocalGroup> mModelGroups;
+                bool mPinned = false;
+                bool mHoldsRigid = false;
+            };
+            std::map<std::string, WorkingPart, std::less<>> parts;
+            for (const auto& lower : td.mOrder)
+            {
+                const auto& node = td.mBones.at(lower);
+                if (node.mModelGroups.empty())
+                    continue;
+                const std::string target = isStaticLeafGeometryWrapper(lower)
+                    ? nearestLiveAncestor(node.mParentLower)
+                    : nearestLiveAncestor(lower);
+                if (target.empty())
+                    continue;
+                auto& wp = parts[target];
+                wp.mLower = target;
+                for (const auto& g : node.mModelGroups)
+                    wp.mModelGroups.push_back(g);
+            }
+            if (parts.empty())
+                return std::nullopt;
+
+            const bool skinned = td.mSkinBones.size() >= 4;
+
+            // On non-skinned rigid hierarchies, collapse co-located mesh-holder leaves and twin bones
+            // (e.g. Bonelord Rob->Spine1, hood->Neck, Skull->Head, ulna/radius forearm pairs,
+            // Sphere Centurion ball/hip->Root Bone) onto their shared structural pivot so torso robes
+            // and hoods stay unified with the skeleton instead of detaching as sibling bodies.
+            if (!skinned)
+            {
+                bool collapsed = true;
+                while (collapsed)
+                {
+                    collapsed = false;
+                    for (auto it = td.mOrder.rbegin(); it != td.mOrder.rend(); ++it)
+                    {
+                        const std::string& lower = *it;
+                        if (!parts.contains(lower))
+                            continue;
+                        const std::string parent = nearestLiveAncestor(td.mBones.at(lower).mParentLower);
+                        if (parent.empty() || parent == lower || td.mBones.at(parent).mParentLower.empty())
+                            continue;
+                        const float dist = (td.mBones.at(lower).mBindWorld.getTrans()
+                            - td.mBones.at(parent).mBindWorld.getTrans()).length();
+                        if (dist < 3.0f)
+                        {
+                            auto& dst = parts[parent];
+                            dst.mLower = parent;
+                            auto& src = parts[lower].mModelGroups;
+                            dst.mModelGroups.insert(dst.mModelGroups.end(),
+                                std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                            parts.erase(lower);
+                            collapsed = true;
+                        }
+                    }
+                }
+            }
+
+            // Choose root bone cleanly (never an arbitrary limb leaf!).
+            auto ancestorsOf = [&](const std::string& bone) {
+                std::vector<std::string> chain;
+                std::string cur = bone;
+                while (!cur.empty())
+                {
+                    chain.push_back(cur);
+                    const auto it = td.mBones.find(cur);
+                    if (it == td.mBones.end())
+                        break;
+                    cur = it->second.mParentLower;
+                }
+                std::reverse(chain.begin(), chain.end());
+                return chain;
+            };
+
+            std::string rootBone;
+            if (isUprightBiped)
+                rootBone = resolvedBiped["Bip01 Pelvis"];
+            else
+            {
+                // Prefer explicit pelvis/body/root bones ONLY when they actually own geometry
+                // (never pick a 0-vertex floor anchor "Root Bone" 200-600u below a netch or cliff racer!).
+                for (const auto& lower : td.mOrder)
+                {
+                    if (!liveBones.contains(lower) || !parts.contains(lower))
+                        continue;
+                    if (lower == "bip01 pelvis" || lower == "a_bip01 pelvis" || lower == "bbip01 pelvis"
+                        || lower == "b_bip01 pelvis" || lower == "root bone" || lower == "body bone"
+                        || lower == "main bone" || lower == "mian bone" || lower == "body" || lower == "body1"
+                        || lower == "chair" || lower == "root link" || lower == "monster_netchi_bull")
+                    {
+                        rootBone = lower;
+                        break;
+                    }
+                }
+                if (rootBone.empty())
+                {
+                    // Lowest common ancestor of all geometry-owning live bones.
+                    std::vector<std::vector<std::string>> chains;
+                    for (const auto& [b, _] : parts)
+                        chains.push_back(ancestorsOf(b));
+                    std::size_t minLen = chains[0].size();
+                    for (const auto& ch : chains)
+                        minLen = std::min(minLen, ch.size());
+                    std::string shared;
+                    for (std::size_t d = 0; d < minLen; ++d)
+                    {
+                        bool same = true;
+                        for (std::size_t c = 1; c < chains.size(); ++c)
+                            if (chains[c][d] != chains[0][d]) { same = false; break; }
+                        if (!same)
+                            break;
+                        if (liveBones.contains(chains[0][d]))
+                            shared = chains[0][d];
+                    }
+                    // If LCA itself has geometry, or is the branching parent of >=2 geometry subtrees, use it!
+                    if (!shared.empty())
+                    {
+                        if (parts.contains(shared))
+                            rootBone = shared;
+                        else
+                        {
+                            std::set<std::string, std::less<>> directBranches;
+                            std::map<std::string, std::size_t, std::less<>> counts;
+                            for (const auto& [b, wp] : parts)
+                            {
+                                std::size_t n = 0;
+                                for (const auto& g : wp.mModelGroups) n += g.mPoints.size();
+                                const auto ch = ancestorsOf(b);
+                                auto it = std::find(ch.begin(), ch.end(), shared);
+                                if (it != ch.end() && (it + 1) != ch.end() && liveBones.contains(*(it + 1)))
+                                {
+                                    directBranches.insert(*(it + 1));
+                                    counts[*(it + 1)] += n;
+                                }
+                            }
+                            if (directBranches.size() >= 2)
+                                rootBone = shared;
+                            else
+                            {
+                                std::size_t bestN = 0;
+                                for (const auto& [b, n] : counts)
+                                    if (n > bestN) { bestN = n; rootBone = b; }
+                            }
+                        }
+                    }
+                    if (rootBone.empty())
+                    {
+                        std::size_t bestN = 0;
+                        for (const auto& [b, wp] : parts)
+                        {
+                            std::size_t n = 0;
+                            for (const auto& g : wp.mModelGroups) n += g.mPoints.size();
+                            if (n > bestN) { bestN = n; rootBone = b; }
+                        }
+                    }
+                }
+            }
+            if (rootBone.empty() || !liveBones.contains(rootBone))
+                return std::nullopt;
+            parts[rootBone].mLower = rootBone;
+            parts[rootBone].mPinned = true;
+
+            // Pin the 11 canonical humanoid bones on upright bipeds (guarantees dismemberment!),
+            // and pin major skinned limb/head bones on quadrupeds (never rigid sub-mesh holders
+            // like WHead_00) so elbows & knees stay articulated.
+            if (isUprightBiped)
+            {
+                for (const auto& [_, lower] : resolvedBiped)
+                {
+                    parts[lower].mLower = lower;
+                    parts[lower].mPinned = true;
+                }
+            }
+            else if (archetype == CreatureArchetype::Quadruped)
+            {
+                int pinnedTail = 0;
+                for (const auto& lower : td.mOrder)
+                {
+                    if (!parts.contains(lower))
+                        continue;
+                    if (skinned && !td.mSkinBones.contains(lower))
+                        continue;
+                    if (containsAny(lower, { "head", "upperarm", "forearm", "thigh", "calf" })
+                        && !containsAny(lower, { "finger", "toe", "nub", "dummy" }))
+                        parts[lower].mPinned = true;
+                    // Keep long multi-segment quadruped tails (e.g. Guar) articulated instead of
+                    // collapsing them into a 140-unit rigid plank that props the rear off the floor.
+                    // Exclude "ponytail" (head/neck frills) so it never steals slots from Bip01 Tail.
+                    else if (pinnedTail < 2 && containsAny(lower, { "tail" })
+                        && !containsAny(lower, { "ponytail", "nub", "dummy" }))
+                    {
+                        parts[lower].mPinned = true;
+                        ++pinnedTail;
+                    }
+                }
+            }
+
+            // Build skinned-descendant lookup on template tree so rigid mesh subtrees
+            // (e.g. wolf WHead_00 -> Tri WHead_00, troll udyrfrykte_head, rigid horns/armor)
+            // always fuse cleanly into their owning skinned bone instead of detaching with offset pivots.
+            std::set<std::string, std::less<>> hasSkinnedDescendant;
+            for (const auto& skinBone : td.mSkinBones)
+            {
+                std::string cur = td.mBones.at(skinBone).mParentLower;
+                while (!cur.empty())
+                {
+                    hasSkinnedDescendant.insert(cur);
+                    const auto it = td.mBones.find(cur);
+                    if (it == td.mBones.end())
+                        break;
+                    cur = it->second.mParentLower;
+                }
+            }
+
+            auto isDescendantOfRoot = [&](const std::string& lower) -> bool {
+                std::string cur = lower;
+                while (!cur.empty())
+                {
+                    if (cur == rootBone)
+                        return true;
+                    const auto it = td.mBones.find(cur);
+                    if (it == td.mBones.end())
+                        break;
+                    cur = it->second.mParentLower;
+                }
+                return false;
+            };
+            // Drop unskinned root-sibling props sitting OUTSIDE rootBone's hierarchy
+            // (e.g. Hircine_Spear attached to Bip01 above Pelvis, or floating helper props)
+            // so they never get dumped into Pelvis and turn the corpse into a rigid tripod.
+            for (auto it = parts.begin(); it != parts.end();)
+            {
+                if (it->first != rootBone && !it->second.mPinned && !isDescendantOfRoot(it->first)
+                    && !td.mSkinBones.contains(it->first) && !hasSkinnedDescendant.contains(it->first))
+                    it = parts.erase(it);
+                else
+                    ++it;
+            }
+
+            auto nearestPart = [&](const std::string& lower) -> std::string {
+                std::string cur = td.mBones.at(lower).mParentLower;
+                while (!cur.empty())
+                {
+                    if (parts.contains(cur))
+                        return cur;
+                    cur = td.mBones.at(cur).mParentLower;
+                }
+                return rootBone;
+            };
+
+            // Rigid attachment subtrees on a skinned body stay rigidly fused to their parent bone
+            // so no seam tears open and no offset sub-mesh transform becomes a bogus joint pivot.
+            auto isRigidHolder = [&](const std::string& lower) {
+                return skinned && lower != rootBone && !td.mSkinBones.contains(lower)
+                    && !hasSkinnedDescendant.contains(lower) && !parts.at(lower).mPinned;
+            };
+            for (const auto& lower : td.mOrder)
+            {
+                if (!parts.contains(lower) || !isRigidHolder(lower))
+                    continue;
+                const std::string parent = nearestLiveAncestor(td.mBones.at(lower).mParentLower);
+                if (!parent.empty() && !td.mBones.at(parent).mParentLower.empty())
+                {
+                    parts[parent].mLower = parent;
+                    parts[parent].mHoldsRigid = true;
+                }
+            }
+
+            // Merge rigid holders & small humanoid accessories (neck, clavicle, spine intermediates, hands/feet/fingers/toes).
+            auto isAccessory = [&](const std::string& lower) {
+                if (isRigidHolder(lower))
+                    return true;
+                if (parts.at(lower).mPinned || lower == rootBone)
+                    return false;
+                if (archetype == CreatureArchetype::Quadruped)
+                {
+                    // Max Bip01 puts clavicles under Neck even though the
+                    // shoulders are sewn into the chest. Fuse the shoulder hub
+                    // into its torso ancestor; keep Head and real neck chains.
+                    if (containsAny(lower, { "clavicle" }))
+                        return true;
+                    if (containsAny(lower, { "neck" }))
+                        for (const auto& [child, node] : td.mBones)
+                            if (node.mParentLower == lower && containsAny(child, { "clavicle" }))
+                                return true;
+                    const std::string& parent = td.mBones.at(lower).mParentLower;
+                    if (containsAny(lower, { "spine" }) && !parent.empty() && containsAny(parent, { "pelvis" })
+                        && (td.mBones.at(lower).mBindWorld.getTrans() - td.mBones.at(parent).mBindWorld.getTrans())
+                                .length()
+                            < bodyDiag * 0.06f)
+                        return true;
+                }
+                if (isUprightBiped)
+                {
+                    // Keep substantial tails, wings, and ponytails as real articulated parts; merge fingers/toes/hands/feet/clavicles/neck/spine.
+                    if (containsAny(lower, { "tail", "wing", "ponytail", "tent" }))
+                        return false;
+                    return !lower.starts_with("bip01")
+                        || containsAny(lower, { "spine", "spjne", "neck", "clavicle", "foot", "hand", "toe", "finger", "nub", "head" });
+                }
+                // On non-bipeds, merge tiny terminal digits/toes/fingers/eyes/nubs into their limb parent.
+                return containsAny(lower, { "toe", "finger", "nub", "eye", "brow", "ear" });
+            };
+
+            for (auto it = td.mOrder.rbegin(); it != td.mOrder.rend(); ++it)
+            {
+                const std::string& lower = *it;
+                if (!parts.contains(lower) || !isAccessory(lower))
+                    continue;
+                const std::string target = nearestPart(lower);
+                if (target != lower)
+                {
+                    auto& dst = parts[target].mModelGroups;
+                    auto& src = parts[lower].mModelGroups;
+                    dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                    parts.erase(lower);
+                }
+            }
+
+            // Size-based merging down to clean structural parts (<= sMaxParts).
+            auto partDiag = [&](const WorkingPart& wp) -> float {
+                osg::Vec3f lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+                std::size_t n = 0;
+                for (const auto& g : wp.mModelGroups)
+                    for (const auto& p : g.mPoints)
+                    {
+                        lo.x() = std::min(lo.x(), p.x()); lo.y() = std::min(lo.y(), p.y()); lo.z() = std::min(lo.z(), p.z());
+                        hi.x() = std::max(hi.x(), p.x()); hi.y() = std::max(hi.y(), p.y()); hi.z() = std::max(hi.z(), p.z());
+                        ++n;
+                    }
+                return n >= 4 ? (hi - lo).length() : 0.f;
+            };
+
+            const float minSizeRatio = (archetype == CreatureArchetype::Aquatic) ? 0.09f
+                : (archetype == CreatureArchetype::Arthropod) ? 0.12f : 0.15f;
+            if (!skinned)
+            {
+                // Merge rigid hierarchies bottom-up (leaves into their parents first) so proximal
+                // shoulder/hip joints stay intact instead of collapsing upper arms into the torso
+                // while leaving orphaned forearms behind.
+                while (true)
+                {
+                    std::map<std::string, std::vector<std::string>, std::less<>> children;
+                    for (const auto& [lower, _] : parts)
+                        if (lower != rootBone)
+                            children[nearestPart(lower)].push_back(lower);
+
+                    std::string smallestLeaf;
+                    float smallestLeafDiag = std::numeric_limits<float>::infinity();
+                    for (const auto& [lower, wp] : parts)
+                    {
+                        if (lower == rootBone || wp.mPinned || wp.mHoldsRigid || !children[lower].empty())
+                            continue;
+                        const float d = partDiag(wp);
+                        if (d < smallestLeafDiag)
+                        {
+                            smallestLeafDiag = d;
+                            smallestLeaf = lower;
+                        }
+                    }
+                    if (!smallestLeaf.empty()
+                        && (smallestLeafDiag < minSizeRatio * bodyDiag || parts.size() > sMaxParts))
+                    {
+                        const std::string target = nearestPart(smallestLeaf);
+                        if (target == smallestLeaf)
+                            break;
+                        auto& dst = parts[target].mModelGroups;
+                        auto& src = parts[smallestLeaf].mModelGroups;
+                        dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                        parts.erase(smallestLeaf);
+                        continue;
+                    }
+
+                    bool mergedParent = false;
+                    for (auto it = td.mOrder.rbegin(); it != td.mOrder.rend(); ++it)
+                    {
+                        const std::string& lower = *it;
+                        auto pit = parts.find(lower);
+                        if (pit == parts.end() || lower == rootBone || pit->second.mPinned || pit->second.mHoldsRigid)
+                            continue;
+                        const auto& ch = children[lower];
+                        if (ch.empty() || partDiag(pit->second) >= 0.09f * bodyDiag)
+                            continue;
+                        if (ch.size() == 1)
+                        {
+                            const std::string& child = ch.front();
+                            auto cit = parts.find(child);
+                            if (cit != parts.end() && !cit->second.mPinned && !cit->second.mHoldsRigid)
+                            {
+                                auto& dst = pit->second.mModelGroups;
+                                auto& src = cit->second.mModelGroups;
+                                dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                                parts.erase(cit);
+                                mergedParent = true;
+                                break;
+                            }
+                        }
+                        const std::string target = nearestPart(lower);
+                        if (target != lower)
+                        {
+                            auto& dst = parts[target].mModelGroups;
+                            auto& src = pit->second.mModelGroups;
+                            dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                            parts.erase(pit);
+                            mergedParent = true;
+                            break;
+                        }
+                    }
+                    if (!mergedParent)
+                        break;
+                }
+            }
+            else
+            {
+                while (true)
+                {
+                    std::string smallest;
+                    float smallestDiag = std::numeric_limits<float>::infinity();
+                    for (const auto& [lower, wp] : parts)
+                    {
+                        if (lower == rootBone || wp.mPinned || wp.mHoldsRigid)
+                            continue;
+                        const float d = partDiag(wp);
+                        if (d < smallestDiag)
+                        {
+                            smallestDiag = d;
+                            smallest = lower;
+                        }
+                    }
+                    if (smallest.empty())
+                        break;
+                    if (smallestDiag >= minSizeRatio * bodyDiag && parts.size() <= sMaxParts)
+                        break;
+                    const std::string target = nearestPart(smallest);
+                    if (target == smallest)
+                        break;
+                    auto& dst = parts[target].mModelGroups;
+                    auto& src = parts[smallest].mModelGroups;
+                    dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                    parts.erase(smallest);
+                }
+            }
+
+            // On aquatic tentacled creatures (e.g. Bull Netch), if a non-root underside hub bone
+            // absorbed multiple tentacle bases into a huge rigid cage (>35% bodyDiag with >=3 child
+            // branches), re-parent its tentacle children straight to the dome and discard the
+            // merged hub tentacle-base geometry so the dome does not grow downward by 300 units.
+            if (archetype == CreatureArchetype::Aquatic && parts.size() >= 4)
+            {
+                std::map<std::string, int, std::less<>> childBranches;
+                for (const auto& [lower, _] : parts)
+                    if (lower != rootBone)
+                        ++childBranches[nearestPart(lower)];
+                for (const auto& [hub, count] : childBranches)
+                {
+                    if (hub == rootBone || count < 3 || !parts.contains(hub) || parts[hub].mPinned)
+                        continue;
+                    if (partDiag(parts[hub]) > 0.35f * bodyDiag)
+                    {
+                        // Keep only the compact hub bone's own vertices (not merged tentacle segments).
+                        auto& dst = parts[rootBone].mModelGroups;
+                        for (auto& g : parts[hub].mModelGroups)
+                            if (g.mSource == hub)
+                                dst.push_back(std::move(g));
+                        parts.erase(hub);
+                    }
+                }
+            }
+
+            // Order parts root-first, parents before children.
+            std::vector<std::string> ordered;
+            ordered.reserve(parts.size());
+            ordered.push_back(rootBone);
+            for (const auto& lower : td.mOrder)
+                if (lower != rootBone && parts.contains(lower))
+                    ordered.push_back(lower);
+
+            std::map<std::string, int, std::less<>> indexOf;
+            for (std::size_t i = 0; i < ordered.size(); ++i)
+                indexOf[ordered[i]] = static_cast<int>(i);
+
+            std::vector<int> parentIdx(ordered.size(), -1);
+            std::vector<std::vector<int>> childrenOf(ordered.size());
+            for (std::size_t i = 1; i < ordered.size(); ++i)
+            {
+                const std::string pName = nearestPart(ordered[i]);
+                parentIdx[i] = indexOf.contains(pName) ? indexOf[pName] : 0;
+                if (parentIdx[i] >= static_cast<int>(i))
+                    parentIdx[i] = 0;
+                childrenOf[parentIdx[i]].push_back(static_cast<int>(i));
+            }
+
+            // Skirt / hanging-robe filter data for upright bipeds that have real leg geometry.
+            bool filterBipedSkirt = false;
+            osg::Vec3f hipMidModel, legDownModel;
+            float thighLenModel = 0.f, hipWidthModel = 20.f;
+            if (isUprightBiped)
+            {
+                const std::string& lTh = resolvedBiped["Bip01 L Thigh"];
+                const std::string& rTh = resolvedBiped["Bip01 R Thigh"];
+                const std::string& lCa = resolvedBiped["Bip01 L Calf"];
+                const std::string& rCa = resolvedBiped["Bip01 R Calf"];
+                auto countVerts = [&](const std::string& b) {
+                    std::size_t c = 0;
+                    if (auto it = parts.find(b); it != parts.end())
+                        for (const auto& g : it->second.mModelGroups) c += g.mPoints.size();
+                    return c;
+                };
+                if (countVerts(lTh) >= 12 && countVerts(rTh) >= 12)
+                {
+                    const osg::Vec3f lThP = td.mBones.at(lTh).mBindWorld.getTrans();
+                    const osg::Vec3f rThP = td.mBones.at(rTh).mBindWorld.getTrans();
+                    const osg::Vec3f lCaP = td.mBones.at(lCa).mBindWorld.getTrans();
+                    const osg::Vec3f rCaP = td.mBones.at(rCa).mBindWorld.getTrans();
+                    hipMidModel = (lThP + rThP) * 0.5f;
+                    hipWidthModel = std::max((lThP - rThP).length(), 12.f);
+                    legDownModel = ((lCaP + rCaP) * 0.5f) - hipMidModel;
+                    thighLenModel = legDownModel.normalize();
+                    filterBipedSkirt = thighLenModel > 6.f;
+                }
+            }
+
+            // Build geometry-driven hulls and properties for each part.
+            CreatureRig rig;
+            rig.mArchetype = archetype;
+            rig.mBodyExtent = bodyDiag;
+            rig.mParts.resize(ordered.size());
+
+            float totalWorldVolume = 0.f;
+            std::vector<float> partWorldVolumes(ordered.size(), 1.f);
+            std::vector<float> partBoneScales(ordered.size(), 1.f);
+
+            for (std::size_t i = 0; i < ordered.size(); ++i)
+            {
+                const std::string& lower = ordered[i];
+                const auto& bNode = td.mBones.at(lower);
+                const osg::Matrixf invBind = osg::Matrixf::inverse(bNode.mBindWorld);
+                const osg::Vec3f bScale = bNode.mBindWorld.getScale();
+                const float meanScale = std::max((std::abs(bScale.x()) + std::abs(bScale.y()) + std::abs(bScale.z())) / 3.f, 1e-3f);
+                partBoneScales[i] = meanScale;
+
+                const bool isBipedPelvisOrSpine = isUprightBiped
+                    && (lower == resolvedBiped["Bip01 Pelvis"] || lower == resolvedBiped["Bip01 Spine1"]);
+
+                std::vector<LocalGroup> localGroups;
+                localGroups.reserve(parts[lower].mModelGroups.size());
+                for (const auto& mg : parts[lower].mModelGroups)
+                {
+                    LocalGroup lg;
+                    lg.mSource = mg.mSource;
+                    lg.mSkinned = mg.mSkinned;
+                    lg.mPoints.reserve(mg.mPoints.size());
+                    for (const auto& mp : mg.mPoints)
+                    {
+                        if (filterBipedSkirt && isBipedPelvisOrSpine)
+                        {
+                            const osg::Vec3f rel = mp - hipMidModel;
+                            const float down = rel * legDownModel;
+                            const osg::Vec3f radial = rel - legDownModel * down;
+                            if (down > 0.25f * thighLenModel && radial.length() < std::max(hipWidthModel * 1.45f, 24.f))
+                                continue;
+                        }
+                        const osg::Vec3f lp = mp * invBind;
+                        if (isFiniteVec(lp))
+                            lg.mPoints.push_back(lp);
+                    }
+                    if (!lg.mPoints.empty())
+                        localGroups.push_back(std::move(lg));
+                }
+
+                // Safety fallback if skirt filter removed nearly everything.
+                std::size_t localCount = 0;
+                for (const auto& lg : localGroups) localCount += lg.mPoints.size();
+                if (localCount < 16 && filterBipedSkirt && isBipedPelvisOrSpine)
+                {
+                    localGroups.clear();
+                    for (const auto& mg : parts[lower].mModelGroups)
+                    {
+                        LocalGroup lg{ mg.mSource, mg.mSkinned, {} };
+                        lg.mPoints.reserve(mg.mPoints.size());
+                        for (const auto& mp : mg.mPoints)
+                        {
+                            const osg::Vec3f lp = mp * invBind;
+                            if (isFiniteVec(lp))
+                                lg.mPoints.push_back(lp);
+                        }
+                        if (!lg.mPoints.empty())
+                            localGroups.push_back(std::move(lg));
+                    }
+                }
+
+                CreatureRigPart& part = rig.mParts[i];
+                part.mBone = bNode.mOriginalName;
+                part.mParent = parentIdx[i];
+                part.mBindWorld = bNode.mBindWorld;
+                const float partMinThickness = std::clamp(bodyDiag * 0.009f, sMinHullThickness, 4.5f) / meanScale;
+                part.mHulls = buildPartHulls(localGroups, (bodyDiag * 0.03f) / meanScale, partMinThickness,
+                    archetype != CreatureArchetype::Aquatic);
+
+                // Volume-weighted COM, total volume, and bounding principal dimensions in bone-local space.
+                float volSum = 0.f;
+                osg::Vec3f com(0, 0, 0);
+                std::vector<osg::Vec3f> allHullVerts;
+                for (const auto& h : part.mHulls)
+                {
+                    volSum += h.mVolume;
+                    com += h.mCenter * h.mVolume;
+                    allHullVerts.insert(allHullVerts.end(), h.mVertices.begin(), h.mVertices.end());
+                }
+                part.mVolume = std::max(volSum, 1.f);
+                part.mCenter = volSum > 1e-3f ? (com / volSum) : osg::Vec3f(0, 0, 0);
+
+                std::array<osg::Vec3f, 3> axes;
+                std::array<float, 3> vars;
+                pcaAxes(allHullVerts, part.mCenter, axes, vars);
+                osg::Vec3f primaryAxis = axes[0];
+                // Prefer the true skeletal bone-to-child direction for joint frames/axes so bulky
+                // muscular limbs, pauldrons, clawed feet, or winged forearms never tilt hinge axes
+                // off the real anatomical bone segment (while mHulls keeps exact mesh geometry).
+                bool axisFromSkeleton = false;
+                if (childrenOf[i].size() == 1)
+                {
+                    osg::Vec3f seg = td.mBones.at(ordered[childrenOf[i][0]]).mBindWorld.getTrans() * invBind;
+                    if (seg.normalize() > 4.f)
+                    {
+                        primaryAxis = seg;
+                        axisFromSkeleton = true;
+                    }
+                }
+                if (!axisFromSkeleton)
+                {
+                    // For terminal limbs (Forearm->Hand, Calf->Foot, etc.), check direct template children.
+                    osg::Vec3f avgSub(0, 0, 0);
+                    int subCount = 0;
+                    for (const auto& [candLower, candNode] : td.mBones)
+                    {
+                        if (candNode.mParentLower == lower && td.mSkinBones.contains(candLower))
+                        {
+                            const osg::Vec3f p = candNode.mBindWorld.getTrans() * invBind;
+                            if (p.length() > 4.f)
+                            {
+                                avgSub += p;
+                                ++subCount;
+                            }
+                        }
+                    }
+                    if (subCount > 0)
+                    {
+                        avgSub /= static_cast<float>(subCount);
+                        if (avgSub.normalize() > 4.f)
+                        {
+                            primaryAxis = avgSub;
+                            axisFromSkeleton = true;
+                        }
+                    }
+                }
+                // Otherwise orient PCA primary axis distally (toward children or COM).
+                if (!axisFromSkeleton)
+                {
+                    if (!childrenOf[i].empty())
+                    {
+                        osg::Vec3f avgChild(0, 0, 0);
+                        for (int ch : childrenOf[i])
+                            avgChild += td.mBones.at(ordered[ch]).mBindWorld.getTrans() * invBind;
+                        avgChild /= static_cast<float>(childrenOf[i].size());
+                        if (avgChild.length() > 1e-2f && (primaryAxis * avgChild) < 0.f)
+                            primaryAxis = -primaryAxis;
+                    }
+                    else if (part.mCenter.length() > 1e-2f && (primaryAxis * part.mCenter) < 0.f)
+                        primaryAxis = -primaryAxis;
+                }
+
+                float minA = 1e30f, maxA = -1e30f;
+                float maxRad = 0.f;
+                for (const auto& v : allHullVerts)
+                {
+                    const osg::Vec3f d = v - part.mCenter;
+                    const float along = d * primaryAxis;
+                    minA = std::min(minA, along);
+                    maxA = std::max(maxA, along);
+                    maxRad = std::max(maxRad, (d - primaryAxis * along).length());
+                }
+                const float halfSpan = std::max(0.5f * (maxA - minA), 1.f);
+                part.mAxis = primaryAxis;
+                part.mRadius = std::max(maxRad * 0.78f, 1.2f);
+                part.mHalfLength = std::max(halfSpan - part.mRadius, 0.1f);
+                part.mIsWing = containsAny(lower, { "wing" });
+                part.mIsAppendage = containsAny(lower, { "tail", "ponytail", "tent", "tongue", "antena", "antenna", "rudder" })
+                    || (archetype == CreatureArchetype::Arthropod && i > 0 && !containsAny(lower, { "head", "body", "thorax", "abdomen", "chair" }));
+                part.mIsThin = (part.mHalfLength > part.mRadius * 5.2f)
+                    || (archetype == CreatureArchetype::Aquatic && i > 0 && childrenOf[i].size() <= 1 && halfSpan > maxRad * 4.5f);
+
+                // Derive natural bind-pose hinge axis for 2-link limb/wing/leg chains.
+                if (part.mParent >= 0)
+                {
+                    const osg::Matrixf& parentBind = rig.mParts[part.mParent].mBindWorld;
+                    const osg::Vec3f pPos = parentBind.getTrans();
+                    const osg::Vec3f iPos = bNode.mBindWorld.getTrans();
+                    osg::Vec3f tipPos = (part.mCenter + part.mAxis * halfSpan) * bNode.mBindWorld;
+                    if (childrenOf[i].size() == 1)
+                        tipPos = td.mBones.at(ordered[childrenOf[i][0]]).mBindWorld.getTrans();
+                    osg::Vec3f v1 = iPos - pPos;
+                    osg::Vec3f v2 = tipPos - iPos;
+                    if (v1.normalize() > 2.f && v2.normalize() > 2.f)
+                    {
+                        osg::Vec3f bend = v1 ^ v2;
+                        if (archetype == CreatureArchetype::Quadruped
+                            && containsAny(lower, { "thigh", "upperarm", "shoulder", "hip", "upperleg" }))
+                        {
+                            std::string other = lower;
+                            auto side = other.find(" l ");
+                            if (side != std::string::npos)
+                                other[side + 1] = 'r';
+                            else if ((side = other.find(" r ")) != std::string::npos)
+                                other[side + 1] = 'l';
+                            if (other != lower && td.mBones.contains(other))
+                            {
+                                // The parent-to-hip offset runs sideways, not
+                                // down the limb. Its cross product gave the
+                                // broad swing to abduction. Paired joints give
+                                // the lateral hinge axis even on rotated rigs.
+                                const osg::Vec3f lateral = iPos - td.mBones.at(other).mBindWorld.getTrans();
+                                bend = lateral - v2 * (lateral * v2);
+                                bend.normalize();
+                            }
+                        }
+                        const float sinA = bend.normalize();
+                        if (sinA > 0.16f && std::isfinite(sinA))
+                        {
+                            osg::Vec3f bendParent = osg::Matrixf::transform3x3(bend, osg::Matrixf::inverse(parentBind));
+                            if (bendParent.normalize() > 1e-4f)
+                            {
+                                part.mBindBendAxisParent = bendParent;
+                                part.mHasBendAxis = true;
+                            }
+                        }
+                    }
+                }
+
+                assignJointLimits(archetype, lower, part.mIsWing, part.mIsAppendage, part.mIsThin,
+                    part.mSwing1, part.mSwing2, part.mTwist);
+
+                const float worldVol = part.mVolume * meanScale * meanScale * meanScale;
+                partWorldVolumes[i] = std::max(worldVol, 1.f);
+                totalWorldVolume += partWorldVolumes[i];
+            }
+
+            // Sublinear total mass from real polyhedron volume, smoothed along parent-child chains
+            // with healthy anatomical hierarchy (core heavier than distal extremities) so Bullet's
+            // PGS solver stays rock-solid and heavy boots/horns/wings never prop corpses upright.
+            float totalMass = std::clamp(
+                sHumanMass * std::pow(std::max(totalWorldVolume, 100.f) / sHumanVolume, 0.75f), 4.f, 400.f);
+            if (archetype == CreatureArchetype::Aquatic && (flags & ESM::Creature::Flies))
+                totalMass = std::min(totalMass, 75.f);
+            else if (archetype == CreatureArchetype::Flyer)
+                totalMass = std::min(totalMass, 45.f);
+            else if (archetype == CreatureArchetype::Arthropod)
+                totalMass = std::min(totalMass, 85.f);
+
+            std::vector<float> worldMasses(rig.mParts.size(), 1.f);
+            for (std::size_t i = 0; i < rig.mParts.size(); ++i)
+                worldMasses[i] = std::clamp(totalMass * partWorldVolumes[i] / std::max(totalWorldVolume, 1.f), 0.6f, 160.f);
+
+            if (isUprightBiped)
+            {
+                // Enforce core-dominant anatomical ratios on bipeds (prevents 42 kg Minotaur horn-blocks
+                // or Draugr boots outweighing Pelvis/Spine1 and pinning legs upright).
+                const float minPelvis = totalMass * 0.18f;
+                const float minSpine = totalMass * 0.24f;
+                const float maxHead = totalMass * 0.14f;
+                worldMasses[0] = std::max(worldMasses[0], minPelvis);
+                for (std::size_t i = 1; i < rig.mParts.size(); ++i)
+                {
+                    const std::string& lb = ordered[i];
+                    if (lb == resolvedBiped["Bip01 Spine1"])
+                        worldMasses[i] = std::max(worldMasses[i], minSpine);
+                    else if (lb == resolvedBiped["Bip01 Head"])
+                        worldMasses[i] = std::clamp(worldMasses[i], totalMass * 0.05f, maxHead);
+                }
+                for (std::size_t i = 1; i < rig.mParts.size(); ++i)
+                {
+                    const std::string& lb = ordered[i];
+                    const float pMass = worldMasses[rig.mParts[i].mParent];
+                    if (lb == resolvedBiped["Bip01 L Thigh"] || lb == resolvedBiped["Bip01 R Thigh"])
+                        worldMasses[i] = std::clamp(worldMasses[i], pMass * 0.30f, pMass * 0.85f);
+                    else if (lb == resolvedBiped["Bip01 L Calf"] || lb == resolvedBiped["Bip01 R Calf"])
+                        worldMasses[i] = std::clamp(worldMasses[i], pMass * 0.30f, pMass * 0.65f);
+                    else if (lb == resolvedBiped["Bip01 L UpperArm"] || lb == resolvedBiped["Bip01 R UpperArm"])
+                        worldMasses[i] = std::clamp(worldMasses[i], pMass * 0.12f, pMass * 0.45f);
+                    else if (lb == resolvedBiped["Bip01 L Forearm"] || lb == resolvedBiped["Bip01 R Forearm"])
+                        worldMasses[i] = std::clamp(worldMasses[i], pMass * 0.25f, pMass * 0.70f);
+                    else if (rig.mParts[i].mIsWing || rig.mParts[i].mIsAppendage)
+                        worldMasses[i] = std::min(worldMasses[i], worldMasses[0] * 0.25f);
+                }
+            }
+            else
+            {
+                const float minRootShare = (archetype == CreatureArchetype::Flyer || archetype == CreatureArchetype::Aquatic)
+                    ? 0.45f : 0.28f;
+                worldMasses[0] = std::max(worldMasses[0], totalMass * minRootShare);
+                for (std::size_t i = 1; i < rig.mParts.size(); ++i)
+                {
+                    const auto& part = rig.mParts[i];
+                    const float pMass = worldMasses[part.mParent];
+                    const float rootMass = worldMasses[0];
+                    if (part.mIsWing || part.mIsAppendage || archetype == CreatureArchetype::Arthropod
+                        || archetype == CreatureArchetype::Flyer || archetype == CreatureArchetype::Aquatic)
+                        worldMasses[i] = std::min(worldMasses[i], rootMass * 0.18f);
+                    worldMasses[i] = std::clamp(worldMasses[i], std::max(0.5f, pMass / 6.f), pMass * 0.85f);
+                }
+            }
+
+            // Renormalize to target totalMass while preserving the clean anatomical ratios.
+            float massSum = 0.f;
+            for (float wm : worldMasses)
+                massSum += wm;
+            const float normScale = massSum > 1e-3f ? (totalMass / massSum) : 1.f;
+            rig.mTotalMass = 0.f;
+            for (std::size_t i = 0; i < rig.mParts.size(); ++i)
+            {
+                const float worldMass = std::max(0.4f, worldMasses[i] * normScale);
+                rig.mParts[i].mMass = std::max(0.25f, worldMass / std::pow(partBoneScales[i], 2.25f));
+                rig.mTotalMass += worldMass;
+            }
+
+            return rig;
+        }
+
+        struct KnownModelPolicy
+        {
+            bool canDecapitate = true;
+            bool canBisect = true;
+            bool canSeverArms = true;
+            bool canSeverLegs = true;
+        };
+
+        // Verified upright fleshy humanoid creature models from Morrowind + Tribunal + Bloodmoon + TR.
+        const std::map<std::string, KnownModelPolicy, std::less<>>& knownFleshyHumanoids()
+        {
+            static const std::map<std::string, KnownModelPolicy, std::less<>> models = {
+                // Bosses and deities
+                { "r\\lordvivec.nif", {} },
+                { "r\\almelexia.nif", {} },
+                { "r\\almelexia_warrior.nif", {} },
+                { "r\\dagothr.nif", {} },
+                { "r\\hircine.nif", {} },
+                // Humanoid daedra
+                { "r\\dremora.nif", {} },
+                { "r\\golden saint.nif", {} },
+                { "r\\scamp_fetch.nif", {} },
+                { "r\\daedroth.nif", {} },
+                { "r\\wingedtwilight.nif", {} },
+                { "r\\hunger.nif", {} },
+                // Sixth House & corprus
+                { "r\\ashslave.nif", {} },
+                { "r\\ashzombie.nif", {} },
+                { "r\\ashghoul.nif", {} },
+                { "r\\ascendedsleeper.nif", { true, true, true, false } }, // floating robe, dummy leg bones
+                { "r\\ashvampire.nif", {} },
+                { "r\\lame_corprus.nif", { false, true, true, true } }, // dummy Bip01 Head bone
+                { "r\\corprus_stalker.nif", {} },
+                // Fleshy undead & others
+                { "r\\bonewalker.nif", {} },
+                { "r\\greatbonewalker.nif", {} },
+                { "r\\cr_draugr.nif", {} },
+                { "r\\draugrlord.nif", {} },
+                { "r\\goblin01.nif", {} },
+                { "r\\goblin02.nif", {} },
+                { "r\\goblin03.nif", {} },
+                { "r\\udyrfrykte.nif", {} },
+                { "wolf\\skinnpc.nif", {} },
+                // Aliased Bip01 humanoids
+                { "r\\iceminion.nif", {} },
+                // Verified Tamriel Rebuilt / Project Tamriel fleshy humanoids
+                { "pc\\cr\\pc_minotaur_01.nif", {} },
+                { "pc\\cr\\pc_minotaur_02.nif", {} },
+                { "sky\\r\\sky_draugr_axeman.nif", {} },
+                { "sky\\r\\sky_draugrlord.nif", {} },
+                { "sky\\r\\sky_giant.nif", {} },
+                { "sky\\r\\sky_goblinthr_01.nif", {} },
+                { "sky\\r\\sky_hagraven_01.nif", {} },
+                { "sky\\r\\sky_wereboar_01.nif", {} },
+                { "sky\\r\\sky_werewolf_01.nif", {} },
+                { "tr\\cr\\tr_cr_daedroth_mrch.nif", {} },
+                { "tr\\cr\\tr_cr_devourer_01.nif", {} },
+                { "tr\\cr\\tr_cr_herne_01.nif", {} },
+                { "tr\\cr\\tr_cr_morphoid_01.nif", {} },
+                { "tr\\cr\\tr_cr_nocturnal_01.nif", {} },
+                { "tr\\cr\\tr_cr_nocturnal_02.nif", {} },
+                { "tr\\cr\\tr_cr_seducer_01.nif", {} },
+                { "tr\\cr\\tr_cr_seducerdark_02.nif", {} },
+                { "tr\\cr\\tr_dremora.nif", {} },
+                { "tr\\cr\\tr_dremora_archer.nif", {} },
+                { "tr\\cr\\tr_dremora_caster.nif", {} },
+                { "tr\\cr\\tr_goblin_blind_01.nif", {} },
+                { "tr\\cr\\tr_goblin_blind_02.nif", {} },
+                { "tr\\cr\\tr_goblin_blind_03.nif", {} },
+                { "tr\\cr\\tr_goblin_blind_04.nif", {} },
+                { "tr\\cr\\tr_goblinshaman.nif", {} },
+                { "tr\\cr\\tr_troll_armor_01.nif", {} },
+                { "tr\\cr\\tr_troll_armor_02.nif", {} },
+                { "tr\\cr\\tr_troll_armor_03.nif", {} },
+                { "tr\\cr\\tr_troll_armor_04.nif", {} },
+                { "tr\\cr\\tr_troll_cave01.nif", {} },
+                { "tr\\cr\\tr_troll_cave02.nif", {} },
+                { "tr\\cr\\tr_troll_cave03.nif", {} },
+                { "tr\\cr\\tr_troll_cave04.nif", {} },
+                { "tr\\cr\\tr_troll_frost01.nif", {} },
+                { "tr\\cr\\tr_troll_frost02.nif", {} },
+                { "tr\\cr\\tr_troll_frost03.nif", {} },
+                { "tr\\cr\\tr_troll_frost04.nif", {} },
+                { "tr\\cr\\tr_vermai.nif", {} },
+                { "tr\\cr\\tr_vermai_helmet.nif", {} },
+                { "tr\\cr\\tr_vile_dae_c.nif", {} },
+                { "tr\\cr\\tr_xivilai.nif", {} },
+            };
+            return models;
+        }
+
+        // Known non-flesh or composite-skeleton models excluded from dismemberment.
+        const std::set<std::string, std::less<>>& dismemberBlacklist()
+        {
+            static const std::set<std::string, std::less<>> blocked = {
+                "r\\atronach_fire.nif",
+                "r\\atronach_frost.nif",
+                "r\\atronach_storm.nif",
+                "r\\ancestorghost.nif",
+                "r\\dwarvenspecter.nif",
+                "r\\skeleton.nif",
+                "r\\liche.nif",
+                "r\\liche_king.nif",
+                "r\\spriggan.nif",
+                "r\\steam_centurions.nif",
+                "r\\centurion_sphere.nif",
+                "r\\centurion_spider.nif",
+                "r\\fabricant.nif",
+                "r\\fabricant_hulking.nif",
+                "r\\fabricant_imperfect.nif",
+                "r\\kwama warior.nif",
+                "r\\kwama queen.nif",
+                "r\\kwama worker.nif",
+                "r\\kwama forager.nif",
+                "r\\icemraider.nif",
+                "r\\bonelord.nif",
+                "r\\byagram.nif",
+                "r\\heart_akulakhan.nif",
+                "r\\hircine_bear_larger.nif",
+                "r\\hircinewolf.nif",
+                "r\\clannfear_daddy.nif",
+                "r\\frostgiant.nif",
+                "r\\ice troll.nif",
+                "pc\\cr\\pc_sload_01.nif",
+                "pc\\cr\\pc_spriggan.nif",
+                "pc\\cr\\pc_wraith_01.nif",
+                "pc\\cr\\pc_wraith_02.nif",
+                "tr\\cr\\tr_monarch_flame.nif",
+                "tr\\cr\\tr_monarch_frost.nif",
+                "tr\\cr\\tr_storm_tyrant.nif",
+            };
+            return blocked;
+        }
+
+        bool isUprightBip01Humanoid(
+            const MWWorld::Ptr& ptr, const MWRender::Animation& animation, float& outSpineLength)
+        {
+            const auto bonePos = [&](std::string_view canonical) -> std::optional<osg::Vec3f> {
+                const std::string resolved = resolveHumanoidBoneName(animation, canonical);
+                if (resolved.empty()) return std::nullopt;
+                if (const auto m = animation.getBoneWorldMatrix(resolved))
+                    return m->getTrans();
+                return std::nullopt;
+            };
+            const auto pelvis = bonePos("Bip01 Pelvis");
+            const auto spine1 = bonePos("Bip01 Spine1");
+            const auto neck = bonePos("Bip01 Neck");
+            const auto head = bonePos("Bip01 Head");
+            const auto lUpper = bonePos("Bip01 L UpperArm");
+            const auto rUpper = bonePos("Bip01 R UpperArm");
+            const auto lForearm = bonePos("Bip01 L Forearm");
+            const auto rForearm = bonePos("Bip01 R Forearm");
+            const auto lHand = bonePos("Bip01 L Hand");
+            const auto rHand = bonePos("Bip01 R Hand");
+            const auto lThigh = bonePos("Bip01 L Thigh");
+            const auto rThigh = bonePos("Bip01 R Thigh");
+            const auto lCalf = bonePos("Bip01 L Calf");
+            const auto rCalf = bonePos("Bip01 R Calf");
+            const auto lFoot = bonePos("Bip01 L Foot");
+            const auto rFoot = bonePos("Bip01 R Foot");
+            if (!pelvis || !spine1 || !neck || !head || !lUpper || !rUpper || !lForearm || !rForearm
+                || !lHand || !rHand || !lThigh || !rThigh || !lCalf || !rCalf || !lFoot || !rFoot)
+                return false;
+
+            const osg::Vec3f midThigh = (*lThigh + *rThigh) * 0.5f;
+            const osg::Vec3f midFoot = (*lFoot + *rFoot) * 0.5f;
+            const osg::Vec3f hipOrigin = ((*pelvis - midFoot).length2() < (midThigh - midFoot).length2() * 0.25f)
+                ? midThigh : *pelvis;
+            const osg::Vec3f spineVec = *neck - hipOrigin;
+            const float spineLen = spineVec.length();
+            if (!std::isfinite(spineLen) || spineLen < 5.f)
+                return false;
+            const float shoulderSpan = (*lUpper - *rUpper).length();
+            const float bodyHeight = (*head - midFoot).length();
+            if (!std::isfinite(shoulderSpan) || !std::isfinite(bodyHeight)
+                || shoulderSpan > 62.f || bodyHeight > 225.f)
+                return false;
+            outSpineLength = spineLen;
+
+            osg::Vec3f spineDir = spineVec / spineLen;
+            osg::Vec3f legVec = midFoot - midThigh;
+            const float legLen = legVec.normalize();
+            const bool legsBelow = std::isfinite(legLen) && legLen >= 5.f && (spineDir * legVec) <= -0.45f;
+            const bool alive = !ptr.getClass().getCreatureStats(ptr).isDead() && !animation.isRagdollPose();
+            if (alive)
+            {
+                osg::Quat invRot;
+                if (const auto* root = ptr.getRefData().getBaseNode())
+                    invRot = root->getAttitude().inverse();
+                const auto toLocal = [&](const osg::Vec3f& p) { return invRot * (p - hipOrigin); };
+                const osg::Vec3f lNeck = toLocal(*neck);
+                const osg::Vec3f lHead = toLocal(*head);
+                const osg::Vec3f lShoulder = (toLocal(*lUpper) + toLocal(*rUpper)) * 0.5f;
+                const float spineVert = lNeck.z() / spineLen;
+                const float torsoRatio = lShoulder.z() / spineLen;
+                return spineVert >= 0.50f && torsoRatio >= 0.45f
+                    && lNeck.z() > 0.f && lHead.z() > 0.f && legsBelow;
+            }
+            return legsBelow;
         }
     }
 
     float CreatureRig::kickScale(float actorScale) const
     {
         const float mass = mTotalMass * std::pow(std::max(actorScale, .01f), 2.25f);
-        // Never above the NPC's push: its recoil is already a long stagger.
-        return std::clamp(std::sqrt(sHumanMass / std::max(mass, 1.f)), .25f, 1.f);
+        return std::clamp(std::pow(sHumanMass / std::max(mass, 1.f), 0.85f), .16f, 1.f);
     }
 
-    const CreatureRig* findCreatureRig(const MWWorld::Ptr& ptr)
+    std::vector<std::string> humanoidBoneCandidates(std::string_view canonical)
+    {
+        std::vector<std::string> out;
+        out.emplace_back(canonical);
+        if (Misc::StringUtils::ciEqual(canonical, "Bip01 Head"))
+        {
+            out.emplace_back("Bip01 Head nolook");
+            out.emplace_back("Bip01 Head1");
+            out.emplace_back("Bip01 BoneHead");
+            out.emplace_back("Bone Head");
+        }
+        else if (Misc::StringUtils::ciEqual(canonical, "Bip01 Neck"))
+            out.emplace_back("Bip01 Neck1");
+        else if (Misc::StringUtils::ciEqual(canonical, "Bip01 Spine1"))
+            out.emplace_back("Bip01 Spjne1");
+        else if (Misc::StringUtils::ciEqual(canonical, "Bip01 L Forearm"))
+            out.emplace_back("Bip01 LA_L");
+        out.push_back("B_" + std::string(canonical));
+        return out;
+    }
+
+    std::string resolveHumanoidBoneName(const MWRender::Animation& animation, std::string_view canonical)
+    {
+        for (const auto& candidate : humanoidBoneCandidates(canonical))
+            if (animation.getBoneWorldMatrix(candidate))
+                return candidate;
+        return {};
+    }
+
+    DismemberCapabilities classifyHumanoidDismemberment(
+        const MWWorld::Ptr& ptr, const MWRender::Animation* animation)
+    {
+        DismemberCapabilities caps;
+        if (ptr.isEmpty() || !animation || ptr == MWMechanics::getPlayer())
+            return caps;
+
+        const auto computeTorsoScale = [&]() {
+            const std::string pName = resolveHumanoidBoneName(*animation, "Bip01 Pelvis");
+            const std::string nName = resolveHumanoidBoneName(*animation, "Bip01 Neck");
+            if (!pName.empty() && !nName.empty())
+            {
+                const auto p = animation->getBoneWorldMatrix(pName);
+                const auto n = animation->getBoneWorldMatrix(nName);
+                if (p && n)
+                {
+                    const float len = (n->getTrans() - p->getTrans()).length();
+                    if (std::isfinite(len) && len > 5.f)
+                        return std::clamp(len / 45.f, 0.5f, 3.f);
+                }
+            }
+            return 1.f;
+        };
+
+        if (ptr.getClass().isNpc())
+        {
+            caps.allowed = true;
+            caps.canDecapitate = true;
+            caps.canBisect = true;
+            caps.canSeverArms = true;
+            if (const auto* actorAnim = dynamic_cast<const MWRender::ActorAnimation*>(animation))
+                caps.canSeverLegs = actorAnim->canSeverLegs();
+            else
+                caps.canSeverLegs = true;
+            caps.torsoScale = computeTorsoScale();
+            return caps;
+        }
+
+        if (ptr.getType() != ESM::Creature::sRecordId)
+            return caps;
+
+        const auto* record = ptr.get<ESM::Creature>()->mBase;
+        if (!record)
+            return caps;
+        if (record->mBloodType != 0)
+            return caps;
+        const unsigned flags = record->mFlags;
+        if (flags & ESM::Creature::Flies)
+            return caps;
+        if ((flags & ESM::Creature::Swims) && !(flags & ESM::Creature::Walks) && !(flags & ESM::Creature::Bipedal))
+            return caps;
+
+        const std::string key = rigKey(record->mModel);
+        if (dismemberBlacklist().contains(key))
+            return caps;
+
+        if (!findCreatureRig(ptr))
+            return caps;
+
+        if (const auto found = knownFleshyHumanoids().find(key); found != knownFleshyHumanoids().end())
+        {
+            caps.allowed = true;
+            caps.canDecapitate = found->second.canDecapitate;
+            caps.canBisect = found->second.canBisect;
+            caps.canSeverArms = found->second.canSeverArms;
+            caps.canSeverLegs = found->second.canSeverLegs;
+            caps.torsoScale = computeTorsoScale();
+            return caps;
+        }
+
+        float spineLen = 45.f;
+        const bool isHumanoid = isUprightBip01Humanoid(ptr, *animation, spineLen);
+        if (!isHumanoid)
+            return caps;
+
+        caps.allowed = true;
+        caps.canDecapitate = true;
+        caps.canBisect = true;
+        caps.canSeverArms = true;
+        caps.canSeverLegs = true;
+        caps.torsoScale = computeTorsoScale();
+        return caps;
+    }
+
+    const CreatureRig* findCreatureRig(const MWWorld::Ptr& ptr, bool* buildBudget)
     {
         if (ptr.isEmpty() || ptr.getType() != ESM::Creature::sRecordId)
             return nullptr;
-        static const std::map<std::string, CreatureRig> rigs = loadRigs();
-        const auto found = rigs.find(rigKey(ptr.get<ESM::Creature>()->mBase->mModel));
-        return found == rigs.end() ? nullptr : &found->second;
+        const auto* record = ptr.get<ESM::Creature>()->mBase;
+        if (!record || record->mModel.empty())
+            return nullptr;
+        const std::string key = rigKey(record->mModel);
+        // Scripted set piece whose death is part of a quest scene.
+        if (key == "r\\heart_akulakhan.nif")
+            return nullptr;
+
+        static std::mutex rigMutex;
+        static std::map<std::string, std::optional<CreatureRig>, std::less<>> rigCache;
+        {
+            std::lock_guard lock(rigMutex);
+            if (const auto it = rigCache.find(key); it != rigCache.end())
+                return it->second ? &*it->second : nullptr;
+        }
+
+        const auto world = MWBase::Environment::get().getWorld();
+        if (!world)
+            return nullptr;
+        const auto* animation = world->getAnimation(ptr);
+        if (!animation)
+            return nullptr;
+
+        if (buildBudget)
+        {
+            if (!*buildBudget)
+                return nullptr; // Retry next sampling frame; do not cache a deferred model as unsupported.
+            *buildBudget = false;
+        }
+        std::optional<CreatureRig> built = buildRuntimeCreatureRig(ptr, *animation, key);
+
+        std::lock_guard lock(rigMutex);
+        auto [it, inserted] = rigCache.emplace(key, std::move(built));
+        if (inserted && it->second)
+        {
+            std::size_t totalHulls = 0;
+            for (const auto& p : it->second->mParts)
+                totalHulls += p.mHulls.size();
+            static constexpr const char* archetypeNames[] = { "biped", "quadruped", "arthropod", "flyer", "aquatic", "generic" };
+            Log(Debug::Info) << "Built geometry-driven creature ragdoll rig for " << key
+                             << " (archetype=" << archetypeNames[static_cast<int>(it->second->mArchetype)]
+                             << ", parts=" << it->second->mParts.size()
+                             << ", hulls=" << totalHulls
+                             << ", mass=" << it->second->mTotalMass << ")";
+        }
+        return it->second ? &*it->second : nullptr;
     }
 }

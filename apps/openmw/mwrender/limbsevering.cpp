@@ -2,6 +2,7 @@
 
 #include <components/debug/debuglog.hpp>
 #include <osg/BufferObject>
+#include <osg/ValueObject>
 #include <osgUtil/CullVisitor>
 
 namespace MWRender
@@ -68,6 +69,7 @@ namespace MWRender
 
     struct LimbSeveringGeometry::Source
     {
+        std::mutex mutex;
         struct BonePose { osg::Matrixf world; unsigned region = 0; };
         struct CutPose
         {
@@ -82,13 +84,19 @@ namespace MWRender
         std::vector<osg::observer_ptr<osg::Node>> sourcePath;
         BoneWorld bones;
         std::map<std::string, BonePose, Misc::StringUtils::CiComp> bonePoses;
+        std::map<std::string, FrozenBone, Misc::StringUtils::CiComp> frozenBones;
         std::vector<CutPose> cuts;
         std::vector<std::string> anchors;
         std::vector<osg::Matrixf> initialInverse, toLocal;
         std::vector<osg::ref_ptr<osg::Geometry>> sampled;
         std::vector<unsigned> traversal;
         std::vector<unsigned> targets, distal, owners;
+        unsigned clippableCuts = ~0u;
         std::string rigidAnchor;
+        int part = -1;
+        unsigned ordinal = 0;
+        std::string model;
+        std::uint64_t fingerprint = 0;
 
         std::optional<osg::Matrixf> pose(std::string_view name, unsigned region) const
         {
@@ -101,6 +109,15 @@ namespace MWRender
                 if (const auto parent = bones(cut.parent))
                     return bone.world * cut.inverseParent * *parent;
                 return {};
+            }
+            if (region == 0 && bone.region == 0)
+            {
+                if (const auto frozen = frozenBones.find(std::string(name)); frozen != frozenBones.end())
+                {
+                    if (const auto parent = bones(frozen->second.parent))
+                        return frozen->second.relToParent * *parent;
+                    return {};
+                }
             }
             if (region != 0 && bone.region != region)
             {
@@ -162,7 +179,7 @@ namespace MWRender
         void partition(const std::vector<BoundVertex>& input, std::vector<std::vector<BoundVertex>>& output,
             std::vector<std::vector<CutSegment>>* segments = nullptr) const
         {
-            unsigned affected = 0, protectedDistal = ~0u;
+            unsigned affected = 0, protectedDistal = ~0u, triangleOwners = 0;
             bool entirelyBody = true;
             for (const auto& vertex : input)
                 for (unsigned index : vertex.indices)
@@ -170,13 +187,15 @@ namespace MWRender
                     {
                         affected |= targets[index];
                         protectedDistal &= distal[index];
+                        triangleOwners |= owners[index];
                         entirelyBody = entirelyBody && owners[index] == 1u;
                     }
             std::vector<BoundVertex> body = input;
             for (std::size_t ci = 0; ci < cuts.size() && !body.empty(); ++ci)
             {
                 const auto& cut = cuts[ci];
-                if (!(affected & cut.bit)) continue;
+                if (!(affected & cut.bit) || !(clippableCuts & cut.bit)) continue;
+                if (((cut.bit & 12u) || rig) && !(triangleOwners & (1u << (ci + 1)))) continue;
                 // A deeply bent knee can put the upper thigh in front of the
                 // calf plane. Only its joint neighbourhood may be clipped.
                 if (entirelyBody && std::all_of(body.begin(), body.end(), [&](const auto& vertex) {
@@ -216,9 +235,19 @@ namespace MWRender
         bool decal = false;
         std::array<osg::ref_ptr<osg::Geometry>, 2> buffers;
         unsigned lastTraversal = ~0u;
+        mutable std::mutex mutex;
 
         void prepare()
         {
+            std::lock_guard lock(mutex);
+            if (buffers[0] && buffers[1])
+            {
+                // Shader recreation replaces the wrapper StateSet; preserve the
+                // live vertex buffers while publishing its current material.
+                for (auto& buffer : buffers)
+                    buffer->setStateSet(getStateSet());
+                return;
+            }
             for (auto& buffer : buffers)
             {
                 // Arrays are private, including their buffer objects. Materials
@@ -240,17 +269,32 @@ namespace MWRender
         {
             if (!visitor.validNodeMask(*this))
                 return;
+            if (visitor.getVisitorType() == osg::NodeVisitor::INTERSECTION_VISITOR)
+            {
+                std::lock_guard lock(mutex);
+                if (lastTraversal != ~0u && buffers[lastTraversal % 2])
+                {
+                    // Retain the owning fragment in the hit path, but test
+                    // the same posed arrays and bounds used for drawing.
+                    visitor.pushOntoNodePath(this);
+                    buffers[lastTraversal % 2]->accept(visitor);
+                    visitor.popFromNodePath();
+                    return;
+                }
+            }
             if (!dynamic_cast<osgUtil::CullVisitor*>(&visitor))
             {
                 osg::Geometry::accept(visitor);
                 return;
             }
+            std::lock_guard lock(mutex);
             const unsigned frame = visitor.getTraversalNumber();
             auto& buffer = buffers[frame % 2];
             if (!buffer)
                 return;
             if (lastTraversal != frame)
             {
+                std::lock_guard sourceLock(source->mutex);
                 const auto* sampled = source->sample(side, frame);
                 if (sampled)
                 {
@@ -270,8 +314,11 @@ namespace MWRender
                             {
                                 const auto transform = source->boundaryTransform(vertex, side);
                                 (*outP)[i] = vertex.vertex.p * transform;
-                                (*outN)[i] = osg::Matrixf::transform3x3(vertex.vertex.n, transform);
-                                (*outN)[i].normalize();
+                                if (outN)
+                                {
+                                    (*outN)[i] = osg::Matrixf::transform3x3(vertex.vertex.n, transform);
+                                    (*outN)[i].normalize();
+                                }
                                 if (outT)
                                 {
                                     const auto& tangent = vertex.vertex.tex[7];
@@ -283,7 +330,7 @@ namespace MWRender
                                 continue;
                             }
                             (*outP)[i] = interpolate(*p, vertex) * source->toLocal[side];
-                            if (n && n->size() == p->size())
+                            if (outN && n && n->size() == p->size())
                             {
                                 (*outN)[i] = osg::Matrixf::transform3x3(interpolate(*n, vertex), source->toLocal[side]);
                                 (*outN)[i].normalize();
@@ -300,15 +347,34 @@ namespace MWRender
                             }
                         }
                     outP->dirty();
-                    outN->dirty();
+                    if (outN)
+                        outN->dirty();
                     if (outT)
                         outT->dirty();
                     buffer->dirtyBound();
+                    lastTraversal = frame;
                 }
-                lastTraversal = frame;
             }
             buffer->accept(visitor);
         }
+        void accept(osg::PrimitiveFunctor& functor) const override
+        {
+            std::lock_guard lock(mutex);
+            if (lastTraversal != ~0u && buffers[lastTraversal % 2])
+                buffers[lastTraversal % 2]->accept(functor);
+            else
+                osg::Geometry::accept(functor);
+        }
+        void accept(osg::PrimitiveIndexFunctor& functor) const override
+        {
+            std::lock_guard lock(mutex);
+            if (lastTraversal != ~0u && buffers[lastTraversal % 2])
+                buffers[lastTraversal % 2]->accept(functor);
+            else
+                osg::Geometry::accept(functor);
+        }
+
+
     };
 
     namespace
@@ -402,14 +468,18 @@ namespace MWRender
     bool LimbSeveringGeometry::build(const std::vector<DecapitationGeometry::Snapshot>& snapshots,
         std::vector<Cut> requestedCuts, const BoneWorld& posedBones, const BoneWorld& liveBones,
         const BoneRegion& boneRegion, const BoneTargets& boneTargets, const BoneTargets& distalTargets,
-        osg::StateSet* stumpCap, osg::StateSet* fragmentCap)
+        osg::StateSet* stumpCap, osg::StateSet* fragmentCap,
+        float scale, std::string pelvisBone)
     {
         failure = 2;
-        const auto pelvis = posedBones("Bip01 Pelvis");
+        const auto pelvis = posedBones(pelvisBone);
         if (!pelvis || snapshots.empty() || snapshots.size() > 256 || requestedCuts.empty() || requestedCuts.size() > 4)
             return false;
+        const float safeScale = std::max(1.f, scale);
+        const float maxGap = 3.f * safeScale;
+        const float maxRadius = 100.f * safeScale;
         cuts = std::move(requestedCuts);
-        anchors.push_back("Bip01 Pelvis");
+        anchors.push_back(std::move(pelvisBone));
         inverse.push_back(osg::Matrixf::inverse(*pelvis));
         for (auto& cut : cuts)
         {
@@ -429,7 +499,10 @@ namespace MWRender
             region->setCullingActive(false);
             regions.push_back(region);
         }
-        std::vector<std::vector<CutSegment>> segments(cuts.size());
+        using LoopSet = std::pair<std::vector<osg::Vec3f>, std::vector<std::vector<int>>>;
+        std::vector<std::vector<LoopSet>> closedLoopSets(cuts.size());
+        std::vector<std::vector<CutSegment>> openOpaqueSegments(cuts.size()), allSegments(cuts.size());
+        std::vector<std::vector<std::vector<CutSegment>>> perMeshOpenSegments(cuts.size());
         std::vector<std::array<std::vector<osg::Vec3f>, 2>> nearby(cuts.size());
         std::vector<std::array<float, 2>> nearest(cuts.size(), { 1e9f, 1e9f });
         std::size_t totalVertices = 0;
@@ -450,6 +523,8 @@ namespace MWRender
                     osg::Matrixf::inverse(cut.childWorld), cut.center, cut.normal, std::max(8.f, cut.length * .4f) });
             source->rig = dynamic_cast<SceneUtil::RigGeometry*>(snapshot.sourceDrawable.get());
             auto* geometry = snapshot.geometry.get();
+            const bool alphaDecor = snapshot.alphaDecor
+                || DecapitationGeometry::isAlphaDecor(geometry->getStateSet(), snapshot.statePath);
             const auto* positions = dynamic_cast<const osg::Vec3Array*>(geometry->getVertexArray());
             const auto* normals = dynamic_cast<const osg::Vec3Array*>(geometry->getNormalArray());
             const auto* colors = dynamic_cast<const osg::Vec4Array*>(geometry->getColorArray());
@@ -495,20 +570,53 @@ namespace MWRender
                 std::fill(source->distal.begin(), source->distal.end(), distalTargets(source->rigidAnchor));
                 std::fill(source->owners.begin(), source->owners.end(), 1u << boneRegion(source->rigidAnchor));
             }
-            for (std::size_t i = 0; i < positions->size(); ++i)
-                for (std::size_t ci = 0; ci < cuts.size(); ++ci)
-                    if (source->targets[i] & cuts[ci].bit)
+            osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> triangles;
+            geometry->accept(triangles);
+            std::vector<bool> usedVertices(positions->size(), false);
+            for (const auto& tri : triangles.triangles)
+                if (tri[0] < positions->size() && tri[1] < positions->size() && tri[2] < positions->size()
+                    && (((*positions)[tri[1]] - (*positions)[tri[0]])
+                           ^ ((*positions)[tri[2]] - (*positions)[tri[0]])).length2() > 1e-12f)
+                {
+                    usedVertices[tri[0]] = true;
+                    usedVertices[tri[1]] = true;
+                    usedVertices[tri[2]] = true;
+                }
+            source->clippableCuts = 0;
+            for (std::size_t ci = 0; ci < cuts.size(); ++ci)
+            {
+                const auto& cut = cuts[ci];
+                if (!(cut.bit & 12u))
+                {
+                    source->clippableCuts |= cut.bit;
+                    continue;
+                }
+                // Sleeveless torso/cuirass/shoulder meshes can share armpit blend weights
+                // with UpperArm while the arm itself is a separate mesh. Only surfaces with
+                // dedicated arm vertices (unblended with region 0) extend across the bicep cut.
+                const unsigned regionBit = 1u << (ci + 1);
+                for (std::size_t i = 0; i < positions->size(); ++i)
+                    if (usedVertices[i] && (source->owners[i] & regionBit) && !(source->owners[i] & 1u))
                     {
-                        const auto& cut = cuts[ci];
-                        const auto delta = (*positions)[i] - cut.center;
-                        const float distance = delta * cut.normal;
-                        // Only the joint neighbourhood can supply an absent seam.
-                        // Forearms, boots and the opposite body side cannot inflate it.
-                        if (delta.length() > std::max(12.f, cut.length * .8f)) continue;
-                        const unsigned side = distance > 0 ? 1 : 0;
-                        nearby[ci][side].push_back((*positions)[i]);
-                        nearest[ci][side] = std::min(nearest[ci][side], std::abs(distance));
+                        source->clippableCuts |= cut.bit;
+                        break;
                     }
+            }
+            for (std::size_t i = 0; i < positions->size(); ++i)
+                if (usedVertices[i])
+                    for (std::size_t ci = 0; ci < cuts.size(); ++ci)
+                        if ((source->targets[i] & cuts[ci].bit) && (source->clippableCuts & cuts[ci].bit))
+                        {
+                            const auto& cut = cuts[ci];
+                            const auto delta = (*positions)[i] - cut.center;
+                            const float distance = delta * cut.normal;
+                            // Only the joint neighbourhood can supply an absent seam.
+                            // Forearms, boots and the opposite body side cannot inflate it.
+                            if (delta.length() > std::max(12.f, cut.length * .8f)) continue;
+                            const unsigned side = distance > 0 ? 1 : 0;
+                            nearby[ci][side].push_back((*positions)[i]);
+                            nearest[ci][side] = std::min(nearest[ci][side], std::abs(distance));
+                        }
             std::array<int, 8> dimensions{};
             for (unsigned unit = 0; unit < 8; ++unit)
                 if (const auto* array = geometry->getTexCoordArray(unit); array && array->getNumElements() == positions->size())
@@ -517,9 +625,8 @@ namespace MWRender
                     else if (dynamic_cast<const osg::Vec3Array*>(array)) dimensions[unit] = 3;
                     else if (dynamic_cast<const osg::Vec4Array*>(array)) dimensions[unit] = 4;
                 }
-            osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> triangles;
-            geometry->accept(triangles);
             std::vector<std::vector<BoundVertex>> pieces(regions.size());
+            std::vector<std::vector<CutSegment>> meshSegments(cuts.size());
             for (const auto& tri : triangles.triangles)
             {
                 if (++sourceTriangles > 524288 || tri[0] >= positions->size()
@@ -546,8 +653,23 @@ namespace MWRender
                     osg::Vec3f weight; weight[j] = 1;
                     input.push_back({ vertex, tri, weight, -1 });
                 }
-                source->partition(input, pieces, &segments);
+                source->partition(input, pieces, &meshSegments);
             }
+            for (std::size_t ci = 0; ci < cuts.size(); ++ci)
+                if (!meshSegments[ci].empty() && !alphaDecor)
+                {
+                    allSegments[ci].insert(allSegments[ci].end(), meshSegments[ci].begin(), meshSegments[ci].end());
+                    std::vector<osg::Vec3f> meshPoints;
+                    std::vector<std::vector<int>> meshLoops;
+                    if (buildCutContours(meshSegments[ci], meshPoints, meshLoops) == 0)
+                        closedLoopSets[ci].emplace_back(std::move(meshPoints), std::move(meshLoops));
+                    else
+                    {
+                        openOpaqueSegments[ci].insert(openOpaqueSegments[ci].end(),
+                            meshSegments[ci].begin(), meshSegments[ci].end());
+                        perMeshOpenSegments[ci].push_back(std::move(meshSegments[ci]));
+                    }
+                }
             sources.push_back(source);
             for (unsigned region = 0; region < regions.size(); ++region)
                 if (!pieces[region].empty())
@@ -579,25 +701,131 @@ namespace MWRender
             if (u.length2() < .01f) u = cut.normal ^ osg::Vec3f(0, 1, 0);
             u.normalize();
             const osg::Vec3f v = cut.normal ^ u;
+            std::vector<std::vector<CutSegment>> fallbackOpenMeshes;
+            if (!openOpaqueSegments[ci].empty())
+            {
+                std::vector<osg::Vec3f> mergedPoints;
+                std::vector<std::vector<int>> mergedLoops;
+                bool closed = buildCutContours(openOpaqueSegments[ci], mergedPoints, mergedLoops) == 0;
+                if (!closed && closeOpenCutChains(openOpaqueSegments[ci], maxGap))
+                    closed = buildCutContours(openOpaqueSegments[ci], mergedPoints, mergedLoops) == 0;
+                if (closed)
+                    closedLoopSets[ci].emplace_back(std::move(mergedPoints), std::move(mergedLoops));
+                else
+                {
+                    for (auto& meshSegs : perMeshOpenSegments[ci])
+                    {
+                        mergedPoints.clear();
+                        mergedLoops.clear();
+                        if (closeOpenCutChains(meshSegs, maxGap)
+                            && buildCutContours(meshSegs, mergedPoints, mergedLoops) == 0)
+                            closedLoopSets[ci].emplace_back(std::move(mergedPoints), std::move(mergedLoops));
+                        else
+                            fallbackOpenMeshes.push_back(std::move(meshSegs));
+                    }
+                }
+            }
             std::vector<osg::Vec3f> points;
             std::vector<std::vector<int>> loops;
             std::vector<std::vector<osg::Vec3f>> rings;
-            if (buildCutContours(segments[ci], points, loops) == 0)
+            for (const auto& [setPoints, setLoops] : closedLoopSets[ci])
             {
-                for (const auto& loop : loops)
+                const int base = static_cast<int>(points.size());
+                points.insert(points.end(), setPoints.begin(), setPoints.end());
+                for (const auto& loop : setLoops)
                 {
+                    std::vector<int> shifted;
+                    shifted.reserve(loop.size());
+                    for (int idx : loop) shifted.push_back(base + idx);
+                    loops.push_back(std::move(shifted));
+                }
+            }
+            if (!loops.empty())
+            {
+                const auto xy = [&](int idx) {
+                    const auto d = points[idx] - cut.center;
+                    return osg::Vec2f(d * u, d * v);
+                };
+                const auto contains = [&](const std::vector<int>& loop, const osg::Vec2f& pt) {
+                    bool inside = false;
+                    for (std::size_t i = 0, j = loop.size() - 1; i < loop.size(); j = i++)
+                    {
+                        const auto a = xy(loop[i]), b = xy(loop[j]);
+                        if ((a.y() > pt.y()) != (b.y() > pt.y())
+                            && pt.x() < (b.x() - a.x()) * (pt.y() - a.y()) / (b.y() - a.y()) + a.x())
+                            inside = !inside;
+                    }
+                    return inside;
+                };
+                std::vector<float> absAreas(loops.size(), 0.f);
+                for (std::size_t li = 0; li < loops.size(); ++li)
+                {
+                    float aSum = 0.f;
+                    for (std::size_t i = 0; i < loops[li].size(); ++i)
+                    {
+                        const auto a = xy(loops[li][i]), b = xy(loops[li][(i + 1) % loops[li].size()]);
+                        aSum += a.x() * b.y() - b.x() * a.y();
+                    }
+                    absAreas[li] = std::abs(aSum);
+                }
+                for (std::size_t li = 0; li < loops.size(); ++li)
+                {
+                    bool nested = false;
+                    for (std::size_t j = 0; j < loops.size(); ++j)
+                        if (j != li && (absAreas[li] < absAreas[j] || (absAreas[li] == absAreas[j] && li > j))
+                            && contains(loops[j], xy(loops[li][0])))
+                            nested = true;
+                    if (nested) continue;
                     std::vector<osg::Vec3f> ring;
-                    for (int index : loop) ring.push_back(points[index]);
+                    for (int index : loops[li]) ring.push_back(points[index]);
                     rings.push_back(std::move(ring));
                 }
             }
-            else if (!segments[ci].empty())
+            else if (!allSegments[ci].empty())
             {
                 points.clear();
-                for (const auto& [a, b] : segments[ci]) { points.push_back(a); points.push_back(b); }
+                for (const auto& [a, b] : allSegments[ci]) { points.push_back(a); points.push_back(b); }
                 auto hull = projectedHull(points, cut.center, u, v);
                 if (hull.size() >= 3) rings.push_back(std::move(hull));
                 ++seamFallbacks;
+            }
+            // If an open opaque sleeve/pauldron/wrap sub-mesh failed contour closing alongside an
+            // already-closed inner limb ring, cap it via its projected hull (or combined outer hull
+            // when only 1-2 scrap segments remain) so no open rim remains.
+            if (!rings.empty() && !fallbackOpenMeshes.empty())
+            {
+                bool needCombinedHull = false;
+                for (const auto& meshSegs : fallbackOpenMeshes)
+                {
+                    if (countUncoveredCutSegments(meshSegs, rings, cut.center, u, v, 0.75f * safeScale) == 0)
+                        continue;
+                    std::vector<osg::Vec3f> pts;
+                    pts.reserve(meshSegs.size() * 2);
+                    for (const auto& [a, b] : meshSegs) { pts.push_back(a); pts.push_back(b); }
+                    auto hull = projectedHull(pts, cut.center, u, v);
+                    if (hull.size() >= 3)
+                    {
+                        rings.push_back(std::move(hull));
+                        ++seamFallbacks;
+                    }
+                    else
+                        needCombinedHull = true;
+                }
+                if (needCombinedHull && !allSegments[ci].empty())
+                {
+                    std::vector<osg::Vec3f> pts;
+                    pts.reserve(allSegments[ci].size() * 2);
+                    for (const auto& [a, b] : allSegments[ci]) { pts.push_back(a); pts.push_back(b); }
+                    auto hull = projectedHull(pts, cut.center, u, v);
+                    if (hull.size() >= 3)
+                    {
+                        rings.clear();
+                        rings.push_back(std::move(hull));
+                        ++seamFallbacks;
+                    }
+                    else
+                        ++uncappedOpaqueMeshes;
+                }
             }
             for (unsigned side = 0; side < 2; ++side)
             {
@@ -621,6 +849,9 @@ namespace MWRender
                     sideRings.push_back(std::move(hull));
                     ++seamFallbacks;
                 }
+                if (side == 0 && !allSegments[ci].empty())
+                    openCutEdges += countUncoveredCutSegments(
+                        allSegments[ci], sideRings, cut.center, u, v, 0.75f * safeScale);
                 std::vector<osg::Vec3f> exterior;
                 const auto toLocal = osg::Matrixf::inverse(side ? cut.childWorld : cut.parentWorld);
                 for (auto ring : sideRings)
@@ -631,7 +862,7 @@ namespace MWRender
                         area += ((ring[i] - cut.center) ^ (ring[(i + 1) % ring.size()] - cut.center)) * cut.normal;
                         radius = std::max(radius, (ring[i] - cut.center).length());
                     }
-                    if (std::abs(area) < .001f || radius > 100.f) continue;
+                    if (std::abs(area) < .001f || radius > maxRadius) continue;
                     if (area < 0) std::reverse(ring.begin(), ring.end());
                     osg::ref_ptr<osg::Geometry> polygon = new osg::Geometry;
                     osg::ref_ptr<osg::Vec3Array> coordinates = new osg::Vec3Array;
@@ -729,13 +960,13 @@ namespace MWRender
                     if (!recovered)
                     {
                         Log(Debug::Warning) << "Limb cap preparation rejected: limb=" << cut.name << " side=" << side
-                            << " segments=" << segments[ci].size() << " rings=" << sideRings.size()
+                            << " segments=" << allSegments[ci].size() << " rings=" << sideRings.size()
                             << " nearby=" << nearby[ci][side].size() << " nearest=" << nearest[ci][side];
                         failure = 9;
                         return false;
                     }
                     Log(Debug::Verbose) << "Limb cap tessellation recovered: limb=" << cut.name << " side=" << side
-                        << " segments=" << segments[ci].size() << " rings=" << sideRings.size();
+                        << " segments=" << allSegments[ci].size() << " rings=" << sideRings.size();
                 }
                 // Actual modular end rims must follow the cap's joint frame too.
                 // Otherwise a mixed skin weight can pull an initially closed seam
@@ -763,10 +994,29 @@ namespace MWRender
         return true;
     }
 
-    void LimbSeveringGeometry::addDecal(osg::Drawable* drawable, const SceneUtil::SurfaceDecals::PatchData& patch)
+    void LimbSeveringGeometry::bindDecalSource(osg::Drawable* drawable, int part, unsigned ordinal,
+        const std::string& model, std::uint64_t fingerprint)
     {
-        const auto found = std::find_if(sources.begin(), sources.end(),
-            [&](const auto& source) { return source->snapshot.sourceDrawable.get() == drawable; });
+        for (const auto& source : sources)
+            if (source->part < 0 && (source->snapshot.part < 0 || source->snapshot.part == part)
+                && source->snapshot.sourceDrawable.get() == drawable)
+            {
+                source->part = part;
+                source->ordinal = ordinal;
+                source->model = model;
+                source->fingerprint = fingerprint;
+                source->snapshot.sourceDrawable = nullptr;
+                break;
+            }
+    }
+
+    void LimbSeveringGeometry::addDecal(int part, unsigned ordinal, const std::string& model,
+        std::uint64_t fingerprint, const SceneUtil::SurfaceDecals::PatchData& patch)
+    {
+        const auto found = std::find_if(sources.begin(), sources.end(), [&](const auto& source) {
+            return source->part == part && source->ordinal == ordinal && source->model == model
+                && source->fingerprint == fingerprint;
+        });
         if (found == sources.end() || patch.vertices.empty() || patch.vertices.size() % 3) return;
         const auto& source = *found;
         osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array(patch.vertices.size()),
@@ -790,6 +1040,7 @@ namespace MWRender
                 auto surface = makeSurface(source, std::move(pieces[region]), region, patch.stateSet, {}, true);
                 surface->setNodeMask(patch.mask);
                 surface->setName("Severed limb NPC blood decal");
+                surface->setUserValue("shaderPrefix", std::string("blooddecal"));
                 decalTriangles += surface->vertices.size() / 3;
                 regions[region]->addChild(surface);
                 surfaces.push_back(surface);
@@ -803,6 +1054,22 @@ namespace MWRender
                 while (surface->getNumParents()) surface->getParent(0)->removeChild(surface);
         surfaces.erase(std::remove_if(surfaces.begin(), surfaces.end(), [](const auto& surface) { return surface->decal; }), surfaces.end());
         decalTriangles = 0;
+    }
+
+    void LimbSeveringGeometry::setFrozenBones(
+        const std::map<std::string, FrozenBone, Misc::StringUtils::CiComp>& bones)
+    {
+        for (const auto& source : sources)
+        {
+            std::lock_guard lock(source->mutex);
+            source->frozenBones = bones;
+            std::fill(source->traversal.begin(), source->traversal.end(), ~0u);
+        }
+        for (const auto& surface : surfaces)
+        {
+            std::lock_guard lock(surface->mutex);
+            surface->lastTraversal = ~0u;
+        }
     }
 
     void LimbSeveringGeometry::prepareDrawBuffers()

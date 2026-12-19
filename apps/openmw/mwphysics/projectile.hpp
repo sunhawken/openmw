@@ -1,9 +1,20 @@
 #ifndef OPENMW_MWPHYSICS_PROJECTILE_H
 #define OPENMW_MWPHYSICS_PROJECTILE_H
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <vector>
+
+#include <osg/BoundingBox>
+#include <osg/Vec3f>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Body/BodyID.h>
+
+#include <components/esm3/cellref.hpp>
 
 #include "ptrholder.hpp"
 
@@ -21,6 +32,70 @@ namespace MWPhysics
 {
     class PhysicsTaskScheduler;
     class PhysicsSystem;
+
+    enum class ProjectileHitType
+    {
+        World,
+        Terrain,
+        Water,
+        Projectile,
+        Shield,
+    };
+
+    ProjectileHitType getProjectileHitType(int collisionGroup);
+
+    struct ProjectileWaterProfile
+    {
+        float mLaunchSpeedScale = 0.60f;
+        float mQuadraticDrag = 0.0060f;
+        float mGravityScale = 0.25f;
+        float mDropSpeed = 320.f;
+    };
+
+    struct UnderwaterAim
+    {
+        float mFlightTime;
+        float mDrop;
+    };
+
+    UnderwaterAim predictUnderwaterAim(float distance, float launchSpeed, float airGravity, bool thrown);
+
+    struct ProjectileMediumStep
+    {
+        osg::Vec3f mVelocity;
+        osg::Vec3f mSweepVelocity;
+        bool mInWater = false;
+        bool mTouchedWater = false;
+        bool mShouldDrop = false;
+    };
+
+    ProjectileWaterProfile getProjectileWaterProfile(bool thrown);
+
+    ProjectileMediumStep stepProjectileInMedium(const osg::Vec3f& position, const osg::Vec3f& velocity,
+        float duration, float airGravity, std::optional<float> waterHeight, bool thrown);
+
+    float projectileKineticEnergyScale(float currentSpeed, float airLaunchSpeed, bool touchedWater);
+
+    std::optional<osg::Vec3f> intersectWaterSurface(const osg::Vec3f& from, const osg::Vec3f& to, float waterHeight);
+
+    // A raised shield as a set of world-space triangles; projectiles test it before the body behind it.
+    struct ProjectileShield
+    {
+        struct Contact
+        {
+            float mFraction;
+            osg::Vec3f mPoint;
+            osg::Vec3f mNormal;
+        };
+
+        ESM::RefNum mActor;
+        JPH::BodyID mCollider;
+        osg::Vec3f mForward;
+        osg::BoundingBox mBounds;
+        std::vector<std::array<osg::Vec3f, 3>> mTriangles;
+
+        std::optional<Contact> intersect(const osg::Vec3f& from, const osg::Vec3f& to, float limit) const;
+    };
 
     class Projectile final : public PtrHolder
     {
@@ -47,6 +122,10 @@ namespace MWPhysics
         bool isValidTarget(const JPH::BodyID target) const;
 
         osg::Vec3f getHitPosition() const { return mHitPosition; }
+        osg::Vec3f getHitNormal() const { return mHitNormal; }
+
+        ProjectileHitType getHitType() const { return mHitType; }
+        void setHitType(ProjectileHitType type) { mHitType = type; }
 
         void onContactAdded(const JPH::Body& withBody, const JPH::ContactManifold& inManifold,
             JPH::ContactSettings& ioSettings) override;
@@ -63,6 +142,7 @@ namespace MWPhysics
         JPH::BodyID mHitTarget;
         osg::Vec3f mHitPosition;
         osg::Vec3f mHitNormal;
+        ProjectileHitType mHitType = ProjectileHitType::World;
 
         std::vector<JPH::BodyID> mValidTargets;
 

@@ -33,6 +33,8 @@ namespace ESM
         mMurdered = false;
         mTalkedTo = false;
         mAlarmed = false;
+        mAdrenalineArrestCombat = false;
+        mAdrenalineEffectActive = false;
         mAttacked = false;
         mKnockdown = false;
         mKnockdownOneFrame = false;
@@ -64,6 +66,8 @@ namespace ESM
             mMurdered = flags & Murdered;
             mTalkedTo = flags & TalkedTo;
             mAlarmed = flags & Alarmed;
+            mAdrenalineArrestCombat = flags & AdrenalineArrestCombat;
+            mAdrenalineEffectActive = flags & AdrenalineEffectActive;
             mAttacked = flags & Attacked;
             mKnockdown = flags & Knockdown;
             mKnockdownOneFrame = flags & KnockdownOneFrame;
@@ -180,6 +184,8 @@ namespace ESM
             mMissingACDT = false;
             esm.getHNOT(mMissingACDT, "NOAC");
         }
+        mBrutalFleeUntil = 0.0;
+        esm.getHNOT(mBrutalFleeUntil, "BFLE");
     }
 
     void CreatureStats::save(ESMWriter& esm) const
@@ -209,6 +215,10 @@ namespace ESM
             flags |= TalkedTo;
         if (mAlarmed)
             flags |= Alarmed;
+        if (mAdrenalineArrestCombat)
+            flags |= AdrenalineArrestCombat;
+        if (mAdrenalineEffectActive)
+            flags |= AdrenalineEffectActive;
         if (mAttacked)
             flags |= Attacked;
         if (mKnockdown)
@@ -270,6 +280,8 @@ namespace ESM
         }
         if (mMissingACDT)
             esm.writeHNT("NOAC", mMissingACDT);
+        if (mBrutalFleeUntil > 0.0)
+            esm.writeHNT("BFLE", mBrutalFleeUntil);
     }
 
     void CreatureStats::blank()
@@ -285,6 +297,9 @@ namespace ESM
         mMurdered = false;
         mTalkedTo = false;
         mAlarmed = false;
+        mAdrenalineArrestCombat = false;
+        mAdrenalineEffectActive = false;
+        mBrutalFleeUntil = 0.0;
         mAttacked = false;
         mKnockdown = false;
         mKnockdownOneFrame = false;

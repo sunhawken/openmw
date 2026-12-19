@@ -1,14 +1,20 @@
 #include "../mwphysics/collisiontype.hpp"
 #include "npcanimation.hpp"
+#include "griparms.hpp"
 #include "npcblood.hpp"
 #include "decapitation.hpp"
 #include "bisection.hpp"
 #include "limbsevering.hpp"
+#include "../mwphysics/ragdoll.hpp"
 #include "releasedequipmentcapture.hpp"
 #include "decapitationplane.hpp"
 #include "renderprewarm.hpp"
 #include <components/resource/imagemanager.hpp>
+#include <components/sceneutil/morphgeometry.hpp>
 #include <components/sceneutil/texturetype.hpp>
+#include <components/sceneutil/statesetupdater.hpp>
+#include <osg/BlendFunc>
+#include <osg/ColorMaski>
 #include <osg/Texture2D>
 #include <cmath>
 #include <limits>
@@ -16,6 +22,7 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <utility>
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
@@ -30,11 +37,13 @@
 #include <osgUtil/IncrementalCompileOperation>
 
 #include <osg/Depth>
+#include <osg/ComputeBoundsVisitor>
 #include <osg/MatrixTransform>
 #include <osg/UserDataContainer>
 
 #include <osgUtil/CullVisitor>
 #include <osgUtil/RenderBin>
+#include <osgUtil/UpdateVisitor>
 
 #include <components/debug/debuglog.hpp>
 
@@ -54,9 +63,12 @@
 #include <components/sceneutil/hemcoverage.hpp>
 #include <components/sceneutil/lightcommon.hpp>
 #include <components/sceneutil/positionattitudetransform.hpp>
+#include <components/sceneutil/skeleton.hpp>
+#include <components/sceneutil/riggeometryosgaextension.hpp>
 #include <components/sceneutil/visitor.hpp>
 #include <components/settings/values.hpp>
 
+#include <components/files/istreamptr.hpp>
 #include <components/vfs/manager.hpp>
 
 #include "../mwmechanics/brutaloptions.hpp"
@@ -66,8 +78,10 @@
 #include "../mwworld/inventorystore.hpp"
 
 #include "../mwmechanics/actorutil.hpp"
+#include "../mwmechanics/character.hpp"
 #include "../mwmechanics/npcstats.hpp"
 #include "../mwmechanics/weapontype.hpp"
+#include "../mwphysics/playerkinetics.hpp"
 #include "../mwphysics/raycasting.hpp"
 
 #include "../mwbase/environment.hpp"
@@ -88,6 +102,15 @@
 
 namespace
 {
+    // The native digitigrade torso leans farther forward than the imported
+    // viewmodel's standing eye. Leave room for the chest and its armor.
+    constexpr double sBeastBodyRetreat = 14.;
+
+    osg::Matrixd bodyAwarenessMount(bool beast)
+    {
+        const double forward = Settings::game().mFirstPersonBodyForward.get() + (beast ? sBeastBodyRetreat : 0.);
+        return osg::Matrixd::translate(0., -forward, 0.);
+    }
 
     bool decapitationAuditEnabled()
     {
@@ -980,18 +1003,22 @@ namespace MWRender
 
     NpcAnimation::~NpcAnimation()
     {
+        clearNpcGuardPose();
+        clearNpcTwoHandGuardPose();
         clearCutBloodFlow();
+        mDecapitation.reset();
         mBisection.reset();
         mLimbSevering.reset();
         clearRagdollGarmentCoverage();
         mGarmentAudit.reset();
         resetBodyAwareness();
+        resetPlayerShadow();
         mAmmunition.reset();
     }
 
     NpcAnimation::NpcAnimation(const MWWorld::Ptr& ptr, osg::ref_ptr<osg::Group> parentNode,
         Resource::ResourceSystem* resourceSystem, bool disableSounds, ViewMode viewMode, float firstPersonFieldOfView,
-        bool bodyAwareness)
+        FirstPersonBody body)
         : ActorAnimation(ptr, std::move(parentNode), resourceSystem)
         , mViewMode(viewMode)
         , mShowWeapons(false)
@@ -999,7 +1026,8 @@ namespace MWRender
         , mNpcType(getNpcType(ptr))
         , mFirstPersonFieldOfView(firstPersonFieldOfView)
         , mSoundsDisabled(disableSounds)
-        , mBodyAwareness(bodyAwareness)
+        , mBodyAwareness(body != FirstPersonBody::None)
+        , mShadowOnly(body == FirstPersonBody::Shadow)
         , mAccurateAiming(false)
         , mAimingFactor(0.f)
         , mHazMangchu(false)
@@ -1029,9 +1057,52 @@ namespace MWRender
             && mPtr == MWMechanics::getPlayer();
     }
 
+    // Match Dark Messiah brutal_fp's standing eye (0, 6.12, 124.02) and neck pitch pivot
+    // (0, 2.35, 107.26) so looking down arcs the eye forward clear of the visible chest/collar,
+    // and weapon swaps between sword, bow and crossbow have no camera offset jump.
+    const osg::Vec3f sCrossbowDmEyeXY(0.f, 6.12f, 0.f);
+    const osg::Vec3f sCrossbowDmPivotDelta(0.f, 3.775f, 16.755f);
+
+    bool NpcAnimation::useStableCrossbowCamera() const
+    {
+        return mViewMode == VM_FirstPerson && mNpcType != Type_Werewolf && !useFullBodyFirstPerson()
+            && !mBodyAwareness && !mShadowOnly && mViewmodelSet == BrutalViewmodel_Crossbow
+            && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson();
+    }
+
+    std::optional<osg::Vec3d> NpcAnimation::getStableFirstPersonEyeWorld() const
+    {
+        if (!useStableCrossbowCamera() || !mObjectRoot)
+            return std::nullopt;
+        const auto paths = mObjectRoot->getParentalNodePaths();
+        if (paths.empty())
+            return std::nullopt;
+        const osg::Vec3f pivot = mStableCrossbowEyeLocal - sCrossbowDmPivotDelta;
+        const float pitch = mGroundFinisherPitch.value_or(mPtr.getRefData().getPosition().rot[0]);
+        const osg::Quat rot(pitch, osg::Vec3f(-1, 0, 0));
+        const osg::Vec3f rotatedEye = (mStableCrossbowEyeLocal - pivot) * osg::Matrixf::rotate(rot) + pivot;
+        const float w = mSwimCameraPivotBlend * mSwimCameraPivotBlend * (3.f - 2.f * mSwimCameraPivotBlend);
+        const float swimLift = (w > 0.f && rotatedEye.z() < mStableCrossbowEyeLocal.z())
+            ? (mStableCrossbowEyeLocal.z() - rotatedEye.z()) * w
+            : 0.f;
+        osg::Vec3f offset = mFirstPersonOffset + liveBodyEyeOffset();
+        offset.x() += sCrossbowDmEyeXY.x() - mStableCrossbowEyeLocal.x();
+        offset.y() += sCrossbowDmEyeXY.y() - mStableCrossbowEyeLocal.y();
+        offset.z() += swimLift + mPtr.getClass().getCreatureStats(mPtr).mBrutalBackstabEyeLift - mGroundFinisherLowering;
+        const osg::Vec3f local = rotatedEye + offset;
+        return osg::Vec3d(local) * osg::computeLocalToWorld(paths.front());
+    }
+
     void NpcAnimation::setViewMode(NpcAnimation::ViewMode viewMode)
     {
         assert(viewMode != VM_HeadOnly);
+        if (mPlayerDeathView && viewMode != VM_Normal)
+        {
+            // Scaling refreshes the camera synchronously. Keep its requested
+            // view for resurrection while the full death rig is being built.
+            mPlayerDeathView = viewMode;
+            return;
+        }
         if (mViewMode == viewMode)
             return;
         // FIXME: sheathing state must be consistent if the third person skeleton doesn't have the necessary node, but
@@ -1050,6 +1121,129 @@ namespace MWRender
             int weaptype = ESM::Weapon::None;
             MWMechanics::getActiveWeapon(mPtr, &weaptype);
             showCarriedLeft(updateCarriedLeftVisible(weaptype));
+        }
+    }
+
+    std::optional<osg::Matrixf> NpcAnimation::getLeftWeaponGrip() const
+    {
+        const auto hand = getBoneWorldMatrix("Bip01 L Hand");
+        const auto mount = getBoneWorldMatrix(sBrutalLeftWeaponBone);
+        if (hand && mount)
+            return *mount * osg::Matrixf::inverse(*hand);
+        return std::nullopt;
+    }
+
+    void NpcAnimation::attachLeftWeaponMount(const osg::Matrixf& grip)
+    {
+        if (getNode(sBrutalLeftWeaponBone))
+            return;
+        if (const auto hand = getNodeMap().find("Bip01 L Hand"); hand != getNodeMap().end())
+        {
+            osg::ref_ptr<osg::MatrixTransform> mount = new osg::MatrixTransform(grip);
+            mount->setName(std::string(sBrutalLeftWeaponBone));
+            hand->second->addChild(mount);
+            mNodeMap.emplace(mount->getName(), mount);
+        }
+    }
+
+    void NpcAnimation::preparePlayerDeathPose()
+    {
+        if (mPlayerDeathView)
+            return;
+        const ViewMode previous = mViewMode;
+        if (previous == VM_Normal)
+        {
+            mPlayerDeathView = previous;
+            for (auto part : { ESM::PRT_Head, ESM::PRT_Hair })
+                removeIndividualPart(part);
+            updateParts();
+            return;
+        }
+
+        // Arms projected with their own field of view and the separate body
+        // have different shoulder anchors. Copy the world body's local pose,
+        // then pose the two full-length arm chains along the visible directions.
+        constexpr std::array<std::array<std::string_view, 3>, 2> arms{
+            std::array<std::string_view, 3>{ "Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand" },
+            std::array<std::string_view, 3>{ "Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand" },
+        };
+        const bool fullBody = useFullBodyFirstPerson();
+        const auto* body = fullBody ? this : mBodyAwarenessAnimation.get();
+        std::optional<osg::Matrixf> leftWeaponGrip;
+        if (mShowCarriedLeft && carriesLeftWeapon())
+            leftWeaponGrip = getLeftWeaponGrip();
+        std::map<std::string, osg::Matrixf, std::less<>> localPose;
+        if (body)
+            for (const auto& [bone, node] : body->getNodeMap())
+                localPose.emplace(bone, node->getMatrix());
+
+        std::array<std::array<osg::Vec3f, 2>, 2> armDirections{};
+        if (!fullBody)
+            for (std::size_t side = 0; side < arms.size(); ++side)
+                for (std::size_t joint = 0; joint < armDirections[side].size(); ++joint)
+                {
+                    const auto start = getBoneWorldMatrix(arms[side][joint]);
+                    const auto end = getBoneWorldMatrix(arms[side][joint + 1]);
+                    if (start && end)
+                        armDirections[side][joint] = end->getTrans() - start->getTrans();
+                }
+
+        mPlayerDeathView = previous;
+        setViewMode(VM_Normal);
+        if (localPose.empty())
+        {
+            // The body can be hidden altogether in first person. Evaluate an
+            // idle once to seed the exposed torso and legs in that mode.
+            play("idle", AnimPriority(0), BlendMask_All, false, 0.f, "start", "stop", 0.f, 0, false);
+            runAnimation(0.f);
+            osgUtil::UpdateVisitor update;
+            update.setFrameStamp(new osg::FrameStamp);
+            update.setNodeMaskOverride(~0u);
+            mObjectRoot->accept(update);
+        }
+        else
+            for (const auto& [bone, node] : getNodeMap())
+                if (const auto found = localPose.find(bone); found != localPose.end())
+                    node->setMatrix(found->second);
+
+        for (std::size_t side = 0; side < arms.size(); ++side)
+            for (std::size_t joint = 0; joint < armDirections[side].size(); ++joint)
+            {
+                const osg::Vec3f direction = armDirections[side][joint];
+                if (!(direction.length2() > .001f))
+                    continue;
+                const auto start = getBoneWorldMatrix(arms[side][joint]);
+                const auto end = getBoneWorldMatrix(arms[side][joint + 1]);
+                if (!start || !end)
+                    continue;
+                const auto pivot = start->getTrans();
+                const osg::Vec3f along(end->getTrans() - pivot);
+                if (!(along.length2() > .001f))
+                    continue;
+                osg::Quat swing;
+                swing.makeRotate(along, direction);
+                setBoneWorldMatrix(arms[side][joint], *start * osg::Matrixf::translate(-pivot)
+                    * osg::Matrixf::rotate(swing) * osg::Matrixf::translate(pivot));
+            }
+
+        // The imported dagger rig owns an off-hand attachment that is absent
+        // from the regular body. Carry its grip to the physical left hand so
+        // the drop starts at the palm with the arm's linear and angular motion.
+        if (leftWeaponGrip)
+        {
+            attachLeftWeaponMount(*leftWeaponGrip);
+            showCarriedLeft(true);
+        }
+    }
+
+    void NpcAnimation::restorePlayerDeathView()
+    {
+        if (const auto previous = std::exchange(mPlayerDeathView, std::nullopt))
+        {
+            if (*previous == mViewMode)
+                updateParts();
+            else
+                setViewMode(*previous);
         }
     }
 
@@ -1073,22 +1267,37 @@ namespace MWRender
             osgUtil::RenderBin* bin, osg::RenderInfo& renderInfo, osgUtil::RenderLeaf*& previous) override
         {
             osg::State* state = renderInfo.getState();
+            osg::Camera* camera = renderInfo.getCurrentCamera();
+            PostProcessor* postProcessor
+                = camera ? dynamic_cast<PostProcessor*>(camera->getUserData()) : nullptr;
 
-            PostProcessor* postProcessor = static_cast<PostProcessor*>(renderInfo.getCurrentCamera()->getUserData());
+            unsigned int frameId = state->getFrameStamp()->getFrameNumber() % 2;
+            if (!postProcessor)
+            {
+                bin->drawImplementation(renderInfo, previous);
+                return;
+            }
+
+            auto primaryFBO = postProcessor->getPrimaryFbo(frameId);
+            auto firstPersonFBO = postProcessor->getFbo(PostProcessor::FBO_FirstPerson, frameId);
+            auto opaqueDepthFBO = postProcessor->getFbo(PostProcessor::FBO_OpaqueDepth, frameId);
+            if (!primaryFBO || !firstPersonFBO || !opaqueDepthFBO
+                || bin->getStage()->getFrameBufferObject() != primaryFBO)
+            {
+                bin->drawImplementation(renderInfo, previous);
+                return;
+            }
 
             state->applyAttribute(mDepth);
 
-            unsigned int frameId = state->getFrameStamp()->getFrameNumber() % 2;
-
-            postProcessor->getFbo(PostProcessor::FBO_FirstPerson, frameId)->apply(*state);
+            firstPersonFBO->apply(*state);
             glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             // color accumulation pass
             bin->drawImplementation(renderInfo, previous);
 
-            auto primaryFBO = postProcessor->getPrimaryFbo(frameId);
             primaryFBO->apply(*state);
 
-            postProcessor->getFbo(PostProcessor::FBO_OpaqueDepth, frameId)->apply(*state);
+            opaqueDepthFBO->apply(*state);
 
             // depth accumulation pass
             osg::ref_ptr<osg::StateSet> restore = bin->getStateSet();
@@ -1105,18 +1314,101 @@ namespace MWRender
         osg::ref_ptr<osg::StateSet> mStateSet;
     };
 
-    class BodyAwarenessClinchCullCallback : public osg::NodeCallback
+    class FirstPersonBodyCullCallback : public osg::NodeCallback
     {
         osg::observer_ptr<NpcAnimation> mOwner;
+        bool mBodyAwareness;
     public:
-        explicit BodyAwarenessClinchCullCallback(NpcAnimation* owner) : mOwner(owner) {}
+        FirstPersonBodyCullCallback(NpcAnimation* owner, bool bodyAwareness)
+            : mOwner(owner), mBodyAwareness(bodyAwareness) {}
         void operator()(osg::Node* node, osg::NodeVisitor* visitor) override
         {
             osg::ref_ptr<NpcAnimation> owner;
-            if (mOwner.lock(owner) && owner->isBodyAwarenessHiddenForClinch())
+            if (mOwner.lock(owner) && ((mBodyAwareness
+                    && (owner->isBodyAwarenessHiddenForClinch() || owner->isPlayingGroundFinisher()))
+                    || (owner->hasPlayerShadowBody() && (visitor->getTraversalMask() & Mask_PlayerShadow))))
                 return;
+            if (auto* cull = dynamic_cast<osgUtil::CullVisitor*>(visitor))
+                if (const osg::Camera* cam = cull->getCurrentCamera(); cam && cam->getName() == "RefractionCamera")
+                    if (!mBodyAwareness)
+                        return;
+            if (mBodyAwareness && owner && MWMechanics::brutalDmFirstPerson())
+                if (auto* cull = dynamic_cast<osgUtil::CullVisitor*>(visitor))
+                {
+                    // This secondary body may use arbitrary worn meshes. Keep
+                    // its near-eye surfaces outside the view without moving the
+                    // authored camera or the independent arms and held items.
+                    // Positioned attributes are already in eye space; only this
+                    // subtree enables the reserved plane (reflection uses 0,
+                    // garment coverage uses 1).
+                    const auto& modelView = *cull->getModelViewMatrix();
+                    auto forward = osg::Matrixd::transform3x3(
+                        osg::Vec3d(0., 0., -1.), osg::Matrixd::inverse(modelView));
+                    forward.normalize();
+                    // Looking down exposes the intended chest/robe exterior.
+                    // Smoothly release the guard by 30 degrees below the torso's
+                    // horizon, preserving close body detail in that view.
+                    double weight = std::clamp(1. + forward.z() / .5, 0., 1.);
+                    weight = weight * weight * (3. - 2. * weight);
+                    if (weight == 0.)
+                    {
+                        traverse(node, visitor);
+                        return;
+                    }
+                    const auto scale = modelView.getScale();
+                    const double clearance = 20. * std::max({ scale.x(), scale.y(), scale.z() }) * weight;
+                    osg::ref_ptr<osg::ClipPlane> plane = new osg::ClipPlane(2, 0., 0., -1., -clearance);
+                    cull->addPositionedAttribute(nullptr, plane);
+                    osg::ref_ptr<osg::StateSet> state = new osg::StateSet;
+                    state->setMode(GL_CLIP_PLANE2, osg::StateAttribute::ON | osg::StateAttribute::OVERRIDE);
+                    cull->pushStateSet(state);
+                    traverse(node, visitor);
+                    cull->popStateSet();
+                    return;
+                }
             traverse(node, visitor);
         }
+    };
+
+    // Per-cull-visitor StateSets keep fading independent of animation/update
+    // traversal and of the previous frame's draw thread.
+    class HeldGripFadeCallback : public SceneUtil::StateSetUpdater
+    {
+    public:
+        HeldGripFadeCallback(NpcAnimation* actor, bool normalsRT) : mActor(actor), mNormalsRT(normalsRT) {}
+        void setDefaults(osg::StateSet* state) override
+        {
+            state->addUniform(new osg::Uniform("heldGripFade", 0.f),
+                osg::StateAttribute::ON | osg::StateAttribute::OVERRIDE);
+        }
+        void apply(osg::StateSet* state, osg::NodeVisitor* visitor) override
+        {
+            osg::ref_ptr<NpcAnimation> actor;
+            const float opacity = (visitor->getTraversalMask() & Mask_FirstPerson) && mActor.lock(actor)
+                ? actor->getHeldGripOpacity() : 1.f;
+            state->getUniform("heldGripFade")->set(1.f - opacity);
+            if (opacity < 1.f)
+            {
+                constexpr auto flags = osg::StateAttribute::ON | osg::StateAttribute::OVERRIDE;
+                state->setAttributeAndModes(mBlend, flags);
+                state->setAttributeAndModes(mDepth, flags);
+                if (mNormalsRT)
+                    state->setAttributeAndModes(mNormalsMask, flags);
+            }
+            else
+            {
+                state->removeAttribute(osg::StateAttribute::BLENDFUNC);
+                state->removeMode(GL_BLEND);
+                state->removeAttribute(osg::StateAttribute::DEPTH);
+                state->removeAttribute(mNormalsMask->getType(), mNormalsMask->getMember());
+            }
+        }
+    private:
+        osg::observer_ptr<NpcAnimation> mActor;
+        bool mNormalsRT;
+        osg::ref_ptr<osg::ColorMaski> mNormalsMask = new osg::ColorMaski(1, false, false, false, false);
+        osg::ref_ptr<osg::BlendFunc> mBlend = new osg::BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        osg::ref_ptr<osg::Depth> mDepth = new SceneUtil::AutoDepth(osg::Depth::LEQUAL, 0., 1., false);
     };
 
     /// Overrides Field of View to given value for rendering the subgraph.
@@ -1124,21 +1416,59 @@ namespace MWRender
     class OverrideFieldOfViewCallback : public osg::NodeCallback
     {
     public:
-        OverrideFieldOfViewCallback(float fov, RenderingManager* renderingManager)
+        OverrideFieldOfViewCallback(float fov, RenderingManager* renderingManager, bool heldObject = false,
+            NpcAnimation* actor = nullptr)
             : mFov(fov)
             , mRenderingManager(renderingManager)
+            , mActor(actor)
         {
+            if (heldObject)
+            {
+                mHeldState = new osg::StateSet;
+                mHeldState->setRenderBinDetails(
+                    RenderBin_FirstPerson, "DepthClear", osg::StateSet::OVERRIDE_RENDERBIN_DETAILS);
+            }
         }
 
         void operator()(osg::Node* node, osg::NodeVisitor* nv) override
         {
             osgUtil::CullVisitor* cv = static_cast<osgUtil::CullVisitor*>(nv);
-            float fov, aspect, zNear, zFar;
-            if (cv->getProjectionMatrix()->getPerspective(fov, aspect, zNear, zFar) && std::abs(fov - mFov) > 0.001)
+            if (mHeldState && !(cv->getTraversalMask() & Mask_FirstPerson))
+                return;
+            osg::ref_ptr<NpcAnimation> actor;
+            const bool hasActor = mActor.lock(actor);
+            if (!mHeldState && hasActor && actor->isFirstPersonIdleHandsHidden())
+                return;
+            const bool swimArms = hasActor && actor->isPlayingSwimArms();
+            if (const osg::Camera* cam = cv->getCurrentCamera(); cam && cam->getName() == "RefractionCamera")
             {
-                fov = mFov;
+                if (mHeldState || !swimArms)
+                    return;
+                traverse(node, nv);
+                return;
+            }
+            if (mHeldState)
+                cv->pushStateSet(mHeldState);
+            float fov, aspect, zNear, zFar;
+            const bool perspective = cv->getProjectionMatrix()->getPerspective(fov, aspect, zNear, zFar);
+            float targetFov = swimArms ? fov : mFov;
+            if (perspective && hasActor && !swimArms)
+            {
+                const std::string_view execution
+                    = actor->isPlayingGroundFinisher() ? "brutal_ground_finisher" : "brutal_backstab_out";
+                if (actor->isPlaying(execution))
+                {
+                    // Match the viewmodel projection to the actual contact, easing in and out of the player's FOV.
+                    const float time = actor->getCurrentTime(execution);
+                    const float end = actor->getTextKeyTime(std::string(execution) + ": stop");
+                    const float progress = std::clamp(std::min(time, end - time) / .22f, 0.f, 1.f);
+                    targetFov = std::lerp(mFov, fov, progress * progress * (3.f - 2.f * progress));
+                }
+            }
+            if (perspective && std::abs(fov - targetFov) > 0.001)
+            {
                 osg::ref_ptr<osg::RefMatrix> newProjectionMatrix = new osg::RefMatrix();
-                newProjectionMatrix->makePerspective(fov, aspect, zNear, zFar);
+                newProjectionMatrix->makePerspective(targetFov, aspect, zNear, zFar);
 
                 osg::Vec2f offset = mRenderingManager->getProjectionOffset();
 
@@ -1159,16 +1489,106 @@ namespace MWRender
             }
             else
                 traverse(node, nv);
+            if (mHeldState)
+                cv->popStateSet();
         }
 
     private:
         float mFov;
         RenderingManager* mRenderingManager;
+        osg::ref_ptr<osg::StateSet> mHeldState;
+        osg::observer_ptr<NpcAnimation> mActor;
     };
+
+    osg::ref_ptr<osg::Callback> NpcAnimation::makeHeldObjectCullCallback() const
+    {
+        osg::ref_ptr<osg::Callback> callback = new OverrideFieldOfViewCallback(
+            mFirstPersonFieldOfView, MWBase::Environment::get().getWorld()->getRenderingManager(),
+            !useFullBodyFirstPerson());
+        callback->addNestedCallback(new HeldGripFadeCallback(const_cast<NpcAnimation*>(this),
+            mResourceSystem->getSceneManager()->getSupportsNormalsRT()));
+        return callback;
+    }
+
+    bool NpcAnimation::isPlayingSwimArms() const
+    {
+        if (mBodyAwareness || mViewMode != VM_FirstPerson || useFullBodyFirstPerson()
+            || mNpcType == Type_Werewolf || mPtr != MWMechanics::getPlayer() || !MWMechanics::brutalDmFirstPerson())
+            return false;
+        const std::string_view lower = getActiveGroup(BoneGroup_LowerBody);
+        return lower == "idleswim" || lower.starts_with("swimwalk") || lower.starts_with("swimrun");
+    }
+
+    bool NpcAnimation::isFirstPersonIdleHandsHidden() const
+    {
+        if (mBodyAwareness || mShadowOnly || mViewMode != VM_FirstPerson || useFullBodyFirstPerson()
+            || mNpcType == Type_Werewolf || mPtr != MWMechanics::getPlayer() || !MWMechanics::brutalDmFirstPerson())
+            return false;
+
+        const auto& game = Settings::game();
+        if (game.mBrutalFirstPersonBody && game.mBrutalFirstPersonIdleHands)
+            return false;
+
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        if (stats.isDead() || stats.getKnockedDown() || stats.mBrutalClinchActive
+            || stats.mBrutalClinchBlendOut > 0.f || stats.mBrutalCarryingObject
+            || stats.mBrutalSlidePhase != 0 || stats.mBrutalSlideBlocked || stats.mBrutalSlideBlend > 0.f
+            || mGroundFinisherPitch.has_value() || isPlayingGroundFinisher())
+            return false;
+
+        if (stats.getDrawState() != MWMechanics::DrawState::Nothing)
+            return false;
+
+        if (mShowWeapons || isPlayingSwimArms())
+            return false;
+
+        const MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (world && world->isSwimming(mPtr) && !world->isFlying(mPtr))
+            return false;
+
+        if (mShowCarriedLeft && mPtr.getClass().hasInventoryStore(mPtr))
+        {
+            const auto& inv = mPtr.getClass().getInventoryStore(mPtr);
+            const auto left = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+            if (left != inv.end() && left->getType() == ESM::Light::sRecordId)
+                return false;
+        }
+
+        const auto isIdleUnarmedArmGroup = [](std::string_view group) {
+            if (group.empty())
+                return true;
+            if (group == "idle" || group == "idlesneak" || group == "jump"
+                || group == "turnleft" || group == "turnright")
+                return true;
+            for (std::string_view base : { "walk", "run", "sneak" })
+            {
+                if (!group.starts_with(base))
+                    continue;
+                const std::string_view dir = group.substr(base.size());
+                if (dir == "forward" || dir == "back" || dir == "left" || dir == "right"
+                    || dir == "forwardleft" || dir == "forwardright"
+                    || dir == "backleft" || dir == "backright")
+                    return true;
+            }
+            return false;
+        };
+
+        const std::string_view right = getActiveGroup(BoneGroup_RightArm);
+        const std::string_view left = getActiveGroup(BoneGroup_LeftArm);
+        const std::string_view torso = getActiveGroup(BoneGroup_Torso);
+
+        if (!isIdleUnarmedArmGroup(right) || !isIdleUnarmedArmGroup(left))
+            return false;
+        if (!isIdleUnarmedArmGroup(torso) && !torso.starts_with("brutal_kick"))
+            return false;
+
+        return true;
+    }
 
     void NpcAnimation::setRenderBin()
     {
-        if (mViewMode == VM_FirstPerson && !useFullBodyFirstPerson())
+        if (mViewMode == VM_FirstPerson && !useFullBodyFirstPerson() && !isPlaying("brutal_backstab_out")
+            && !isPlayingGroundFinisher() && !isPlayingSwimArms())
         {
             [[maybe_unused]] static const bool prototypeAdded = [&] {
                 osg::ref_ptr<osgUtil::RenderBin> depthClearBin(new osgUtil::RenderBin);
@@ -1403,8 +1823,13 @@ namespace MWRender
 
     void NpcAnimation::updateNpcBase()
     {
+        mHeldGripDisplayPose.clear();
+        mHeldGripSimulationTime = -1.;
+        clearNpcGuardPose();
+        clearNpcTwoHandGuardPose();
         clearRagdollGarmentCoverage();
         resetBodyAwareness();
+        resetPlayerShadow();
         clearAnimSources();
         for (size_t i = 0; i < ESM::PRT_Count; i++)
             removeIndividualPart((ESM::PartReferenceType)i);
@@ -1412,6 +1837,7 @@ namespace MWRender
         const MWWorld::ESMStore& store = *MWBase::Environment::get().getESMStore();
         const ESM::Race* race = store.get<ESM::Race>().find(mNpc->mRace);
         NpcType curType = getNpcType();
+        mNpcType = curType;
         bool isWerewolf = (curType == Type_Werewolf);
         bool isVampire = (curType == Type_Vampire);
         bool isFemale = !mNpc->isMale();
@@ -1479,6 +1905,7 @@ namespace MWRender
 
         bool is1stPerson = mViewMode == VM_FirstPerson && !useFullBodyFirstPerson();
         bool isBeast = (race->mData.mFlags & ESM::Race::Beast) != 0;
+        mBeastRace = isBeast && !isWerewolf;
 
         std::string_view base;
         if (!isWerewolf)
@@ -1495,10 +1922,14 @@ namespace MWRender
 
         // The Dark Messiah viewmodel rig and clips live under their own paths, so that
         // classic mode reaches the original first-person skeleton and animations.
-        const bool brutalPlayerArms = is1stPerson && !mBodyAwareness && mPtr == MWMechanics::getPlayer()
-            && MWMechanics::brutalDmFirstPerson();
+        const bool brutalPlayerArms = is1stPerson && !isWerewolf && !mBodyAwareness
+            && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson();
+        mViewmodelSet = brutalPlayerArms ? brutalViewmodelSet() : BrutalViewmodel_Default;
         constexpr VFS::Path::NormalizedView brutalSkeleton("meshes/brutal_fp/xbase_anim.1st.nif");
-        const bool brutalRig = brutalPlayerArms && mResourceSystem->getVFS()->exists(brutalSkeleton);
+        // Crossbows keep vanilla first-person animations; running them on the Dark Messiah
+        // viewmodel skeleton mixes DM lower-body pelvis motion with vanilla upper-body tracks.
+        const bool brutalRig = brutalPlayerArms && mViewmodelSet != BrutalViewmodel_Crossbow
+            && mResourceSystem->getVFS()->exists(brutalSkeleton);
         std::string smodel = brutalRig ? std::string(brutalSkeleton.value()) : defaultSkeleton;
         bool isCustomModel = false;
         if (!is1stPerson && !isWerewolf && !mNpc->mModel.empty())
@@ -1512,8 +1943,26 @@ namespace MWRender
         // bone in attachJiggleBoneControllers(); this also lets Verlet cloth chains attach for everyone.
         setObjectRoot(smodel, true, true, false, isFemale);
 
-        mViewmodelSet = is1stPerson && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson()
-            ? brutalViewmodelSet() : BrutalViewmodel_Default;
+        mStableCrossbowEyeLocal = osg::Vec3f(0.f, 0.f, 124.37f);
+        if (mViewmodelSet == BrutalViewmodel_Crossbow && mObjectRoot)
+        {
+            const osg::Node* cam = getNode("Camera");
+            if (!cam)
+                cam = getNode("Head");
+            if (cam)
+            {
+                osg::Matrixf local;
+                const osg::Node* cur = cam;
+                while (cur && cur != mObjectRoot.get())
+                {
+                    if (const auto* mt = dynamic_cast<const osg::MatrixTransform*>(cur))
+                        local = local * mt->getMatrix();
+                    cur = cur->getNumParents() > 0 ? cur->getParent(0) : nullptr;
+                }
+                if (cur == mObjectRoot.get())
+                    mStableCrossbowEyeLocal = local.getTrans();
+            }
+        }
         updateParts();
 
         if (!base.empty())
@@ -1534,34 +1983,101 @@ namespace MWRender
             loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp.nif"), smodel);
             if (mViewmodelSet == BrutalViewmodel_Shield)
                 loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_shield.nif"), smodel);
-            else if (mViewmodelSet == BrutalViewmodel_Staff)
+            else if (hasPolearmViewmodel())
+            {
                 loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_staff.nif"), smodel);
+                if (mViewmodelSet == BrutalViewmodel_Spear)
+                    loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_spear.nif"), smodel);
+            }
             else if (mViewmodelSet == BrutalViewmodel_Dagger)
                 loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_dagger.nif"), smodel);
+            else if (mViewmodelSet == BrutalViewmodel_Paired)
+                loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_paired.nif"), smodel);
+            else if (mViewmodelSet == BrutalViewmodel_PairedBlunt)
+                loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_paired_blunt.nif"), smodel);
+            else if (mViewmodelSet == BrutalViewmodel_Bow)
+            {
+                loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_bow.nif"), smodel);
+                loadArrowMount();
+            }
+            loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_fp_thrown.nif"), smodel);
+        }
+        else if (brutalPlayerArms && mViewmodelSet == BrutalViewmodel_Crossbow)
+        {
+            // Keep vanilla first-person crossbow arms untouched while exposing DM kick and slide
+            // groups/timings so Lua/C++ gameplay and mirrored visible-body animations work normally.
+            for (const char* kf : { "animations/brutal_firstperson/brutal_slide.kf",
+                     "animations/brutal_firstperson/brutal_kick1h.kf",
+                     "animations/brutal_firstperson/brutal_kick1h_low.kf" })
+                addSingleAnimSource(kf, smodel, true);
         }
 
+        if (mViewMode == VM_FirstPerson)
+            mObjectRoot->addCullCallback(new HeldGripFadeCallback(this, mResourceSystem->getSceneManager()->getSupportsNormalsRT()));
         if (is1stPerson)
         {
             mObjectRoot->setNodeMask(Mask_FirstPerson);
             mObjectRoot->addCullCallback(new OverrideFieldOfViewCallback(
-                mFirstPersonFieldOfView, MWBase::Environment::get().getWorld()->getRenderingManager()));
+                mFirstPersonFieldOfView, MWBase::Environment::get().getWorld()->getRenderingManager(), false, this));
         }
 
         // Separate player and NPC paths keep their last-priority overrides isolated.
         // The helper maps this virtual model path to animations/brutal_firstperson/*.kf.
-        if ((useFullBodyFirstPerson() || mBodyAwareness) && MWMechanics::brutalDmFirstPerson())
+        if (!isWerewolf && (useFullBodyFirstPerson() || mBodyAwareness) && MWMechanics::brutalDmFirstPerson())
+        {
             loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_firstperson.nif"), smodel);
+            if (mBodyAwareness && mBeastRace)
+                loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_beast_body.nif"), smodel);
+        }
         else if (!isWerewolf && mPtr != MWMechanics::getPlayer() && Settings::game().mUseAdditionalAnimSources
             && !Settings::game().mBrutalClassicNpcAnimations)
+        {
             loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_npc.nif"), smodel);
+            // Dark Messiah's wounded guard: used only while the NPC is wounded.
+            loadAdditionalAnimations(VFS::Path::NormalizedView("meshes/brutal_npc_wounded.nif"), smodel);
+        }
+        else if (!isWerewolf && mPtr == MWMechanics::getPlayer() && mViewMode == VM_Normal
+            && Settings::game().mUseAdditionalAnimSources && !Settings::game().mBrutalClassicNpcAnimations)
+        {
+            // Load Dark Messiah stand-up clips for the player's full-body living ragdoll recovery.
+            addSingleAnimSource("animations/brutal_npc/brutal_standup_front.kf", smodel, true);
+            addSingleAnimSource("animations/brutal_npc/brutal_standup_back.kf", smodel, true);
+        }
 
         mWeaponAnimationTime->updateStartTime();
         updateBodyAwareness();
+        updatePlayerShadow();
+    }
+
+    bool NpcAnimation::skipAdditionalAnimation(const VFS::Path::Normalized& kf) const
+    {
+        // Dark Messiah's human legs do not fit digitigrade beast anatomy. Beast NPCs
+        // and a beast player's visible body keep their native gait and anatomy.
+        // The player additionally has digitigrade crouch and sprint variants.
+        // A wounded beast likewise keeps its stance and walk and fights with the wounded attacks.
+        if (!mBeastRace)
+            return false;
+        const std::string_view path = kf.value();
+        const bool dmBody = path.starts_with("animations/brutal_npc/") || path.starts_with("animations/brutal_npc_wounded/")
+            || path.starts_with("animations/brutal_firstperson/");
+        if (!dmBody)
+            return false;
+        const std::string_view stem = path.substr(path.find_last_of('/') + 1);
+        for (std::string_view prefix : { "idle", "walk", "run", "sneak", "brutal_sprint", "brutal_idle", "brutal_turn" })
+            if (stem.starts_with(prefix))
+                return true;
+        return false;
     }
 
     void NpcAnimation::resetBodyAwareness()
     {
+        resetBodyEyeFollow();
         mBodyAwarenessHiddenForClinch = false;
+        mSwimBodyLegsActive = false;
+        mSwimBodyLegTime = 0.f;
+        mSwimBodyEnterBlend = 0.f;
+        mSwimBodyTrailBlend = 0.f;
+        mSwimBodyHasPrevOrigin = false;
         mBodyAwarenessAnimation = nullptr;
         if (mBodyAwarenessRoot)
             mInsert->removeChild(mBodyAwarenessRoot);
@@ -1574,7 +2090,8 @@ namespace MWRender
     void NpcAnimation::updateBodyAwareness()
     {
         const bool enabled = !mBodyAwareness && mViewMode == VM_FirstPerson && !useFullBodyFirstPerson()
-            && Settings::game().mBrutalEnabled && Settings::game().mBrutalFirstPersonBody && mPtr == MWMechanics::getPlayer();
+            && mNpcType != Type_Werewolf && Settings::game().mBrutalEnabled
+            && Settings::game().mBrutalFirstPersonBody && mPtr == MWMechanics::getPlayer();
         if (!enabled)
         {
             resetBodyAwareness();
@@ -1585,25 +2102,95 @@ namespace MWRender
 
         mBodyAwarenessRoot = new osg::MatrixTransform;
         mBodyAwarenessRoot->setName("First Person Body Awareness");
-        mBodyAwarenessRoot->setNodeMask(Mask_Player);
-        mBodyAwarenessRoot->addCullCallback(new BodyAwarenessClinchCullCallback(this));
-        mInsert->addChild(mBodyAwarenessRoot);
+        // This torso-only model belongs to the primary first-person camera.
+        mBodyAwarenessRoot->setNodeMask(Mask_FirstPerson);
+        mBodyAwarenessRoot->addCullCallback(new FirstPersonBodyCullCallback(this, true));
+        // Traversed before the arm rig, so the eye can read this frame's torso pose.
+        mInsert->insertChild(0, mBodyAwarenessRoot);
         mBodyAwarenessAnimation = new NpcAnimation(mPtr, mBodyAwarenessRoot, mResourceSystem,
-            true, VM_Normal, mFirstPersonFieldOfView, true);
+            true, VM_Normal, mFirstPersonFieldOfView, FirstPersonBody::Visible);
         mBodyAwarenessAnimation->enableHeadAnimation(false);
         mBodyAwarenessAnimation->setActive(2);
+        if (MWMechanics::brutalDmFirstPerson() && mBodyAwarenessAnimation->hasAnimation("idle"))
+        {
+            // Sample a standing pose before mirroring the player's state. A body
+            // created while already crouching cannot wait for a standing idle
+            // to establish where its eye belongs.
+            mBodyAwarenessRoot->setMatrix(bodyAwarenessMount(mBeastRace));
+            auto& body = *mBodyAwarenessAnimation;
+            body.play("idle", Animation::AnimPriority(0), BlendMask_All, false, 0.f, "start", "stop", 0.f, 0);
+            body.runAnimation(0.f);
+            osgUtil::UpdateVisitor update;
+            update.setFrameStamp(new osg::FrameStamp);
+            update.setNodeMaskOverride(~0u);
+            mBodyAwarenessRoot->accept(update);
+            if (body.getActiveGroup(BoneGroup_Torso) == "idle")
+                if (const auto reference = bodyNeckLocal())
+                {
+                    mBodyEyeReference = *reference;
+                    mBodyEyeReferenceValid = true;
+                }
+            body.stopAllAnimations();
+        }
+    }
+
+    void NpcAnimation::resetPlayerShadow()
+    {
+        mPlayerShadowAnimation = nullptr;
+        if (mPlayerShadowRoot)
+            mInsert->removeChild(mPlayerShadowRoot);
+        mPlayerShadowRoot = nullptr;
+    }
+
+    void NpcAnimation::updatePlayerShadow()
+    {
+        const auto& shadows = Settings::shadows();
+        if (mBodyAwareness || mViewMode != VM_FirstPerson || mPtr != MWMechanics::getPlayer()
+            || !shadows.mEnableShadows || !shadows.mPlayerShadows)
+            return;
+
+        mPlayerShadowRoot = new osg::MatrixTransform;
+        mPlayerShadowRoot->setName("First Person Player Shadow");
+        mPlayerShadowRoot->setNodeMask(Mask_PlayerShadow);
+        mInsert->addChild(mPlayerShadowRoot);
+        mPlayerShadowAnimation = new NpcAnimation(mPtr, mPlayerShadowRoot, mResourceSystem, true, VM_Normal,
+            mFirstPersonFieldOfView, FirstPersonBody::Shadow);
+        mPlayerShadowAnimation->enableHeadAnimation(false);
+        mPlayerShadowAnimation->setActive(2);
+        if (const auto grip = getLeftWeaponGrip(); grip && (carriesLeftWeapon() || mViewmodelSet == BrutalViewmodel_Bow))
+        {
+            mPlayerShadowAnimation->attachLeftWeaponMount(*grip);
+            mPlayerShadowAnimation->mViewmodelSet = mViewmodelSet;
+        }
+        mPlayerShadowAnimation->showWeapons(mShowWeapons);
+        mPlayerShadowAnimation->showCarriedLeft(mShowCarriedLeft);
+        if (useFullBodyFirstPerson())
+            mObjectRoot->addCullCallback(new FirstPersonBodyCullCallback(this, false));
     }
 
     void NpcAnimation::alignBodyAwareness(float duration)
     {
-        const osg::Matrixd mount = osg::Matrixd::translate(
-            0., -Settings::game().mFirstPersonBodyForward.get(), 0.);
+        const osg::Matrixd mount = bodyAwarenessMount(mBeastRace && MWMechanics::brutalDmFirstPerson());
         mBodyAwarenessRoot->setMatrix(mount);
         const auto paths = mInsert->getParentalNodePaths();
         if (paths.empty())
             return;
         const osg::Matrixd parentWorld = osg::computeLocalToWorld(paths.front());
         const osg::Vec3d origin = parentWorld.getTrans();
+        float swimSpeed = 0.f;
+        if (mSwimBodyHasPrevOrigin && duration > 1e-4f)
+        {
+            const osg::Vec3d delta = origin - mSwimBodyPrevOrigin;
+            if (delta.length() < 100.0)
+            {
+                const double horizSpeed = std::hypot(delta.x(), delta.y()) / duration;
+                const double vertSpeed = std::abs(delta.z()) / duration;
+                swimSpeed = static_cast<float>(std::hypot(horizSpeed, std::max(0.0, vertSpeed - 15.0)));
+            }
+        }
+        mSwimBodyPrevOrigin = origin;
+        mSwimBodyHasPrevOrigin = true;
+
         const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
         // Headroom can retain the camera's low blend after the authored slide has
         // ended. Never carry its ground tilt into an unrelated crouch/idle pose.
@@ -1618,8 +2205,44 @@ namespace MWRender
             mBodyGroundNormal = mBodyGroundUp = osg::Vec3f(0.f, 0.f, 1.f);
             mBodyGroundOffset = mBodyGroundLift = 0.f;
             mBodyGroundAnchor = osg::Vec3f(origin);
+
+            // Smoothly step the visible body slightly back on water entry so looking
+            // down around the eye-centered swim pivot clears the chest and reveals the
+            // dangling legs; as swim speed rises, smoothly trail the legs behind the
+            // player and glide them back vertically underneath on stop.
+            const float enterTarget = mSwimBodyLegsActive ? 1.f : 0.f;
+            const float enterAlpha = duration > 0.f ? 1.f - std::exp(-duration / 0.22f) : 1.f;
+            mSwimBodyEnterBlend += (enterTarget - mSwimBodyEnterBlend) * enterAlpha;
+            if (mSwimBodyEnterBlend < 1e-4f)
+                mSwimBodyEnterBlend = 0.f;
+
+            const float targetTrail = mSwimBodyLegsActive
+                ? std::clamp((swimSpeed - 18.f) / 90.f, 0.f, 1.f)
+                : 0.f;
+            const float tau = !mSwimBodyLegsActive ? 0.18f
+                : (targetTrail > mSwimBodyTrailBlend ? 0.24f : 0.34f);
+            const float alpha = duration > 0.f ? 1.f - std::exp(-duration / tau) : 1.f;
+            mSwimBodyTrailBlend += (targetTrail - mSwimBodyTrailBlend) * alpha;
+            if (mSwimBodyTrailBlend < 1e-4f)
+                mSwimBodyTrailBlend = 0.f;
+
+            if (mSwimBodyEnterBlend > 0.f || mSwimBodyTrailBlend > 0.f)
+            {
+                const float e = mSwimBodyEnterBlend * mSwimBodyEnterBlend * (3.f - 2.f * mSwimBodyEnterBlend);
+                const float w = mSwimBodyTrailBlend * mSwimBodyTrailBlend * (3.f - 2.f * mSwimBodyTrailBlend);
+                const double idleRetreat = mBeastRace ? 2.0 : 4.0;
+                const osg::Vec3d pivot(0., -4., 104.);
+                const double pitchBack = -osg::DegreesToRadians(76.0) * w;
+                const osg::Vec3d shift(0., -idleRetreat * e - 14.0 * w, -6.0 * w);
+                const osg::Matrixd swimMatrix = osg::Matrixd::translate(-pivot)
+                    * osg::Matrixd::rotate(pitchBack, osg::X_AXIS)
+                    * osg::Matrixd::translate(pivot + shift);
+                mBodyAwarenessRoot->setMatrix(swimMatrix * mount);
+            }
             return;
         }
+        mSwimBodyEnterBlend = 0.f;
+        mSwimBodyTrailBlend = 0.f;
 
         const float response = 1.f - std::exp(-std::max(duration, 0.f) / .055f);
         std::optional<osg::Vec3d> footSupport, middleSupport;
@@ -1800,24 +2423,543 @@ namespace MWRender
             && MWBase::Environment::get().getWorld()->isFirstPerson();
     }
 
+    std::string NpcAnimation::bodyAwarenessGroup(
+        const NpcAnimation& body, const std::string& group, bool sneaking, bool sprinting) const
+    {
+        // A first-person replacement may provide an extended weapon stance (for
+        // example ReAnimation's 1s dagger gait) without a third-person equivalent.
+        // Resolve its native body fallback independently of the arm rig, otherwise
+        // the mirror removes the old state and leaves the last leg pose frozen.
+        if (!body.hasAnimation(group))
+        {
+            for (std::string_view base : { "idleswim", "idlesneak", "idle", "jump", "turnleft", "turnright",
+                     "walkforward", "walkback", "walkleft", "walkright", "runforward", "runback", "runleft",
+                     "runright", "sneakforward", "sneakback", "sneakleft", "sneakright", "swimwalkforward",
+                     "swimwalkback", "swimwalkleft", "swimwalkright", "swimrunforward", "swimrunback",
+                     "swimrunleft", "swimrunright", "swimturnleft", "swimturnright", "brutal_sprint" })
+            {
+                if (!group.starts_with(base))
+                    continue;
+                const std::string_view suffix = std::string_view(group).substr(base.size());
+                std::string_view nativeSuffix;
+                if (suffix == "1s" || suffix == "1b" || suffix == "1t" || suffix == "bow" || suffix == "crossbow")
+                    nativeSuffix = "1h";
+                else if (suffix == "2b")
+                    nativeSuffix = "2c";
+                else
+                    break;
+                const std::string native = std::string(base) + std::string(nativeSuffix);
+                if (body.hasAnimation(native))
+                    return bodyAwarenessGroup(body, native, sneaking, sprinting);
+                if (body.hasAnimation(base))
+                    return bodyAwarenessGroup(body, std::string(base), sneaking, sprinting);
+                break;
+            }
+        }
+        constexpr std::string_view sprintPrefix = "brutal_sprint";
+        constexpr std::string_view runPrefix = "runforward";
+        const bool sprintGroup = group.starts_with(sprintPrefix);
+        if (body.mBeastRace && (sprintGroup || (sprinting && group.starts_with(runPrefix))))
+        {
+            const std::string suffix = group.substr(sprintGroup ? sprintPrefix.size() : runPrefix.size());
+            const std::string sprint = "brutal_sprint" + suffix;
+            if (body.hasAnimation(sprint))
+                return sprint;
+            if (!suffix.empty() && body.hasAnimation("brutal_sprint1h"))
+                return "brutal_sprint1h";
+            const std::string run = "runforward" + suffix;
+            return body.hasAnimation(run) ? run : "runforward";
+        }
+        // The paired arms reuse the matching sword clock. The visible body has
+        // no arms or weapon, so it can use the same imported lower-body motion.
+        if (hasPairedViewmodel())
+        {
+            if (group == "weapontwohand" || group == "blunttwohand")
+                return "weapononehand";
+            if (group.ends_with("2b") || group.ends_with("2c"))
+            {
+                const std::string mapped = group.substr(0, group.size() - 2) + "1h";
+                if (body.hasAnimation(mapped))
+                    return mapped;
+            }
+        }
+        // The arms keep their own stance (stock spell, fist, bow or probe arms have no
+        // imported crouch), but the visible legs and torso must crouch whenever the
+        // player sneaks. The body has no arms, head or items, so the imported crouch
+        // and sneak walk fit every stance; armed stances use the armed variant.
+        if (!sneaking || group.starts_with("idleswim"))
+            return group;
+        if (group.starts_with("idlesneak"))
+            return body.hasAnimation(group) || !body.hasAnimation("idlesneak") ? group : "idlesneak";
+        std::string base;
+        std::string_view suffix;
+        if (group.starts_with("idle"))
+        {
+            base = "idlesneak";
+            suffix = std::string_view(group).substr(4);
+        }
+        else
+        {
+            for (std::string_view direction : { "sneakforward", "sneakback", "sneakleft", "sneakright" })
+                if (group.starts_with(direction))
+                {
+                    base = direction;
+                    suffix = std::string_view(group).substr(direction.size());
+                    break;
+                }
+        }
+        if (base.empty())
+            return group;
+        const bool armed = !suffix.empty() && suffix != "hh" && suffix != "spell";
+        if (armed && body.hasAnimation(base + "1h"))
+            return base + "1h";
+        if (body.hasAnimation(base))
+            return base;
+        return group;
+    }
+
+    void NpcAnimation::resetBodyEyeFollow()
+    {
+        mBodyEyeReference = mBodyEyeHeld = mBodyEyeOutput = mBodyEyeBlendFrom = osg::Vec3f();
+        mBodyEyeStandingTime = 0.f;
+        mBodyEyeBlendTime = -1.f;
+        mBodyEyeReferenceValid = false;
+        mBodyEyeStandingSettled = false;
+        mBodyEyePassive = true;
+        mBodyEyeLive = false;
+    }
+
+    std::optional<osg::Vec3f> NpcAnimation::bodyNeckLocal() const
+    {
+        if (!mBodyAwarenessAnimation)
+            return std::nullopt;
+        const auto neck = mBodyAwarenessAnimation->getBoneWorldMatrix("Bip01 Neck");
+        const auto paths = mInsert->getParentalNodePaths();
+        if (!neck || paths.empty())
+            return std::nullopt;
+        return osg::Vec3f(neck->getTrans() * osg::Matrixf::inverse(osg::computeLocalToWorld(paths.front())));
+    }
+
+    osg::Vec3f NpcAnimation::liveBodyEyeOffset() const
+    {
+        // Called by the arm rig's neck controller during the update traversal. The body
+        // rig is traversed first, so its neck is already in this frame's pose: the eye
+        // and arms move with the torso in the same frame.
+        if (!hasBodyEyeFollow())
+            return osg::Vec3f();
+        const float weight = std::clamp(mBodyEyeWeight, 0.f, 1.f);
+        if (mBodyEyeLive)
+            if (const auto local = bodyNeckLocal())
+                return (*local - mBodyEyeReference) * weight;
+        return mBodyEyeOutput * weight;
+    }
+
+    bool NpcAnimation::hasBodyEyeFollow() const
+    {
+        return mBodyAwarenessAnimation && mBodyEyeReferenceValid && mViewMode == VM_FirstPerson
+            && !useFullBodyFirstPerson() && MWMechanics::brutalDmFirstPerson();
+    }
+
+    std::optional<osg::Vec3f> NpcAnimation::getBodyNeckPositionForAudit() const
+    {
+        if (!mBodyAwarenessAnimation)
+            return std::nullopt;
+        const auto neck = mBodyAwarenessAnimation->getBoneWorldMatrix("Bip01 Neck");
+        if (!neck)
+            return std::nullopt;
+        return osg::Vec3f(neck->getTrans());
+    }
+
+    void NpcAnimation::updateBodyEyeFollow(float duration)
+    {
+        // Dark Messiah's eye is its body's eye attachment. The imported arm rig keeps a
+        // fixed eye, so without this the view stays standing over a crouched torso and
+        // floats over the visible body while it walks, runs or sprints.
+        const auto neckLocal = bodyNeckLocal();
+        if (!neckLocal)
+            return;
+        const osg::Vec3f local = *neckLocal;
+
+        // Only stance and locomotion move the eye with the torso. Actions already carry
+        // their authored eye motion in the arm rig's camera carrier, so the body's action
+        // pose is held rather than added a second time. Crossbows use the vanilla arm rig
+        // without a camera carrier, so let kicks follow the visible body's authored lean.
+        const bool crossbowBodyKick = useStableCrossbowCamera();
+        const auto isBodyEquipOrUnequip = [this](std::string_view group) {
+            if (group.empty())
+                return false;
+            const float t = mBodyAwarenessAnimation->getCurrentTime(group);
+            if (t < 0.f)
+                return false;
+            const float eqStart = mBodyAwarenessAnimation->getTextKeyTime(group, "equip start");
+            const float eqStop = mBodyAwarenessAnimation->getTextKeyTime(group, "equip stop");
+            if (eqStart >= 0.f && eqStop >= eqStart && t >= eqStart && t <= eqStop)
+                return true;
+            const float unStart = mBodyAwarenessAnimation->getTextKeyTime(group, "unequip start");
+            const float unStop = mBodyAwarenessAnimation->getTextKeyTime(group, "unequip stop");
+            return unStart >= 0.f && unStop >= unStart && t >= unStart && t <= unStop;
+        };
+        const auto passive = [crossbowBodyKick, &isBodyEquipOrUnequip](std::string_view group) {
+            if (group.empty())
+                return true;
+            for (std::string_view prefix : { "idle", "brutal_idle", "walk", "run", "sneak", "brutal_sprint", "jump",
+                     "turn", "brutal_turn", "swim" })
+                if (group.starts_with(prefix))
+                    return true;
+            if (isBodyEquipOrUnequip(group))
+                return true;
+            if (crossbowBodyKick && group.starts_with("brutal_kick"))
+                return true;
+            return false;
+        };
+        const std::string_view lower = mBodyAwarenessAnimation->getActiveGroup(BoneGroup_LowerBody);
+        const std::string_view torso = mBodyAwarenessAnimation->getActiveGroup(BoneGroup_Torso);
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        const bool sliding = stats.mBrutalSlidePhase != 0 || stats.mBrutalSlideBlocked || stats.mBrutalSlideBlend > 0.f;
+        const MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (world->isSwimming(mPtr) && !world->isFlying(mPtr))
+        {
+            // Swimming has no matching upright DM body eye. Neither an armed run
+            // fallback nor a native horizontal swim pose may pull the eye down.
+            // Preserve the standing reference for the eventual return to land,
+            // and ease any running/crouch eye offset smoothly to zero on entry.
+            if (mBodyEyeLive || mBodyEyePassive || mBodyEyeHeld.length2() > 1e-6f)
+            {
+                mBodyEyeBlendFrom = mBodyEyeOutput;
+                mBodyEyeHeld = osg::Vec3f();
+                mBodyEyeBlendTime = mBodyEyeOutput.length2() > 1e-6f ? 0.f : -1.f;
+                mBodyEyePassive = mBodyEyeLive = false;
+            }
+            mBodyEyeStandingTime = 0.f;
+            mBodyEyeStandingSettled = false;
+            if (mBodyEyeBlendTime >= 0.f)
+            {
+                mBodyEyeBlendTime += duration;
+                float w = std::clamp(mBodyEyeBlendTime / .2f, 0.f, 1.f);
+                w = w * w * (3.f - 2.f * w);
+                mBodyEyeOutput = mBodyEyeBlendFrom * (1.f - w);
+                if (mBodyEyeBlendTime >= .2f)
+                {
+                    mBodyEyeBlendTime = -1.f;
+                    mBodyEyeOutput = osg::Vec3f();
+                }
+            }
+            else
+                mBodyEyeOutput = osg::Vec3f();
+            return;
+        }
+        const bool isPassive = passive(lower) && passive(torso) && !sliding && !stats.isDead();
+
+        // The reference is the settled standing pose of whatever the player holds, so
+        // standing still keeps exactly the authored eye. A stance change must settle
+        // for longer than any crouch blend before it may become the new reference.
+        bool lowerIsStandingIdle = (lower.starts_with("idle") || lower.starts_with("brutal_idle"))
+            && !lower.starts_with("idlesneak") && !lower.starts_with("idleswim");
+        if (!lowerIsStandingIdle && isBodyEquipOrUnequip(lower))
+        {
+            lowerIsStandingIdle = true;
+            for (const auto& [group, state] : mBodyAwarenessAnimation->mStates)
+                if (state.blendMaskContains(BoneGroup_LowerBody) && group != lower
+                    && (!(group.starts_with("idle") || group.starts_with("brutal_idle"))
+                        || group.starts_with("idlesneak") || group.starts_with("idleswim")))
+                {
+                    lowerIsStandingIdle = false;
+                    break;
+                }
+        }
+        const bool standing = isPassive && lowerIsStandingIdle && !mDmBody.turningInPlace
+            && std::abs(mDmBody.legsYawOffset) < 0.05f
+            && !stats.getStance(MWMechanics::CreatureStats::Stance_Sneak)
+            && MWBase::Environment::get().getWorld()->isOnGround(mPtr);
+        mBodyEyeStandingTime = standing ? mBodyEyeStandingTime + duration : 0.f;
+        if (!standing)
+            mBodyEyeStandingSettled = false;
+        if (mBodyEyeStandingTime > .6f)
+        {
+            if (!mBodyEyeReferenceValid || mBodyEyeStandingSettled)
+            {
+                mBodyEyeReference = local;
+                mBodyEyeStandingSettled = true;
+            }
+            else
+            {
+                mBodyEyeReference += (local - mBodyEyeReference) * (1.f - std::exp(-duration / .3f));
+                if ((local - mBodyEyeReference).length2() < 0.05f * 0.05f)
+                    mBodyEyeStandingSettled = true;
+            }
+            mBodyEyeReferenceValid = true;
+        }
+        if (!mBodyEyeReferenceValid)
+            return;
+
+        if (isPassive)
+            mBodyEyeHeld = local - mBodyEyeReference;
+        if (isPassive != mBodyEyePassive)
+        {
+            // Entering or leaving an action: ease between the held and live torso.
+            mBodyEyeBlendFrom = mBodyEyeOutput;
+            mBodyEyeBlendTime = 0.f;
+            mBodyEyePassive = isPassive;
+        }
+        osg::Vec3f target = mBodyEyeHeld;
+        if (mBodyEyeBlendTime >= 0.f)
+        {
+            mBodyEyeBlendTime += duration;
+            float w = std::clamp(mBodyEyeBlendTime / .2f, 0.f, 1.f);
+            w = w * w * (3.f - 2.f * w);
+            target = mBodyEyeBlendFrom + (target - mBodyEyeBlendFrom) * w;
+            if (mBodyEyeBlendTime >= .2f)
+                mBodyEyeBlendTime = -1.f;
+        }
+        mBodyEyeOutput = target;
+        mBodyEyeLive = isPassive && mBodyEyeBlendTime < 0.f && !(standing && mBodyEyeStandingSettled);
+    }
+
     void NpcAnimation::syncBodyAwareness(float duration)
     {
         updateBodyAwarenessClinchVisibility();
-        if (!mBodyAwarenessAnimation)
-            return;
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        const MWBase::World* world = MWBase::Environment::get().getWorld();
+        const bool levitating = mViewMode == VM_FirstPerson && !stats.isDead() && !stats.getKnockedDown()
+            && !stats.mBrutalClinchActive
+            && stats.getMagicEffects().getOrDefault(ESM::MagicEffect::Levitate).getMagnitude() > 0.f
+            && world->isFlying(mPtr);
+        if (levitating != mLevitationLegsActive)
+        {
+            mLevitationLegsActive = levitating;
+            mLevitationLegTime = 0.f;
+        }
+        mLevitationLegTime += std::max(0.f, duration);
+        if (levitating)
+            mLevitationSwayTime += std::max(0.f, duration);
+        const bool swimming = MWMechanics::brutalDmFirstPerson() && mViewMode == VM_FirstPerson
+            && !stats.isDead() && !stats.getKnockedDown() && !stats.mBrutalClinchActive
+            && world->isSwimming(mPtr) && !world->isFlying(mPtr);
+        if (swimming != mSwimBodyLegsActive)
+        {
+            mSwimBodyLegsActive = swimming;
+            if (swimming)
+                mSwimBodyLegTime = 0.f;
+        }
+        if (mBodyAwarenessAnimation)
+        {
+            alignBodyAwareness(duration);
+            if (mSwimBodyLegsActive)
+                mSwimBodyLegTime += std::max(0.f, duration) * (1.f + 0.35f * mSwimBodyTrailBlend);
+            syncFirstPersonBodyPose(*mBodyAwarenessAnimation, duration);
+            updateBodyEyeFollow(duration);
+        }
+        if (mPlayerShadowAnimation)
+        {
+            if (mBodyAwarenessRoot)
+            {
+                auto mount = (mSwimBodyEnterBlend > 0.f || mSwimBodyTrailBlend > 0.f)
+                    ? bodyAwarenessMount(false)
+                    : mBodyAwarenessRoot->getMatrix();
+                if (mSwimBodyEnterBlend <= 0.f && mSwimBodyTrailBlend <= 0.f
+                    && mBeastRace && MWMechanics::brutalDmFirstPerson())
+                    mount.preMultTranslate(osg::Vec3d(0., sBeastBodyRetreat, 0.));
+                mPlayerShadowRoot->setMatrix(mount);
+            }
+            mPlayerShadowAnimation->setPitchFactor(mPitchFactor);
+            syncFirstPersonBodyPose(*mPlayerShadowAnimation, duration);
+        }
+    }
 
-        alignBodyAwareness(duration);
-        NpcAnimation& body = *mBodyAwarenessAnimation;
+    namespace
+    {
+        float wrapAnglePi(float angle)
+        {
+            angle = std::fmod(angle + osg::PIf, 2.f * osg::PIf);
+            if (angle < 0.f)
+                angle += 2.f * osg::PIf;
+            return angle - osg::PIf;
+        }
+
+        std::string resolveDmLocomotionGroup(const NpcAnimation& body, int gait, int sector, bool armed)
+        {
+            static constexpr std::array<std::string_view, 8> dirs = {
+                "forward", "forwardleft", "left", "backleft", "back", "backright", "right", "forwardright"
+            };
+            const int s = sector & 7;
+            const auto tryClip = [&](const std::string& base) -> std::string {
+                if (armed && body.hasAnimation(base + "1h"))
+                    return base + "1h";
+                if (body.hasAnimation(base))
+                    return base;
+                return {};
+            };
+            if (gait == 2) // Sprint (N, NW, NE; other sectors fall back to Run)
+            {
+                std::string sprintBase;
+                if (s == 0)
+                    sprintBase = "brutal_sprint";
+                else if (s == 1)
+                    sprintBase = "brutal_sprintforwardleft";
+                else if (s == 7)
+                    sprintBase = "brutal_sprintforwardright";
+                if (!sprintBase.empty())
+                {
+                    if (auto found = tryClip(sprintBase); !found.empty())
+                        return found;
+                }
+                gait = 1;
+            }
+            const std::string_view prefix = gait == 0 ? "walk" : (gait == 3 ? "sneak" : "run");
+            if (auto found = tryClip(std::string(prefix) + std::string(dirs[s])); !found.empty())
+                return found;
+            // Graceful fallback for older asset packs without diagonal clips.
+            const std::string_view fallbackDir = (s == 1 || s == 7) ? "forward"
+                : (s == 3 || s == 5)                                ? "back"
+                                                                    : dirs[s];
+            return tryClip(std::string(prefix) + std::string(fallbackDir));
+        }
+
+        bool isBaseLocomotionOrIdleGroup(std::string_view group)
+        {
+            if (group.starts_with("idleswim") || group.starts_with("swim"))
+                return false;
+            for (std::string_view prefix : { "idle", "brutal_idle", "walk", "run", "sneak", "brutal_sprint", "turn",
+                     "brutal_turn" })
+                if (group.starts_with(prefix))
+                    return true;
+            return false;
+        }
+    }
+
+    void NpcAnimation::syncFirstPersonBodyPose(NpcAnimation& body, float duration)
+    {
         if (body.mAlpha != mAlpha)
             body.setAlpha(mAlpha);
-        body.mLegsYawRadians = mLegsYawRadians;
-        body.mUpperBodyYawRadians = mUpperBodyYawRadians;
+        if (mDmBody.active)
+        {
+            // Keep legs at world feetYaw while progressive 3-spine twist (1/6, 2/6, 3/6)
+            // traces the camera; disable Animation::mSpineController by matching upper yaw.
+            body.mLegsYawRadians = mDmBody.legsYawOffset;
+            body.mUpperBodyYawRadians = mDmBody.legsYawOffset;
+        }
+        else
+        {
+            body.mLegsYawRadians = mLegsYawRadians;
+            body.mUpperBodyYawRadians = mUpperBodyYawRadians;
+        }
         body.mBodyPitchRadians = mBodyPitchRadians;
 
         bool reset = false;
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        const bool kicking = isPlaying("brutal_kick") || isPlaying("brutal_kick1h") || isPlaying("brutal_kick1h_low");
+        const bool sneaking = !kicking && MWMechanics::brutalDmFirstPerson()
+            && stats.getStance(MWMechanics::CreatureStats::Stance_Sneak)
+            && !world->isSwimming(mPtr) && !world->isFlying(mPtr);
+        const bool sprinting = MWMechanics::brutalDmFirstPerson()
+            && stats.mBrutalGait == MWPhysics::PlayerKinetics::Gait_Sprint;
+        std::string levitationGroup;
+        if (mLevitationLegsActive)
+        {
+            const bool armed = stats.getDrawState() == MWMechanics::DrawState::Weapon;
+            levitationGroup = armed && body.hasAnimation("jump1h") ? "jump1h" : "jump";
+            if (!body.hasAnimation(levitationGroup))
+                levitationGroup.clear();
+        }
+        std::string swimBodyGroup;
+        bool beastSwimPose = false;
+        if (!body.mShadowOnly && mSwimBodyLegsActive)
+        {
+            if (!body.mBeastRace && body.hasAnimation("idleswim"))
+                swimBodyGroup = "idleswim";
+            else if (body.mBeastRace)
+            {
+                const bool armed = stats.getDrawState() == MWMechanics::DrawState::Weapon;
+                swimBodyGroup = armed && body.hasAnimation("jump1h") ? "jump1h" : "jump";
+                if (body.hasAnimation(swimBodyGroup))
+                    beastSwimPose = true;
+                else
+                    swimBodyGroup.clear();
+            }
+        }
+        std::string dmGroup;
+        const bool dmLowerOverride = !levitationGroup.empty() || !swimBodyGroup.empty() || kicking
+            || !mDmInput.mGrounded || stats.mBrutalSlidePhase != 0 || stats.mBrutalSlideBlocked
+            || stats.mBrutalSlideBlend > 0.f || stats.mBrutalClinchActive || stats.mBrutalClinchBlendOut > 0.f
+            || stats.isDead() || stats.getKnockedDown()
+            || isPlaying("brutal_backstab_in") || isPlaying("brutal_backstab_idle")
+            || isPlaying("brutal_backstab_out") || isPlaying("brutal_backstab_cancel")
+            || isPlayingGroundFinisher();
+        if (mDmBody.active && !body.mBeastRace && body.mNpcType != Type_Werewolf && !dmLowerOverride)
+        {
+            const bool armed = stats.getDrawState() == MWMechanics::DrawState::Weapon;
+            if (mDmBody.moving)
+                dmGroup = resolveDmLocomotionGroup(body, mDmBody.lastGait, mDmBody.lastSector, armed);
+            else if (mDmBody.turningInPlace)
+            {
+                const std::string turnClip = mDmBody.turnRight ? "brutal_turnright" : "brutal_turnleft";
+                if (body.hasAnimation(turnClip))
+                    dmGroup = turnClip;
+            }
+            if (dmGroup.empty())
+            {
+                if (sneaking)
+                    dmGroup = (armed && body.hasAnimation("idlesneak1h")) ? "idlesneak1h"
+                                                                         : (body.hasAnimation("idlesneak") ? "idlesneak" : "");
+                else
+                {
+                    const char* idleClip = "brutal_idle_leftfoot";
+                    switch (mDmBody.idleFoot)
+                    {
+                        case DmIdleFoot::RightFoot:
+                            idleClip = "brutal_idle_rightfoot";
+                            break;
+                        case DmIdleFoot::Middle:
+                            idleClip = "brutal_idle_middle";
+                            break;
+                        case DmIdleFoot::MiddleToLeft:
+                            idleClip = "brutal_idle_middle_to_leftfoot";
+                            break;
+                        case DmIdleFoot::LeftFoot:
+                        default:
+                            idleClip = "brutal_idle_leftfoot";
+                            break;
+                    }
+                    if (body.hasAnimation(idleClip))
+                        dmGroup = idleClip;
+                    else if (body.hasAnimation("brutal_idle_leftfoot"))
+                        dmGroup = "brutal_idle_leftfoot";
+                }
+            }
+            if (!body.mShadowOnly)
+                mDmBody.chosenGroup = dmGroup;
+        }
+        else if (!body.mShadowOnly)
+            mDmBody.chosenGroup.clear();
+
+        std::vector<std::pair<std::string, const AnimState*>> sources;
+        std::set<std::string, std::less<>> wanted;
+        if (!levitationGroup.empty())
+            wanted.insert(levitationGroup);
+        if (!swimBodyGroup.empty())
+            wanted.insert(swimBodyGroup);
+        if (!dmGroup.empty())
+            wanted.insert(dmGroup);
+        for (const auto& [group, source] : mStates)
+        {
+            if (!dmGroup.empty() && isBaseLocomotionOrIdleGroup(group))
+                continue; // Driven directly by Dark Messiah locomotion/turn/foot-stance state machine.
+            if (!body.mShadowOnly && (group == "crossbow" || group == "bowandarrow" || group == "throwweapon"))
+                continue; // Keep visible legs/crouch/locomotion stance instead of overlaying vanilla 3rd-person ranged poses.
+            if (mViewmodelSet == BrutalViewmodel_Spear && group == "weapononehand"
+                && source.mStartKey.starts_with("faststrafe"))
+                continue; // Keep the lateral step instead of overlaying forward thrust footwork.
+            const bool spearStep = mViewmodelSet == BrutalViewmodel_Spear && group == "weapononehand"
+                && (source.mStartKey.starts_with("fast") || source.mStartKey.starts_with("thrust "))
+                && body.hasAnimation("brutal_spear_step");
+            std::string target = spearStep ? "brutal_spear_step" : bodyAwarenessGroup(body, group, sneaking, sprinting);
+            if (wanted.insert(target).second)
+                sources.emplace_back(std::move(target), &source);
+        }
         std::vector<std::string> obsolete;
         for (const auto& [group, state] : body.mStates)
-            if (!mStates.contains(group))
+            if (!wanted.contains(group))
                 obsolete.push_back(group);
         for (const std::string& group : obsolete)
         {
@@ -1830,8 +2972,9 @@ namespace MWRender
         body.mDeferActiveGroupReset = true;
         try
         {
-            for (const auto& [group, source] : mStates)
+            for (const auto& [group, sourceState] : sources)
             {
+                const AnimState& source = *sourceState;
                 if (!body.hasAnimation(group))
                     continue;
                 auto found = body.mStates.find(group);
@@ -1896,6 +3039,139 @@ namespace MWRender
                 target.mPlaying = false;
                 target.mAutoDisable = false;
             }
+            if (!dmGroup.empty() && body.hasAnimation(dmGroup))
+            {
+                AnimPriority priority(mDmBody.moving || mDmBody.turningInPlace
+                    ? static_cast<int>(MWMechanics::Priority_Movement)
+                    : static_cast<int>(MWMechanics::Priority_Default));
+                if (!mDmBody.moving && !mDmBody.turningInPlace && sneaking)
+                    priority[BoneGroup_LowerBody] = MWMechanics::Priority_SneakIdleLowerBody;
+                auto found = body.mStates.find(dmGroup);
+                if (found == body.mStates.end() || found->second.mStartKey != "start"
+                    || found->second.mStopKey != "stop")
+                {
+                    for (auto it = body.mStates.begin(); it != body.mStates.end();)
+                        if (it->first == dmGroup || it->second.mPriority == priority)
+                            it = body.mStates.erase(it);
+                        else
+                            ++it;
+                    body.play(dmGroup, priority, BlendMask_All, false, 0.f, "start", "stop", 0.f, 0, false);
+                    found = body.mStates.find(dmGroup);
+                }
+                if (found != body.mStates.end())
+                {
+                    auto& pose = found->second;
+                    if (!(pose.mPriority == priority) || pose.mBlendMask != BlendMask_All)
+                    {
+                        pose.mPriority = priority;
+                        pose.mBlendMask = BlendMask_All;
+                        reset = true;
+                    }
+                    const auto [loopStart, loopStop] = body.getLoopRange(pose);
+                    const float loopLen = loopStop > loopStart ? (loopStop - loopStart) : (pose.mStopTime - pose.mStartTime);
+                    const float baseStart = loopStop > loopStart ? loopStart : pose.mStartTime;
+                    if (mDmBody.moving)
+                        pose.setTime(baseStart + std::clamp(mDmBody.cycle, 0.f, 0.9999f) * std::max(loopLen, 0.f));
+                    else if (mDmBody.turningInPlace && (dmGroup == "brutal_turnleft" || dmGroup == "brutal_turnright"))
+                        pose.setTime(pose.mStartTime
+                            + std::clamp(mDmBody.turnAnimCycle, 0.f, 1.f) * std::max(pose.mStopTime - pose.mStartTime, 0.f));
+                    else if (!sneaking && mDmBody.idleFoot == DmIdleFoot::MiddleToLeft
+                        && dmGroup == "brutal_idle_middle_to_leftfoot")
+                        pose.setTime(std::clamp(pose.mStartTime + mDmBody.middleToLeftTime, pose.mStartTime, pose.mStopTime));
+                    else
+                        pose.setTime(loopLen > 0.f ? baseStart + std::fmod(std::max(0.f, mDmBody.idleLoopTime), loopLen)
+                                                   : pose.mStartTime);
+                    pose.mSpeedMult = 0.f;
+                    pose.mLoopCount = 0;
+                    pose.mPlaying = false;
+                    pose.mAutoDisable = false;
+                }
+            }
+            if (!levitationGroup.empty())
+            {
+                AnimPriority priority(-1);
+                int lowerPriority = 0;
+                for (const auto& [group, state] : body.mStates)
+                    if (group != levitationGroup && state.blendMaskContains(BoneGroup_LowerBody))
+                        lowerPriority = std::max(lowerPriority, state.mPriority[BoneGroup_LowerBody]);
+                priority[BoneGroup_LowerBody] = lowerPriority < std::numeric_limits<int>::max()
+                    ? lowerPriority + 1 : lowerPriority;
+                auto found = body.mStates.find(levitationGroup);
+                if (found == body.mStates.end() || found->second.mStartKey != "start"
+                    || found->second.mStopKey != "stop")
+                {
+                    // A reused jump may still own only the landing segment.
+                    // Replace it locally without notifying the real controller.
+                    if (found != body.mStates.end())
+                        body.mStates.erase(found);
+                    body.play(levitationGroup, priority, BlendMask_LowerBody, false, 0.f, "start", "stop", 0.f, 0, false);
+                    found = body.mStates.find(levitationGroup);
+                }
+                if (found != body.mStates.end())
+                {
+                    auto& pose = found->second;
+                    if (!(pose.mPriority == priority) || pose.mBlendMask != BlendMask_LowerBody)
+                    {
+                        pose.mPriority = priority;
+                        pose.mBlendMask = BlendMask_LowerBody;
+                        reset = true;
+                    }
+                    const float loopStart = body.getLoopRange(pose).first;
+                    // Play the authored takeoff once and hold its airborne pose.
+                    // After expiry the real controller owns falling and landing.
+                    pose.setTime(std::min(pose.mStartTime + mLevitationLegTime, loopStart));
+                    pose.mSpeedMult = 0.f;
+                    pose.mLoopCount = 0;
+                    pose.mPlaying = false;
+                    pose.mAutoDisable = false;
+                }
+            }
+            if (!swimBodyGroup.empty())
+            {
+                int maxPriority = 0;
+                for (const auto& [group, state] : body.mStates)
+                    if (group != swimBodyGroup)
+                        for (size_t i = 0; i < sNumBlendMasks; ++i)
+                            maxPriority = std::max(maxPriority, state.mPriority[static_cast<BoneGroup>(i)]);
+                const int swimPriority = maxPriority < std::numeric_limits<int>::max()
+                    ? maxPriority + 1 : maxPriority;
+                const AnimPriority priority(swimPriority);
+                auto found = body.mStates.find(swimBodyGroup);
+                if (found == body.mStates.end() || found->second.mStartKey != "start"
+                    || found->second.mStopKey != "stop")
+                {
+                    if (found != body.mStates.end())
+                        body.mStates.erase(found);
+                    body.play(swimBodyGroup, priority, BlendMask_All, false, 0.f, "start", "stop", 0.f, 0, false);
+                    found = body.mStates.find(swimBodyGroup);
+                }
+                if (found != body.mStates.end())
+                {
+                    auto& pose = found->second;
+                    if (!(pose.mPriority == priority) || pose.mBlendMask != BlendMask_All)
+                    {
+                        pose.mPriority = priority;
+                        pose.mBlendMask = BlendMask_All;
+                        reset = true;
+                    }
+                    const auto [loopStart, loopStop] = body.getLoopRange(pose);
+                    if (beastSwimPose)
+                    {
+                        // Adapt the upright levitation takeoff pose for digitigrade beast
+                        // swimming; the thigh RotateControllers add the water-treading kick.
+                        pose.setTime(std::min(pose.mStartTime + mSwimBodyLegTime, loopStart));
+                    }
+                    else
+                    {
+                        const float loopLen = loopStop - loopStart;
+                        pose.setTime(loopLen > 0.f ? loopStart + std::fmod(mSwimBodyLegTime, loopLen) : pose.mStartTime);
+                    }
+                    pose.mSpeedMult = 0.f;
+                    pose.mLoopCount = 0;
+                    pose.mPlaying = false;
+                    pose.mAutoDisable = false;
+                }
+            }
         }
         catch (...)
         {
@@ -1906,6 +3182,52 @@ namespace MWRender
         if (reset || body.mDeferredActiveGroupReset)
             body.resetActiveGroups();
         body.runAnimation(0.f); // Updates pose controllers only; no text-key listener or root motion consumer.
+        {
+            static constexpr std::array<float, 3> spineWeights = { 1.f / 6.f, 2.f / 6.f, 3.f / 6.f };
+            const bool twistActive = mDmBody.active && std::abs(mDmBody.bodyYaw) > 0.001f;
+            float weightSum = 0.f;
+            if (twistActive)
+                for (size_t i = 0; i < body.mBodyTwistControllers.size(); ++i)
+                    if (body.mBodyTwistControllers[i])
+                        weightSum += spineWeights[i];
+            for (size_t i = 0; i < body.mBodyTwistControllers.size(); ++i)
+                if (auto& controller = body.mBodyTwistControllers[i])
+                {
+                    const bool enabled = twistActive && weightSum > 0.f;
+                    controller->setEnabled(enabled);
+                    if (enabled)
+                        controller->setRotate(
+                            osg::Quat(-mDmBody.bodyYaw * (spineWeights[i] / weightSum), osg::Vec3f(0.f, 0.f, 1.f)));
+                }
+        }
+        float swayWeight = mLevitationLegsActive ? std::min(mLevitationLegTime / .4f, 1.f)
+            : std::max(0.f, 1.f - mLevitationLegTime / .25f);
+        swayWeight = swayWeight * swayWeight * (3.f - 2.f * swayWeight);
+        const bool beastSwimSway = !body.mShadowOnly && body.mBeastRace && mSwimBodyEnterBlend > 0.f;
+        const float swimWeight = beastSwimSway
+            ? mSwimBodyEnterBlend * mSwimBodyEnterBlend * (3.f - 2.f * mSwimBodyEnterBlend)
+            : 0.f;
+        for (size_t i = 0; i < body.mLevitationLegControllers.size(); ++i)
+            if (auto& controller = body.mLevitationLegControllers[i])
+            {
+                float angle = 0.f;
+                if (mLevitationLegsActive || mLevitationSwayTime != 0.)
+                {
+                    const double period = i == 0 ? 3.2 : 3.7;
+                    const double phase = i == 0 ? 0. : 1.3;
+                    angle += osg::DegreesToRadians(2.5f) * swayWeight
+                        * std::sin(mLevitationSwayTime * 2. * osg::PI / period + phase);
+                }
+                if (swimWeight > 0.f)
+                {
+                    const double period = i == 0 ? 1.9 : 2.3;
+                    const double phase = i == 0 ? 0. : 2.4;
+                    angle += osg::DegreesToRadians(6.5f) * swimWeight
+                        * std::sin(mSwimBodyLegTime * 2. * osg::PI / period + phase);
+                }
+                controller->setEnabled(angle != 0.f);
+                controller->setRotate(osg::Quat(angle, osg::Vec3f(1.f, 0.f, 0.f)));
+            }
     }
 
     void NpcAnimation::setFirstPersonGeometryVisibleForAudit(bool visible)
@@ -1914,7 +3236,9 @@ namespace MWRender
             ? Mask_FirstPerson : ~0u;
         mObjectRoot->setNodeMask(visible ? mask : 0u);
         if (mBodyAwarenessRoot)
-            mBodyAwarenessRoot->setNodeMask(visible ? Mask_Player : 0u);
+            mBodyAwarenessRoot->setNodeMask(visible ? Mask_FirstPerson : 0u);
+        if (mPlayerShadowRoot)
+            mPlayerShadowRoot->setNodeMask(visible ? Mask_PlayerShadow : 0u);
     }
 
     std::string NpcAnimation::getSheathedShieldMesh(const MWWorld::ConstPtr& shield) const
@@ -1991,8 +3315,24 @@ namespace MWRender
             ? weapon->get<ESM::Weapon>()->mBase->mData.mType : ESM::Weapon::None;
         // OpenMW keeps a shield equipped while a two-handed weapon hides it. Its
         // inventory slot must not override the weapon's animation set.
+        if (type == ESM::Weapon::SpearTwoWide
+            && mResourceSystem->getVFS()->exists(VFS::Path::NormalizedView("animations/brutal_fp_spear/weapononehand.kf")))
+            return BrutalViewmodel_Spear;
         if (MWMechanics::brutalStaffWeapon(type))
             return BrutalViewmodel_Staff;
+        if (MWMechanics::brutalPairedWeapon(type))
+        {
+            const bool sword = type == ESM::Weapon::LongBladeTwoHand;
+            const VFS::Path::NormalizedView clips(sword ? "animations/brutal_fp_paired/weapontwohand.kf"
+                                                        : "animations/brutal_fp_paired_blunt/blunttwohand.kf");
+            if (mResourceSystem->getVFS()->exists(clips))
+                return sword ? BrutalViewmodel_Paired : BrutalViewmodel_PairedBlunt;
+        }
+        if (type == ESM::Weapon::MarksmanBow
+            && mResourceSystem->getVFS()->exists(VFS::Path::NormalizedView("animations/brutal_fp_bow/bowandarrow.kf")))
+            return BrutalViewmodel_Bow;
+        if (type == ESM::Weapon::MarksmanCrossbow)
+            return BrutalViewmodel_Crossbow;
         if (MWMechanics::getWeaponType(type)->mFlags & ESM::WeaponType::TwoHanded)
             return BrutalViewmodel_Default;
         if (carriesShield())
@@ -2009,7 +3349,7 @@ namespace MWRender
 
     bool NpcAnimation::useBrutalStaffSet() const
     {
-        return mViewMode == VM_FirstPerson && !mBodyAwareness && mViewmodelSet == BrutalViewmodel_Staff
+        return mViewMode == VM_FirstPerson && !mBodyAwareness && hasPolearmViewmodel()
             && getNode(sBrutalLeftWeaponBone) != nullptr;
     }
 
@@ -2054,8 +3394,9 @@ namespace MWRender
             return;
         }
 
-        if (mViewMode == VM_FirstPerson && !useFullBodyFirstPerson() && mPtr == MWMechanics::getPlayer()
-            && MWMechanics::brutalDmFirstPerson() && brutalViewmodelSet() != mViewmodelSet)
+        if (mViewMode == VM_FirstPerson && mNpcType != Type_Werewolf && !useFullBodyFirstPerson()
+            && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson()
+            && brutalViewmodelSet() != mViewmodelSet)
         {
             rebuild(); // Reloads the first-person sources with the matching equipment set.
             // The old skeleton's Camera node is gone: let the camera resolve the new one.
@@ -2149,7 +3490,7 @@ namespace MWRender
                 const ESM::Light* light = part.get<ESM::Light>()->mBase;
                 addOrReplaceIndividualPart(ESM::PRT_Shield, MWWorld::InventoryStore::Slot_CarriedLeft, 1,
                     Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(light->mModel)), false, nullptr, true);
-                if (mObjectParts[ESM::PRT_Shield])
+                if (!mShadowOnly && mObjectParts[ESM::PRT_Shield])
                     addExtraLight(mObjectParts[ESM::PRT_Shield]->getNode()->asGroup(), SceneUtil::LightCommon(*light));
             }
         }
@@ -2249,10 +3590,13 @@ namespace MWRender
             mPtr.getCellRef().getRefNum());
         if (mBodyAwarenessAnimation)
             mBodyAwarenessAnimation->updateParts();
-        prewarmDecapitationMaterial();
+        if (mPlayerShadowAnimation)
+            mPlayerShadowAnimation->updateParts();
         prewarmBloodDecals();
         rebuildBloodDecals();
-        if (!mDecapitation && !mBisection && !mLimbSevering)
+        const auto& game = Settings::game();
+        if (game.mBrutalEnabled && game.mBrutalRagdoll && game.mBrutalDismemberment
+            && !mDecapitation && !mBisection && !mLimbSevering && prewarmDecapitationMaterial())
         {
             // Compile the actual split exterior/cap layouts and material paths during
             // scene/equipment setup; preparation performs no visible scene mutation.
@@ -2262,24 +3606,88 @@ namespace MWRender
         }
         if (mDecapitation && !rebuildSeveredHead())
         {
-            // Keep the previous closed fragment rather than expose a rebuilt intact head.
-            for (auto type : {ESM::PRT_Head, ESM::PRT_Hair, ESM::PRT_Neck})
-                if (mObjectParts[type])
+            // Keep the previous closed fragment rather than expose a rebuilt intact head
+            // or a newly uncovered body-part mesh stretching to the detached head.
+            const auto& nodes = getNodeMap();
+            const auto neck = getBoneWorldMatrix("Bip01 Neck"), actualHead = getBoneWorldMatrix("Bip01 Head");
+            const osg::Matrixf head = neck ? mDecapitation->headInNeck * *neck : osg::Matrixf();
+            const osg::Matrixf correction = actualHead && neck ? osg::Matrixf::inverse(*actualHead) * head : osg::Matrixf();
+            const osg::Matrixf neckInv = neck ? osg::Matrixf::inverse(*neck) : osg::Matrixf();
+            for (int part = 0; part < ESM::PRT_Count; ++part)
+            {
+                if (!mObjectParts[part])
+                    continue;
+                auto node = mObjectParts[part]->getNode();
+                if (part == ESM::PRT_Head || part == ESM::PRT_Hair || part == ESM::PRT_Neck || mDecapitationReplacedParts[part])
                 {
-                    auto node=mObjectParts[type]->getNode();
-                    const bool recorded=std::any_of(mDecapitation->originals.begin(),mDecapitation->originals.end(),
-                        [&](const auto& entry){return entry.first==node;});
-                    if(!recorded)mDecapitation->originals.emplace_back(node,node->getNodeMask());
+                    const bool recorded = std::any_of(mDecapitation->originals.begin(), mDecapitation->originals.end(),
+                        [&](const auto& entry) { return entry.first == node; });
+                    if (!recorded) mDecapitation->originals.emplace_back(node, node->getNodeMask());
                     node->setNodeMask(0);
                 }
+                else if (neck && actualHead)
+                {
+                    DecapitationGeometry::RetainedRigVisitor rigs;
+                    rigs.setNodeMaskOverride(~0u);
+                    rigs.snapshot(node);
+                    for (const auto& [rig, path] : rigs.rigs)
+                    {
+                        SceneUtil::RigGeometry::BonePoseOverrides overrides;
+                        for (const auto& name : rig->getInfluencingBoneNames())
+                        {
+                            auto bone = nodes.find(name);
+                            if (bone == nodes.end()) continue;
+                            auto paths = bone->second->getParentalNodePaths();
+                            if (paths.empty()) continue;
+                            const bool followsHead = std::any_of(paths.front().begin(), paths.front().end(),
+                                [](const osg::Node* n) { return Misc::StringUtils::ciEqual(n->getName(), "Bip01 Head"); });
+                            if (!followsHead || rig->getVerticesInfluencedBy(name).empty()) continue;
+                            if (auto world = getBoneWorldMatrix(name))
+                                overrides.emplace(name, SceneUtil::RigGeometry::BonePoseOverride{ "Bip01 Neck", (*world * correction) * neckInv, nullptr });
+                        }
+                        if (!overrides.empty())
+                        {
+                            rig->setBonePoseOverrides( overrides );
+                            mDecapitation->retainedRigs.push_back({ rig, std::move(overrides) });
+                        }
+                    }
+                }
+            }
             Log(Debug::Warning) << "Decapitation equipment rebuild rejected unsupported geometry";
         }
         if (mBisection && !rebuildSeveredTorso())
         {
             // Keep the last complete pair if a newly equipped custom mesh cannot
             // produce a closed cut. Never expose an intact bridge between halves.
-            for (auto part : { ESM::PRT_Cuirass, ESM::PRT_Groin, ESM::PRT_Skirt })
-                if (mObjectParts[part])
+            const auto& nodes = getNodeMap();
+            for (int part = 0; part < ESM::PRT_Count; ++part)
+            {
+                if (!mObjectParts[part] || part == ESM::PRT_Weapon || part == ESM::PRT_Shield)
+                    continue;
+                bool hide = part == ESM::PRT_Cuirass || part == ESM::PRT_Groin || part == ESM::PRT_Skirt;
+                if (!hide)
+                {
+                    DecapitationGeometry::RetainedRigVisitor rigs;
+                    rigs.setNodeMaskOverride(~0u);
+                    rigs.snapshot(mObjectParts[part]->getNode());
+                    for (const auto& [rig, path] : rigs.rigs)
+                    {
+                        unsigned branches = 0;
+                        for (const auto& name : rig->getInfluencingBoneNames())
+                            if (!rig->getVerticesInfluencedBy(name).empty())
+                            {
+                                auto found = nodes.find(name);
+                                if (found == nodes.end()) continue;
+                                const auto paths = found->second->getParentalNodePaths();
+                                if (paths.empty()) continue;
+                                const bool upper = std::any_of(paths.front().begin(), paths.front().end(),
+                                    [](const osg::Node* n) { return Misc::StringUtils::ciEqual(n->getName(), "Bip01 Spine1"); });
+                                branches |= upper ? 2u : 1u;
+                            }
+                        if (branches == 3u) hide = true;
+                    }
+                }
+                if (hide)
                 {
                     auto node = mObjectParts[part]->getNode();
                     const bool recorded = std::any_of(mBisection->originals.begin(), mBisection->originals.end(),
@@ -2287,12 +3695,33 @@ namespace MWRender
                     if (!recorded) mBisection->originals.emplace_back(node, node->getNodeMask());
                     node->setNodeMask(0);
                 }
+            }
             Log(Debug::Warning) << "Bisection equipment rebuild rejected unsupported geometry";
         }
         if (mLimbSevering && !rebuildSeveredLimbs(mLimbSevering->mask))
         {
+            const auto& nodes = getNodeMap();
+            const auto touchesSeveredChild = [&](osg::Node* root) {
+                DecapitationGeometry::RetainedRigVisitor rigs;
+                rigs.setNodeMaskOverride(~0u);
+                rigs.snapshot(root);
+                for (const auto& [rig, path] : rigs.rigs)
+                    for (const auto& name : rig->getInfluencingBoneNames())
+                        if (!rig->getVerticesInfluencedBy(name).empty())
+                            if (auto found = nodes.find(name); found != nodes.end())
+                            {
+                                const auto paths = found->second->getParentalNodePaths();
+                                if (paths.empty()) continue;
+                                for (const auto& cut : mLimbSevering->cuts)
+                                    if (std::any_of(paths.front().begin(), paths.front().end(),
+                                            [&](const osg::Node* n) { return Misc::StringUtils::ciEqual(n->getName(), cut.child); }))
+                                        return true;
+                            }
+                return false;
+            };
             for (int part = 0; part < ESM::PRT_Count; ++part)
-                if (mLimbReplacedParts[part] && mObjectParts[part])
+                if (mObjectParts[part] && part != ESM::PRT_Weapon && part != ESM::PRT_Shield
+                    && (mLimbReplacedParts[part] || touchesSeveredChild(mObjectParts[part]->getNode())))
                 {
                     auto node = mObjectParts[part]->getNode();
                     const bool recorded = std::any_of(mLimbSevering->originals.begin(), mLimbSevering->originals.end(),
@@ -2304,14 +3733,1726 @@ namespace MWRender
         }
     }
 
+    static osg::Matrixf computeFirstPersonBowMountAdjust(osg::Node& bowRoot)
+    {
+        // Model-independent bow grip fitter (mirrors the runtime shield-strap and melee-hilt
+        // fitters below): slice the actual bow mesh across its handle region (excluding morphed
+        // string vertices) to locate the true grip center and resting brace height, seat the
+        // grip squarely inside the closed left fist (+0.5, +3.6, -0.10), and cant the bow plane
+        // outward around that seated grip pivot just enough for the resting and drawing bowstring
+        // to clear Morrowind's longer left wrist and forearm.
+        struct BowMeshCollector final : osg::NodeVisitor
+        {
+            struct Tri
+            {
+                osg::Vec3f a, b, c;
+            };
+            std::vector<Tri> tris;
+            osg::Matrixf matrix;
+            float restStringXSum = 0.f;
+            std::size_t restStringCount = 0;
+
+            BowMeshCollector()
+                : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
+            {
+                setNodeMaskOverride(~0u);
+            }
+            void apply(osg::Transform& node) override
+            {
+                const osg::Matrixf prev = matrix;
+                osg::Matrixd local;
+                node.computeLocalToWorldMatrix(local, this);
+                matrix = osg::Matrixf(local) * matrix;
+                traverse(node);
+                matrix = prev;
+            }
+            void collectGeometry(const osg::Geometry& geom, const osg::Vec3Array* verts,
+                const std::vector<bool>* isStringVert)
+            {
+                if (!verts || verts->empty())
+                    return;
+                osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> faces;
+                const_cast<osg::Geometry&>(geom).accept(faces);
+                tris.reserve(tris.size() + faces.triangles.size());
+                for (const auto& f : faces.triangles)
+                {
+                    if (f[0] >= verts->size() || f[1] >= verts->size() || f[2] >= verts->size())
+                        continue;
+                    if (isStringVert && ((*isStringVert)[f[0]] || (*isStringVert)[f[1]] || (*isStringVert)[f[2]]))
+                        continue;
+                    tris.push_back({ (*verts)[f[0]] * matrix, (*verts)[f[1]] * matrix, (*verts)[f[2]] * matrix });
+                }
+            }
+            void apply(osg::Drawable& drawable) override
+            {
+                if (auto* morph = dynamic_cast<SceneUtil::MorphGeometry*>(&drawable))
+                {
+                    osg::ref_ptr<osg::Geometry> src = morph->getSourceGeometry();
+                    if (!src)
+                        return;
+                    const osg::Vec3Array* baseVerts = morph->getMorphTargetList().size() >= 1
+                        ? morph->getMorphTarget(0).getOffsets()
+                        : dynamic_cast<const osg::Vec3Array*>(src->getVertexArray());
+                    if (!baseVerts || baseVerts->empty())
+                        return;
+                    std::vector<bool> isStringVert(baseVerts->size(), false);
+                    if (morph->getMorphTargetList().size() >= 2)
+                    {
+                        if (const osg::Vec3Array* offsets = morph->getMorphTarget(1).getOffsets();
+                            offsets && offsets->size() == baseVerts->size())
+                        {
+                            float maxDelta = 0.f;
+                            for (const osg::Vec3f& d : *offsets)
+                                maxDelta = std::max(maxDelta, d.length());
+                            if (maxDelta >= 15.f)
+                            {
+                                const float thr = maxDelta * 0.50f;
+                                for (std::size_t i = 0; i < offsets->size(); ++i)
+                                {
+                                    if ((*offsets)[i].length() > thr)
+                                    {
+                                        isStringVert[i] = true;
+                                        restStringXSum += ((*baseVerts)[i] * matrix).x();
+                                        ++restStringCount;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    collectGeometry(*src, baseVerts, &isStringVert);
+                }
+                else if (auto* geom = drawable.asGeometry())
+                {
+                    const auto* verts = dynamic_cast<const osg::Vec3Array*>(geom->getVertexArray());
+                    collectGeometry(*geom, verts, nullptr);
+                }
+            }
+        };
+
+        BowMeshCollector collector;
+        bowRoot.accept(collector);
+
+        float gripCx = 0.f;
+        float gripCz = 0.f;
+        if (collector.tris.size() >= 4)
+        {
+            struct Slice
+            {
+                float backCx = 0.f;
+                float cz = 0.f;
+                float spanX = 0.f;
+            };
+            std::vector<Slice> slices;
+            float minSpanX = std::numeric_limits<float>::max();
+            for (float y0 = 0.f; y0 <= 5.51f; y0 += 0.5f)
+            {
+                float minX = std::numeric_limits<float>::max();
+                float maxX = std::numeric_limits<float>::lowest();
+                float minZ = std::numeric_limits<float>::max();
+                float maxZ = std::numeric_limits<float>::lowest();
+                unsigned hits = 0;
+                const auto testEdge = [&](const osg::Vec3f& p0, const osg::Vec3f& p1) {
+                    if ((p0.y() <= y0 && p1.y() >= y0) || (p1.y() <= y0 && p0.y() >= y0))
+                    {
+                        const float dy = p1.y() - p0.y();
+                        const float u = std::abs(dy) > 1e-6f ? std::clamp((y0 - p0.y()) / dy, 0.f, 1.f) : 0.5f;
+                        const float x = p0.x() + u * (p1.x() - p0.x());
+                        const float z = p0.z() + u * (p1.z() - p0.z());
+                        minX = std::min(minX, x);
+                        maxX = std::max(maxX, x);
+                        minZ = std::min(minZ, z);
+                        maxZ = std::max(maxZ, z);
+                        ++hits;
+                    }
+                };
+                for (const auto& tri : collector.tris)
+                {
+                    if (std::max({ tri.a.y(), tri.b.y(), tri.c.y() }) < y0
+                        || std::min({ tri.a.y(), tri.b.y(), tri.c.y() }) > y0)
+                        continue;
+                    testEdge(tri.a, tri.b);
+                    testEdge(tri.b, tri.c);
+                    testEdge(tri.c, tri.a);
+                }
+                if (hits >= 3 && maxX > minX)
+                {
+                    const float spanX = maxX - minX;
+                    const float backCx = minX + std::min(0.5f * spanX, 1.4f);
+                    slices.push_back({ backCx, 0.5f * (minZ + maxZ), spanX });
+                    minSpanX = std::min(minSpanX, spanX);
+                }
+            }
+            if (!slices.empty())
+            {
+                // Average the narrowest handle slices so ornate forward spikes or arrow-rest
+                // protrusions (such as on the Daedric Long Bow) do not pull the grip off-center.
+                float sumX = 0.f, sumZ = 0.f;
+                unsigned count = 0;
+                const float spanLimit = minSpanX + 0.75f;
+                for (const Slice& s : slices)
+                {
+                    if (s.spanX <= spanLimit)
+                    {
+                        sumX += s.backCx;
+                        sumZ += s.cz;
+                        ++count;
+                    }
+                }
+                if (count > 0)
+                {
+                    gripCx = std::clamp(sumX / static_cast<float>(count), -3.5f, 3.5f);
+                    gripCz = std::clamp(sumZ / static_cast<float>(count), -3.5f, 3.5f);
+                }
+            }
+        }
+
+        const float restStringX
+            = collector.restStringCount > 0 ? collector.restStringXSum / static_cast<float>(collector.restStringCount) : -8.5f;
+        const float brace = std::max(gripCx - restStringX, 4.f);
+        // Cant around the seated grip pivot just enough to keep the resting/drawing bowstring
+        // outside the left wrist and forearm without detaching the grip from the closed fist.
+        const float roll = std::asin(std::clamp(3.3f / brace, 0.26f, 0.40f));
+
+        return osg::Matrixf::translate(-gripCx, -3.6f, -gripCz)
+            * osg::Matrixf::rotate(roll, osg::Y_AXIS)
+            * osg::Matrixf::translate(0.5f, 3.6f, -0.10f);
+    }
+
     PartHolderPtr NpcAnimation::insertBoundedPart(VFS::Path::NormalizedView model, std::string_view bonename,
         std::string_view bonefilter, bool enchantedGlow, osg::Vec4f* glowColor, bool isLight)
     {
-        osg::ref_ptr<osg::Node> attached = attach(model, bonename, bonefilter, isLight);
+        // Dark Messiah's bow mount ("Brutal Left Weapon") already orients the bow in its true
+        // forward (+X) / string (-X) frame; SceneUtil's "Left" X-mirror would flip the bow
+        // backwards so it bends away from the player and pulls the string forward out of view.
+        const bool isFirstPersonBow = bonename == sBrutalLeftWeaponBone && mViewmodelSet == BrutalViewmodel_Bow;
+        const bool allowLeftMirror = !isFirstPersonBow;
+        osg::ref_ptr<osg::Node> attached = attach(model, bonename, bonefilter, isLight, allowLeftMirror);
+        if (isFirstPersonBow && !isLight && mViewMode == VM_FirstPerson && !useFullBodyFirstPerson()
+            && !mBodyAwareness && !mShadowOnly && mPtr == MWMechanics::getPlayer())
+        {
+            if (osg::Group* parent = attached->getNumParents() > 0 ? attached->getParent(0) : nullptr)
+            {
+                mBowMountAdjust = computeFirstPersonBowMountAdjust(*attached);
+                osg::ref_ptr<osg::MatrixTransform> wrapper = new osg::MatrixTransform(mBowMountAdjust);
+                wrapper->addChild(attached);
+                parent->replaceChild(attached, wrapper);
+                attached = wrapper;
+            }
+        }
+        if (bonename == "Shield Bone" && !isLight && mViewMode == VM_FirstPerson && !useFullBodyFirstPerson()
+            && !mBodyAwareness && !mShadowOnly && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson()
+            && mViewmodelSet == BrutalViewmodel_Shield
+            && mResourceSystem->getVFS()->exists(VFS::Path::NormalizedView("meshes/brutal_fp/xbase_anim.1st.nif")))
+        {
+            // Dark Messiah first-person shield clips orient Shield Bone with +Y downward
+            // and +X rightward relative to Morrowind's vanilla Shield Bone convention (+Y up, +Z front).
+            // Rotate every shield 180 deg around local Z so it faces upright and the Morrowind
+            // hand/forearm straps align with the player's fist and forearm. When the shield mesh
+            // carries Morrowind's dedicated grip/strap geometry, align directly to its hand strap
+            // and gently arch the cloned strap loops outward so they wrap cleanly around the fist
+            // and forearm instead of clipping through the arm.
+            struct ShieldStrapFinder : osg::NodeVisitor
+            {
+                struct Entry
+                {
+                    osg::Geometry* geom;
+                    osg::Group* parent;
+                    osg::Matrixf toRoot;
+                };
+                std::vector<Entry> straps;
+                osg::Matrixf matrix;
+                bool inStrapState = false;
+                ShieldStrapFinder()
+                    : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
+                {
+                }
+                static bool stateSetHasStrapTexture(const osg::StateSet* ss)
+                {
+                    if (!ss)
+                        return false;
+                    for (unsigned unit = 0; unit < 4; ++unit)
+                    {
+                        const auto* attr = ss->getTextureAttribute(unit, osg::StateAttribute::TEXTURE);
+                        const auto* tex = dynamic_cast<const osg::Texture*>(attr);
+                        if (!tex)
+                            continue;
+                        std::string name = Misc::StringUtils::lowerCase(tex->getName());
+                        if (name.find("grip") != std::string::npos || name.find("strap") != std::string::npos)
+                            return true;
+                        if (const auto* img = tex->getNumImages() > 0 ? tex->getImage(0) : nullptr)
+                        {
+                            name = Misc::StringUtils::lowerCase(img->getFileName());
+                            if (name.find("grip") != std::string::npos || name.find("strap") != std::string::npos)
+                                return true;
+                        }
+                    }
+                    return false;
+                }
+                void apply(osg::Node& node) override
+                {
+                    const bool prevStrap = inStrapState;
+                    if (!inStrapState && stateSetHasStrapTexture(node.getStateSet()))
+                        inStrapState = true;
+                    traverse(node);
+                    inStrapState = prevStrap;
+                }
+                void apply(osg::Transform& node) override
+                {
+                    const bool prevStrap = inStrapState;
+                    if (!inStrapState && stateSetHasStrapTexture(node.getStateSet()))
+                        inStrapState = true;
+                    const osg::Matrixf prev = matrix;
+                    osg::Matrixd local;
+                    node.computeLocalToWorldMatrix(local, this);
+                    matrix = osg::Matrixf(local) * matrix;
+                    traverse(node);
+                    matrix = prev;
+                    inStrapState = prevStrap;
+                }
+                void apply(osg::Geometry& geom) override
+                {
+                    if (inStrapState || stateSetHasStrapTexture(geom.getStateSet()))
+                    {
+                        osg::Group* directParent = nullptr;
+                        const auto& path = getNodePath();
+                        if (path.size() >= 2)
+                            directParent = path[path.size() - 2]->asGroup();
+                        straps.push_back({ &geom, directParent, matrix });
+                    }
+                }
+            };
+
+            ShieldStrapFinder finder;
+            attached->accept(finder);
+
+            osg::Vec3f handRawSum(0.f, 0.f, 0.f);
+            unsigned handRawCount = 0;
+            for (const auto& entry : finder.straps)
+            {
+                const auto* verts = dynamic_cast<const osg::Vec3Array*>(entry.geom->getVertexArray());
+                if (!verts)
+                    continue;
+                for (const auto& v : *verts)
+                {
+                    const osg::Vec3f p = v * entry.toRoot;
+                    if (p.x() < -5.f && p.z() < -0.5f)
+                    {
+                        handRawSum += p;
+                        ++handRawCount;
+                    }
+                }
+            }
+
+            osg::Matrixf align;
+            bool hasAlign = false;
+            if (handRawCount > 0)
+            {
+                const osg::Vec3f pHandRaw = handRawSum / static_cast<float>(handRawCount);
+                // Seat the hand-strap arch at canonical (0.25, -4.48) inside the curled fist,
+                // preserving the shield framing in the viewport while keeping the shield plate's
+                // Z depth unchanged.
+                align = osg::Matrixf::translate(-pHandRaw.x(), -pHandRaw.y(), 0.f)
+                    * osg::Matrixf::rotate(osg::PIf, osg::Z_AXIS)
+                    * osg::Matrixf::translate(0.25f, -4.48f, 0.f);
+                hasAlign = true;
+
+                // Clone strap vertex arrays onto fresh VBO-backed Vec3Arrays and replace the
+                // geometry inside THIS attached instance's direct parent (leaving cached NPC /
+                // world shield templates untouched).
+                // Forearm centerline passes through aligned Shield Y = -2.03 => raw Y = pHandRaw.y - 2.45.
+                const float yForeRaw = pHandRaw.y() - 2.45f;
+                for (const auto& entry : finder.straps)
+                {
+                    auto* geom = entry.geom;
+                    const auto* srcVerts = dynamic_cast<const osg::Vec3Array*>(geom->getVertexArray());
+                    if (!srcVerts)
+                        continue;
+                    osg::Matrixf fromRoot;
+                    if (!fromRoot.invert(entry.toRoot))
+                        continue;
+                    osg::ref_ptr<osg::Vec3Array> dstVerts = new osg::Vec3Array(srcVerts->begin(), srcVerts->end());
+                    for (auto& v : *dstVerts)
+                    {
+                        osg::Vec3f p = v * entry.toRoot;
+                        if (p.x() < -5.f)
+                        {
+                            // Hand-grip strap: arch the leather grip bar out into the hollow
+                            // between palm (z=-3.6) and curled fingertips (z=-5.3), keeping
+                            // rivet ends (z >= 0.7) pinned flush to the shield plate.
+                            const float dy = (p.y() - pHandRaw.y()) / 9.0f;
+                            const float bell = dy * dy < 1.f ? (1.f - dy * dy) * (1.f - dy * dy) : 0.f;
+                            const float depth = std::clamp((0.7f - p.z()) / 1.8f, 0.f, 1.f);
+                            p.z() -= 2.3f * bell * depth;
+                            p.x() += (pHandRaw.x() - p.x()) * (0.65f * bell * depth);
+                        }
+                        else if (p.x() > 0.f)
+                        {
+                            // Forearm strap: form a smooth wide U-arch (1 - dy^4) centered over
+                            // the forearm centerline (yForeRaw) so both the top and side shoulders
+                            // clear bare forearms, sleeved robes, and bulky armored bracers/gauntlets
+                            // (iron, ebony, daedric) while keeping rivet ends pinned to the shield.
+                            const float dy = std::abs(p.y() - yForeRaw) / 12.5f;
+                            const float d2 = dy * dy;
+                            const float bell = dy < 1.f ? (1.f - d2 * d2) : 0.f;
+                            const float depth = std::clamp((3.2f - p.z()) / 3.0f, 0.f, 1.f);
+                            p.z() -= 3.4f * bell * depth;
+                        }
+                        v = p * fromRoot;
+                    }
+                    dstVerts->dirty();
+                    osg::ref_ptr<osg::Geometry> cloned
+                        = static_cast<osg::Geometry*>(geom->clone(osg::CopyOp::SHALLOW_COPY));
+                    cloned->setUseDisplayList(false);
+                    cloned->setUseVertexBufferObjects(true);
+                    cloned->setVertexArray(dstVerts);
+                    cloned->dirtyBound();
+                    cloned->dirtyGLObjects();
+                    if (entry.parent)
+                        entry.parent->replaceChild(geom, cloned);
+                }
+                Log(Debug::Verbose) << "First-person shield strap fit: straps=" << finder.straps.size()
+                                    << " handVerts=" << handRawCount << " pHandRaw=(" << pHandRaw.x() << ","
+                                    << pHandRaw.y() << "," << pHandRaw.z() << ")";
+            }
+            else
+            {
+                osg::ComputeBoundsVisitor bounds;
+                attached->accept(bounds);
+                const osg::BoundingBox bb = bounds.getBoundingBox();
+                if (bb.valid())
+                {
+                    const osg::Vec3f center = bb.center();
+                    const float halfHeight = (bb.yMax() - bb.yMin()) * 0.5f;
+                    const float halfDepth = (bb.zMax() - bb.zMin()) * 0.5f;
+                    const osg::Vec3f refCenter(-5.76f, -1.72f, 0.96f);
+                    const float extraDrop = std::max(0.f, halfHeight - 26.f)
+                        + std::max(0.f, halfDepth - 8.f) * 0.35f;
+                    align = osg::Matrixf::translate(-center)
+                        * osg::Matrixf::rotate(osg::PIf, osg::Z_AXIS)
+                        * osg::Matrixf::translate(refCenter + osg::Vec3f(0.f, extraDrop, 0.f));
+                    hasAlign = true;
+                }
+            }
+            if (hasAlign)
+            {
+                if (osg::Group* parent = attached->getNumParents() > 0 ? attached->getParent(0) : nullptr)
+                {
+                    osg::ref_ptr<osg::MatrixTransform> wrapper = new osg::MatrixTransform(align);
+                    wrapper->addChild(attached);
+                    parent->replaceChild(attached, wrapper);
+                    attached = wrapper;
+                }
+            }
+        }
+        else if ((bonename == "Weapon Bone" || bonename == sBrutalLeftWeaponBone) && !isLight
+            && mViewMode == VM_FirstPerson && !useFullBodyFirstPerson() && !mBodyAwareness && !mShadowOnly
+            && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson()
+            && (mViewmodelSet == BrutalViewmodel_Default || mViewmodelSet == BrutalViewmodel_Shield
+                || mViewmodelSet == BrutalViewmodel_Dagger || mViewmodelSet == BrutalViewmodel_Paired
+                || mViewmodelSet == BrutalViewmodel_PairedBlunt)
+            && mPtr.getClass().hasInventoryStore(mPtr)
+            && mResourceSystem->getVFS()->exists(VFS::Path::NormalizedView("meshes/brutal_fp/xbase_anim.1st.nif")))
+        {
+            // Seat any first-person melee weapon (vanilla or modded) into the closed fist by
+            // slicing its actual handle cross-section along the blade/haft axis (+Y), mirroring
+            // the runtime shield-strap fit above. Centers off-axis hilts, balances handle thickness
+            // against the palm, and clears low crossguards from the thumb and index finger.
+            const MWWorld::InventoryStore& inv = mPtr.getClass().getInventoryStore(mPtr);
+            const auto slot = bonename == sBrutalLeftWeaponBone ? MWWorld::InventoryStore::Slot_CarriedLeft
+                                                                : MWWorld::InventoryStore::Slot_CarriedRight;
+            const auto item = inv.getSlot(slot);
+            const int weaponType = item != inv.end() && item->getType() == ESM::Weapon::sRecordId
+                ? item->get<ESM::Weapon>()->mBase->mData.mType
+                : ESM::Weapon::None;
+            const bool meleeHilt = weaponType == ESM::Weapon::ShortBladeOneHand
+                || weaponType == ESM::Weapon::LongBladeOneHand || weaponType == ESM::Weapon::LongBladeTwoHand
+                || weaponType == ESM::Weapon::BluntOneHand || weaponType == ESM::Weapon::BluntTwoClose
+                || weaponType == ESM::Weapon::AxeOneHand || weaponType == ESM::Weapon::AxeTwoHand;
+            if (meleeHilt)
+            {
+                const auto source = mResourceSystem->getSceneManager()->getTemplate(model);
+                const auto key = std::make_tuple(std::string(model.value()), weaponType,
+                    static_cast<int>(mViewmodelSet), bonename == sBrutalLeftWeaponBone);
+                auto cached = mWeaponHandleSeats.find(key);
+                if (cached == mWeaponHandleSeats.end() || cached->second.source.get() != source.get())
+                {
+                    const auto measureSeat = [&] {
+                        WeaponHandleSeat seat;
+                        seat.source = source;
+                        struct WeaponTriangleCollector : osg::NodeVisitor
+                        {
+                            struct Tri
+                            {
+                                osg::Vec3f a, b, c;
+                            };
+                            std::vector<Tri> tris;
+                            bool tooComplex = false;
+                            osg::Matrixf matrix;
+                            float yMin = std::numeric_limits<float>::max();
+                            float yMax = std::numeric_limits<float>::lowest();
+                            WeaponTriangleCollector()
+                                : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
+                            {
+                            }
+                            void apply(osg::Transform& node) override
+                            {
+                                const osg::Matrixf prev = matrix;
+                                osg::Matrixd local;
+                                node.computeLocalToWorldMatrix(local, this);
+                                matrix = osg::Matrixf(local) * matrix;
+                                traverse(node);
+                                matrix = prev;
+                            }
+                            void apply(osg::Geometry& geom) override
+                            {
+                                if (tooComplex)
+                                    return;
+                                const auto* verts = dynamic_cast<const osg::Vec3Array*>(geom.getVertexArray());
+                                if (!verts || verts->empty())
+                                    return;
+                                struct BoundedTriangles
+                                {
+                                    std::vector<std::array<unsigned, 3>> triangles;
+                                    std::size_t limit = 0;
+                                    bool exceeded = false;
+                                    void operator()(unsigned a, unsigned b, unsigned c)
+                                    {
+                                        if (triangles.size() < limit)
+                                            triangles.push_back({ a, b, c });
+                                        else
+                                            exceeded = true;
+                                    }
+                                };
+                                osg::TriangleIndexFunctor<BoundedTriangles> faces;
+                                faces.limit = 100000 - tris.size();
+                                geom.accept(faces);
+                                // Bound both temporary storage and subsequent fitting work.
+                                if (faces.exceeded)
+                                {
+                                    tooComplex = true;
+                                    return;
+                                }
+                                tris.reserve(tris.size() + faces.triangles.size());
+                                for (const auto& f : faces.triangles)
+                                {
+                                    if (f[0] >= verts->size() || f[1] >= verts->size() || f[2] >= verts->size())
+                                        continue;
+                                    const osg::Vec3f a = (*verts)[f[0]] * matrix;
+                                    const osg::Vec3f b = (*verts)[f[1]] * matrix;
+                                    const osg::Vec3f c = (*verts)[f[2]] * matrix;
+                                    yMin = std::min({ yMin, a.y(), b.y(), c.y() });
+                                    yMax = std::max({ yMax, a.y(), b.y(), c.y() });
+                                    tris.push_back({ a, b, c });
+                                }
+                            }
+                        };
+
+                        WeaponTriangleCollector collector;
+                        attached->accept(collector);
+                        if (!collector.tooComplex && collector.tris.size() >= 4
+                            && (collector.yMax - collector.yMin) >= 8.f)
+                        {
+                            struct Seg2D
+                            {
+                                float x0, z0, x1, z1;
+                                float minX, maxX, minZ, maxZ;
+                            };
+                            struct SliceCluster
+                            {
+                                float minX = 0.f, maxX = 0.f;
+                                float minZ = 0.f, maxZ = 0.f;
+                                float cx = 0.f, cz = 0.f;
+                                float rx = 0.f, rz = 0.f;
+                                float rMax = 0.f;
+                                float dist0 = 0.f;
+                                float distCenter = 0.f;
+                                unsigned count = 0;
+                            };
+                            struct SliceStats
+                            {
+                                float y = 0.f;
+                                float cx = 0.f, cz = 0.f;
+                                float rx = 0.f, rz = 0.f;
+                                float rMax = 0.f;
+                                unsigned count = 0;
+                            };
+
+                            const auto ptSegDist2 = [](float px, float pz, const Seg2D& s) -> float {
+                                const float vx = s.x1 - s.x0;
+                                const float vz = s.z1 - s.z0;
+                                const float wx = px - s.x0;
+                                const float wz = pz - s.z0;
+                                const float vv = vx * vx + vz * vz;
+                                const float t = vv > 1e-12f ? std::clamp((wx * vx + wz * vz) / vv, 0.f, 1.f) : 0.f;
+                                const float dx = px - (s.x0 + t * vx);
+                                const float dz = pz - (s.z0 + t * vz);
+                                return dx * dx + dz * dz;
+                            };
+                            const auto segmentsIntersect = [](const Seg2D& a, const Seg2D& b) -> bool {
+                                if (a.maxX < b.minX || b.maxX < a.minX || a.maxZ < b.minZ || b.maxZ < a.minZ)
+                                    return false;
+                                const auto orient = [](float ax, float az, float bx, float bz, float cx, float cz) {
+                                    return (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+                                };
+                                const float o1 = orient(a.x0, a.z0, a.x1, a.z1, b.x0, b.z0);
+                                const float o2 = orient(a.x0, a.z0, a.x1, a.z1, b.x1, b.z1);
+                                const float o3 = orient(b.x0, b.z0, b.x1, b.z1, a.x0, a.z0);
+                                const float o4 = orient(b.x0, b.z0, b.x1, b.z1, a.x1, a.z1);
+                                return ((o1 > 0.f && o2 < 0.f) || (o1 < 0.f && o2 > 0.f))
+                                    && ((o3 > 0.f && o4 < 0.f) || (o3 < 0.f && o4 > 0.f));
+                            };
+
+                            // Partition each Y-plane cross-section into 2D connected components so
+                            // detached knuckle-bows, basket hilts, swept prongs, or downturned
+                            // crossguard tips never merge with the actual grip shaft.
+                            constexpr float kClusterGap = 0.6f;
+                            constexpr float kClusterGap2 = kClusterGap * kClusterGap;
+                            const auto segWithinGap = [&](const Seg2D& a, const Seg2D& b) -> bool {
+                                if (segmentsIntersect(a, b))
+                                    return true;
+                                return std::min({ ptSegDist2(a.x0, a.z0, b), ptSegDist2(a.x1, a.z1, b),
+                                           ptSegDist2(b.x0, b.z0, a), ptSegDist2(b.x1, b.z1, a) })
+                                    <= kClusterGap2;
+                            };
+                            std::size_t comparisons = 0;
+                            constexpr std::size_t maxComparisons = 250000;
+                            const auto sliceClusters = [&](float y0) -> std::vector<SliceCluster> {
+                                if (collector.tooComplex)
+                                    return {};
+                                std::vector<Seg2D> segs;
+                                for (const auto& tri : collector.tris)
+                                {
+                                    if (std::max({ tri.a.y(), tri.b.y(), tri.c.y() }) < y0
+                                        || std::min({ tri.a.y(), tri.b.y(), tri.c.y() }) > y0)
+                                        continue;
+                                    float px[3], pz[3];
+                                    unsigned np = 0;
+                                    const auto testEdge = [&](const osg::Vec3f& p0, const osg::Vec3f& p1) {
+                                        if ((p0.y() <= y0 && p1.y() >= y0) || (p1.y() <= y0 && p0.y() >= y0))
+                                        {
+                                            const float dy = p1.y() - p0.y();
+                                            const float t = std::abs(dy) > 1e-6f
+                                                ? std::clamp((y0 - p0.y()) / dy, 0.f, 1.f)
+                                                : 0.5f;
+                                            px[np] = p0.x() + t * (p1.x() - p0.x());
+                                            pz[np] = p0.z() + t * (p1.z() - p0.z());
+                                            ++np;
+                                        }
+                                    };
+                                    testEdge(tri.a, tri.b);
+                                    testEdge(tri.b, tri.c);
+                                    testEdge(tri.c, tri.a);
+                                    if (np < 2)
+                                        continue;
+                                    unsigned i0 = 0, i1 = 1;
+                                    if (np == 3)
+                                    {
+                                        const auto d2 = [&](unsigned a, unsigned b) {
+                                            const float dx = px[a] - px[b];
+                                            const float dz = pz[a] - pz[b];
+                                            return dx * dx + dz * dz;
+                                        };
+                                        float best = d2(0, 1);
+                                        if (const float cand = d2(0, 2); cand > best)
+                                        {
+                                            best = cand;
+                                            i0 = 0;
+                                            i1 = 2;
+                                        }
+                                        if (const float cand = d2(1, 2); cand > best)
+                                        {
+                                            i0 = 1;
+                                            i1 = 2;
+                                        }
+                                    }
+                                    segs.push_back({ px[i0], pz[i0], px[i1], pz[i1], std::min(px[i0], px[i1]),
+                                        std::max(px[i0], px[i1]), std::min(pz[i0], pz[i1]), std::max(pz[i0], pz[i1]) });
+                                }
+                                const size_t nSeg = segs.size();
+                                if (nSeg < 3)
+                                    return {};
+
+                                std::sort(segs.begin(), segs.end(),
+                                    [](const Seg2D& a, const Seg2D& b) { return a.minX < b.minX; });
+
+                                std::vector<size_t> uf(nSeg);
+                                for (size_t i = 0; i < nSeg; ++i)
+                                    uf[i] = i;
+                                const auto findRoot = [&](size_t i) {
+                                    while (uf[i] != i)
+                                    {
+                                        uf[i] = uf[uf[i]];
+                                        i = uf[i];
+                                    }
+                                    return i;
+                                };
+
+                                for (size_t i = 0; i < nSeg; ++i)
+                                {
+                                    const Seg2D& a = segs[i];
+                                    for (size_t j = i + 1; j < nSeg; ++j)
+                                    {
+                                        if (++comparisons > maxComparisons)
+                                        {
+                                            collector.tooComplex = true;
+                                            return {};
+                                        }
+                                        const Seg2D& b = segs[j];
+                                        if (b.minX > a.maxX + kClusterGap)
+                                            break;
+                                        if (b.minZ > a.maxZ + kClusterGap || a.minZ > b.maxZ + kClusterGap)
+                                            continue;
+                                        const size_t ra = findRoot(i);
+                                        const size_t rb = findRoot(j);
+                                        if (ra != rb && segWithinGap(a, b))
+                                            uf[ra] = rb;
+                                    }
+                                }
+
+                                std::vector<SliceCluster> accum(nSeg);
+                                for (size_t i = 0; i < nSeg; ++i)
+                                {
+                                    const size_t r = findRoot(i);
+                                    SliceCluster& c = accum[r];
+                                    if (c.count == 0)
+                                    {
+                                        c.minX = segs[i].minX;
+                                        c.maxX = segs[i].maxX;
+                                        c.minZ = segs[i].minZ;
+                                        c.maxZ = segs[i].maxZ;
+                                    }
+                                    else
+                                    {
+                                        c.minX = std::min(c.minX, segs[i].minX);
+                                        c.maxX = std::max(c.maxX, segs[i].maxX);
+                                        c.minZ = std::min(c.minZ, segs[i].minZ);
+                                        c.maxZ = std::max(c.maxZ, segs[i].maxZ);
+                                    }
+                                    ++c.count;
+                                }
+
+                                std::vector<SliceCluster> clusters;
+                                for (auto& c : accum)
+                                {
+                                    if (c.count < 3)
+                                        continue;
+                                    c.cx = 0.5f * (c.minX + c.maxX);
+                                    c.cz = 0.5f * (c.minZ + c.maxZ);
+                                    c.rx = 0.5f * (c.maxX - c.minX);
+                                    c.rz = 0.5f * (c.maxZ - c.minZ);
+                                    c.rMax = std::max(c.rx, c.rz);
+                                    const float ox = c.minX > 0.f ? c.minX : (c.maxX < 0.f ? -c.maxX : 0.f);
+                                    const float oz = c.minZ > 0.f ? c.minZ : (c.maxZ < 0.f ? -c.maxZ : 0.f);
+                                    c.dist0 = std::hypot(ox, oz);
+                                    c.distCenter = std::hypot(c.cx, c.cz);
+                                    clusters.push_back(c);
+                                }
+                                return clusters;
+                            };
+
+                            const auto measureSlice = [&](float y0) -> SliceStats {
+                                const auto clusters = sliceClusters(y0);
+                                SliceStats s;
+                                s.y = y0;
+                                if (clusters.empty())
+                                    return s;
+                                // Pick the handle shaft: closest component to the authored NIF grip origin (0,0);
+                                // if concentric components enclose (0,0), prefer the inner shaft (smaller rMax).
+                                const auto best = std::min_element(
+                                    clusters.begin(), clusters.end(), [](const SliceCluster& a, const SliceCluster& b) {
+                                        if (std::abs(a.dist0 - b.dist0) > 1e-4f)
+                                            return a.dist0 < b.dist0;
+                                        if (a.dist0 <= 1e-4f && std::abs(a.rMax - b.rMax) > 1e-4f)
+                                            return a.rMax < b.rMax;
+                                        return a.distCenter < b.distCenter;
+                                    });
+                                s.cx = best->cx;
+                                s.cz = best->cz;
+                                s.rx = best->rx;
+                                s.rz = best->rz;
+                                s.rMax = best->rMax;
+                                s.count = best->count;
+                                return s;
+                            };
+
+                            const bool isDaggerSet = mViewmodelSet == BrutalViewmodel_Dagger;
+                            const bool isPairedSet = mViewmodelSet == BrutalViewmodel_Paired
+                                || mViewmodelSet == BrutalViewmodel_PairedBlunt;
+                            const float winLo = isDaggerSet ? -5.5f : -3.0f;
+                            const float winHi = isDaggerSet ? -1.0f : 1.0f;
+
+                            std::vector<SliceStats> slices;
+                            float minR = std::numeric_limits<float>::max();
+                            for (float y0 = winLo; y0 <= winHi + 0.01f; y0 += 0.5f)
+                            {
+                                const SliceStats s = measureSlice(y0);
+                                if (s.count >= 3)
+                                {
+                                    minR = std::min(minR, s.rMax);
+                                    slices.push_back(s);
+                                }
+                            }
+                            constexpr float kMaxHandleRadius = 3.0f;
+                            if (!slices.empty() && minR <= kMaxHandleRadius)
+                            {
+                                const float keepMax = std::max(minR * 1.4f, minR + 0.35f);
+                                float cx = 0.f, cz = 0.f, rx = 0.f, rz = 0.f;
+                                unsigned n = 0;
+                                for (const auto& s : slices)
+                                {
+                                    if (s.rMax <= keepMax)
+                                    {
+                                        cx += s.cx;
+                                        cz += s.cz;
+                                        rx += s.rx;
+                                        rz += s.rz;
+                                        ++n;
+                                    }
+                                }
+                                if (n > 0)
+                                {
+                                    cx /= static_cast<float>(n);
+                                    cz /= static_cast<float>(n);
+                                    rx /= static_cast<float>(n);
+                                    rz /= static_cast<float>(n);
+
+                                    float dy = 0.f;
+                                    if (!isDaggerSet && !isPairedSet)
+                                    {
+                                        const float guardThresh = std::max(2.1f, 1.75f * std::max(rx, rz));
+                                        std::optional<float> yGuard;
+                                        const float scanHi = std::min(10.f, collector.yMax);
+                                        for (float y0 = 0.f; y0 <= scanHi; y0 += 0.5f)
+                                        {
+                                            const auto clusters = sliceClusters(y0);
+                                            const bool hasGuard = std::any_of(
+                                                clusters.begin(), clusters.end(), [&](const SliceCluster& c) {
+                                                    return c.minX <= cx && cx <= c.maxX && c.minZ <= cz && cz <= c.maxZ
+                                                        && c.rMax > guardThresh;
+                                                });
+                                            if (hasGuard)
+                                            {
+                                                yGuard = y0;
+                                                break;
+                                            }
+                                        }
+                                        constexpr float kTargetGuard = 2.75f;
+                                        if (yGuard && *yGuard < kTargetGuard)
+                                        {
+                                            const float maxLift = std::clamp(-4.5f - collector.yMin, 0.f, 2.0f);
+                                            dy = std::min(kTargetGuard - *yGuard, maxLift);
+                                        }
+                                        else if (yGuard && *yGuard > 4.5f)
+                                        {
+                                            dy = -std::min(1.5f, *yGuard - 4.5f);
+                                        }
+                                    }
+
+                                    const float dx = std::clamp(-cx, -1.5f, 1.5f);
+                                    const float dzCenter = std::clamp(-cz, -1.5f, 1.5f);
+                                    // In Weapon Bone local space (+Z = dorsal / back-of-hand, -Z = palm/fingers):
+                                    // shift slightly toward the fingers (-Z) for unusually thick shafts and
+                                    // slightly toward the palm (+Z) for slim blades so every hilt sits flush.
+                                    const float dzThick = -std::clamp((rz - 0.85f) * 0.35f, -0.25f, 0.45f);
+                                    const osg::Vec3f shift(dx, dy, dzCenter + dzThick);
+                                    seat.shift = shift;
+                                    seat.cx = cx;
+                                    seat.cz = cz;
+                                    seat.rx = rx;
+                                    seat.rz = rz;
+                                }
+                            }
+                        }
+                        if (collector.tooComplex)
+                        {
+                            seat.shift = osg::Vec3f();
+                            Log(Debug::Verbose)
+                                << "First-person weapon handle seat: complexity budget exceeded for " << model.value();
+                        }
+                        return seat;
+                    };
+                    if (mWeaponHandleSeats.size() >= 256)
+                        mWeaponHandleSeats.clear();
+                    cached = mWeaponHandleSeats.insert_or_assign(key, measureSeat()).first;
+                }
+                const auto& seat = cached->second;
+                if (seat.shift.length2() > 1e-4f)
+                {
+                    if (osg::Group* parent = attached->getNumParents() > 0 ? attached->getParent(0) : nullptr)
+                    {
+                        osg::ref_ptr<osg::MatrixTransform> wrapper
+                            = new osg::MatrixTransform(osg::Matrixf::translate(seat.shift));
+                        wrapper->addChild(attached);
+                        parent->replaceChild(attached, wrapper);
+                        attached = wrapper;
+                        Log(Debug::Verbose) << "First-person weapon handle seat (" << bonename << "): c=(" << seat.cx
+                                            << "," << seat.cz << ") r=(" << seat.rx << "," << seat.rz << ") shift=("
+                                            << seat.shift.x() << "," << seat.shift.y() << "," << seat.shift.z() << ")";
+                    }
+                }
+            }
+        }
         if (enchantedGlow)
             mGlowUpdater = SceneUtil::addEnchantedGlow(attached, mResourceSystem, *glowColor);
 
         return std::make_unique<PartHolder>(std::move(attached));
+    }
+
+    void NpcAnimation::fitBackstabPose(osg::NodeVisitor& visitor)
+    {
+        mBackstabBlade.reset();
+        if (mViewMode != VM_FirstPerson || useFullBodyFirstPerson() || mBodyAwareness
+            || mViewmodelSet != BrutalViewmodel_Dagger || !visitor.getFrameStamp())
+            return;
+
+        constexpr std::string_view execution = "brutal_backstab_out";
+        const auto blend = [](float t) {
+            t = std::clamp(t, 0.f, 1.f);
+            return t * t * (3.f - 2.f * t);
+        };
+        const auto setPose = [this](osg::MatrixTransform* bone, const osg::Matrixf& pose) {
+            mBackstabSourcePose.emplace_back(bone, bone->getMatrix());
+            bone->setMatrix(pose);
+        };
+        const auto updateBounds = [&](NpcAnimation& actor) {
+            if (!actor.mSkeleton)
+                return;
+            actor.mSkeleton->markDirty();
+            osg::NodeVisitor bounds(osg::NodeVisitor::TRAVERSE_ALL_CHILDREN);
+            bounds.setVisitorType(osg::NodeVisitor::UPDATE_VISITOR);
+            bounds.setTraversalNumber(visitor.getTraversalNumber());
+            bounds.setFrameStamp(new osg::FrameStamp(*visitor.getFrameStamp()));
+            bounds.setNodeMaskOverride(~0u);
+            actor.mObjectRoot->accept(bounds);
+        };
+        const auto applyArm = [&](const GripArm& arm) {
+            if (arm.clavicle)
+                setPose(arm.clavicle, arm.clavicleResult);
+            for (unsigned joint = 0; joint < arm.bones.size(); ++joint)
+                setPose(arm.bones[joint], arm.result[joint]);
+        };
+        const auto shiftLeftClavicle = [&](const osg::Vec3f& delta) {
+            const auto found = getNodeMap().find("Bip01 L Clavicle");
+            if (found == getNodeMap().end())
+                return false;
+            auto* clavicle = found->second.get();
+            const auto paths = clavicle->getParentalNodePaths();
+            if (paths.empty())
+                return false;
+            auto parent = paths.front();
+            parent.pop_back();
+            auto pose = osg::Matrixf(clavicle->getMatrix());
+            pose.setTrans(pose.getTrans() + osg::Matrixf::transform3x3(delta,
+                osg::Matrixf::inverse(osg::computeLocalToWorld(parent))));
+            setPose(clavicle, pose);
+            return true;
+        };
+        const auto dipOffhand = [&](std::string_view group, std::string_view event) {
+            if (!isPlaying(group))
+                return;
+            const float marker = getTextKeyTime(event);
+            if (marker < 0.f)
+                return;
+            const float relative = getCurrentTime(group) - marker;
+            const float dip = blend((relative + .16f) / .13f) * (1.f - blend((relative - .025f) / .17f));
+            if (dip > 0.f)
+                shiftLeftClavicle({ 0.f, 0.f, -72.f * dip });
+        };
+        const auto lowerVictimWeapon = [&](NpcAnimation& victim, const osg::Vec3f& shoulder,
+                                           const osg::Vec3f& side, const osg::Vec3f& forward, const osg::Vec3f& up,
+                                           float weight) {
+            if (weight <= 0.f || !victim.mPtr.getClass().getCreatureStats(victim.mPtr).mBrutalBackstabVictim)
+                return;
+            const auto& inventory = victim.mPtr.getClass().getInventoryStore(victim.mPtr);
+            const auto item = inventory.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+            if (item == inventory.end() || item->getType() != ESM::Weapon::sRecordId)
+                return;
+            const auto* type = MWMechanics::getWeaponType(item->get<ESM::Weapon>()->mBase->mData.mType);
+            if (type->mWeaponClass != ESM::WeaponType::Melee || !(type->mFlags & ESM::WeaponType::TwoHanded))
+                return;
+            const auto weapon = victim.getWeaponBladeForBlood();
+            const auto hand = victim.getBoneWorldMatrix("Bip01 R Hand");
+            if (!hand || !weapon || (weapon->second - weapon->first).length2() < 1.f)
+                return;
+            // Let the victim's weapon arm sag out to their right as they recoil.
+            const osg::Vec3f grip = shoulder + side * 9.f + forward * 6.f - up * 13.f;
+            const osg::Vec3f wrist = hand->getTrans();
+            osg::Quat lower, turn;
+            lower.makeRotate(weapon->second - weapon->first, forward * .8f + side * .45f - up * .65f);
+            turn.slerp(weight, osg::Quat(), lower);
+            const osg::Matrixf correction = osg::Matrixf::translate(-wrist) * osg::Matrixf::rotate(turn)
+                * osg::Matrixf::translate(wrist + (grip - wrist) * weight);
+            std::array<GripArm, 2> arms;
+            float clamp = 0.f;
+            if (solveGripArms(victim.getNodeMap(), correction,
+                    [](osg::MatrixTransform* bone) { return bone->getMatrix(); }, arms, clamp, {}, nullptr, 1))
+            {
+                applyArm(arms[0]);
+                updateBounds(victim);
+            }
+        };
+        dipOffhand("brutal_backstab_in", "brutal_backstab_in: hide offhand");
+        dipOffhand("brutal_backstab_cancel", "brutal_backstab_cancel: show offhand");
+        dipOffhand(execution, "brutal_backstab_out: show offhand");
+
+        const float t = getCurrentTime(execution);
+        if (isPlaying(execution))
+        {
+            const float align = getTextKeyTime("brutal_backstab_out: align");
+            const float first = getTextKeyTime("brutal_backstab_out: stab1");
+            const float second = getTextKeyTime("brutal_backstab_out: stab2");
+            const float rightWeight = blend((t - align) / std::max(first - align - .025f, .05f))
+                * (1.f - blend((t - second - .09f) / .22f));
+            const float leftWeight = blend((t - align + .045f) / .14f) * (1.f - blend((t - 1.30f) / .26f));
+            const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+            if (!stats.mBrutalBackstabTarget.ptrOrEmpty().isEmpty())
+            {
+                auto* victim = dynamic_cast<NpcAnimation*>(
+                    MWBase::Environment::get().getWorld()->getAnimation(stats.mBrutalBackstabTarget.ptrOrEmpty()));
+                const auto neck = victim ? victim->getBoneWorldMatrix("Bip01 Neck") : std::nullopt;
+                const auto leftShoulder = victim ? victim->getBoneWorldMatrix("Bip01 L UpperArm") : std::nullopt;
+                const auto rightShoulder = victim ? victim->getBoneWorldMatrix("Bip01 R UpperArm") : std::nullopt;
+                const auto waist = victim ? victim->getBoneWorldMatrix("Bip01 Spine1") : std::nullopt;
+                const auto palm = getBoneWorldMatrix("Bip01 L Hand");
+                const auto knuckle = getBoneWorldMatrix("Bip01 L Finger2");
+                if (neck && leftShoulder && rightShoulder && waist)
+                {
+                    const osg::Vec3f throat = neck->getTrans();
+                    osg::Vec3f up = throat - waist->getTrans();
+                    osg::Vec3f side = rightShoulder->getTrans() - leftShoulder->getTrans();
+                    up.normalize();
+                    side -= up * (side * up);
+                    const float shoulderWidth = side.normalize();
+                    const osg::Vec3f forward = up ^ side;
+                    if (shoulderWidth > 1.f)
+                        lowerVictimWeapon(*victim, rightShoulder->getTrans(), side, forward, up,
+                            blend((t - align + .055f) / .16f));
+                    const auto blade = leftWeight > 0.f ? getWeaponBladeForBlood() : std::nullopt;
+                    if (palm && knuckle && blade)
+                    {
+                        const float collar = std::clamp(shoulderWidth * .45f, 9.5f, 14.f);
+                        // Clear the top of the left shoulder before turning the hand in toward the neck.
+                        const float wrap = blend((t - first + .015f) / .25f);
+                        const float back = std::clamp(shoulderWidth * .54f, 11.f, 16.f);
+                        const float around = std::sin(osg::PIf * wrap);
+                        const osg::Vec3f knuckles = knuckle->getTrans();
+                        const osg::Vec3f leftGrip = throat
+                            - side * (std::lerp(.60f, 1.f, wrap) + .50f * around) * collar
+                            + forward * std::lerp(-back, 4.f, wrap) + up * (std::lerp(4.f, 6.f, wrap) + 3.f * around);
+                        osg::Vec3f fingers = forward * (.30f + .38f * wrap) + side * .82f - up * .15f;
+                        fingers.normalize();
+                        osg::Quat gripTurn, gripAlign;
+                        gripAlign.makeRotate(knuckles - osg::Vec3f(palm->getTrans()), fingers);
+                        gripTurn.slerp(.80f * leftWeight, osg::Quat(), gripAlign);
+
+                        osg::Vec3f bladeAxis = blade->second - blade->first;
+                        const float length = bladeAxis.normalize();
+                        const float cut = blend((t - first - .11f) / std::max(second - first - .15f, .05f));
+                        osg::Vec3f direction = -side * (.72f + .20f * cut)
+                            - up * (.52f - .26f * cut) + forward * (.46f - .28f * cut);
+                        direction.normalize();
+                        osg::Quat alignBlade, turn;
+                        alignBlade.makeRotate(bladeAxis, direction);
+                        turn.slerp(rightWeight, osg::Quat(), alignBlade);
+                        const osg::Vec3f entry = throat + forward * 2.5f - up * 1.5f;
+                        const osg::Vec3f hilt = entry - direction * std::max(3.f, length - 5.f);
+                        std::array<osg::Matrixf, 2> correction{
+                            osg::Matrixf::translate(-blade->first) * osg::Matrixf::rotate(turn)
+                                * osg::Matrixf::translate(blade->first + (hilt - blade->first) * rightWeight),
+                            osg::Matrixf::translate(-knuckles) * osg::Matrixf::rotate(gripTurn)
+                                * osg::Matrixf::translate(knuckles + (leftGrip - knuckles) * leftWeight),
+                        };
+                        const auto upperArm = getBoneWorldMatrix("Bip01 L UpperArm");
+                        const auto forearm = getBoneWorldMatrix("Bip01 L Forearm");
+                        if (upperArm && forearm)
+                        {
+                            const osg::Vec3f wrist = palm->getTrans();
+                            const float reach = (upperArm->getTrans() - forearm->getTrans()).length()
+                                + (forearm->getTrans() - wrist).length();
+                            osg::Vec3f towardGrip = wrist * correction[1] - upperArm->getTrans();
+                            const float distance = towardGrip.normalize();
+                            // Lean into broad-shouldered targets so the reaching arm retains an elbow bend.
+                            const osg::Vec3f lean = towardGrip * (leftWeight * std::clamp(distance - reach + 3.f, 0.f, 12.f));
+                            if (lean.length2() > .001f && shiftLeftClavicle(lean))
+                                correction[1] = osg::Matrixf::translate(-lean) * correction[1];
+                        }
+                        std::array<GripArm, 2> arms;
+                        GripArmLimits limits;
+                        limits.clavicleTurn = .4f;
+                        limits.minElbowBend = .12f;
+                        limits.elbows[1] = { -side - forward * .35f + up * .55f, 2.6f * leftWeight };
+                        float clamp = 0.f;
+                        if (shoulderWidth > 1.f && length > 3.f
+                            && solveGripArms(getNodeMap(), osg::Matrixf(),
+                                [](osg::MatrixTransform* bone) { return bone->getMatrix(); }, arms, clamp, limits, &correction))
+                        {
+                            for (const auto& arm : arms)
+                                applyArm(arm);
+                            const auto& right = arms[0];
+                            const osg::Matrixf fit = osg::Matrixf::inverse(right.world[2])
+                                * right.result[2] * right.result[1] * right.result[0] * right.parent;
+                            mBackstabBlade = std::pair{ blade->first * fit, blade->second * fit };
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!mBackstabSourcePose.empty())
+            updateBounds(*this);
+    }
+
+    float NpcAnimation::targetFirstPersonArmPitchFactor(float pitch) const
+    {
+        if (mBodyAwareness || mViewMode != VM_FirstPerson || useFullBodyFirstPerson()
+            || mNpcType == Type_Werewolf || mPtr != MWMechanics::getPlayer() || !MWMechanics::brutalDmFirstPerson()
+            || mGroundFinisherPitch.has_value())
+            return 1.f;
+
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        const MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (stats.isDead() || stats.getKnockedDown() || stats.mBrutalClinchActive
+            || stats.mBrutalCarryingObject || stats.mBrutalSlidePhase != 0 || stats.mBrutalSlideBlocked
+            || stats.mBrutalSlideBlend > 0.f
+            || (world->isSwimming(mPtr) && !world->isFlying(mPtr)))
+            return 1.f;
+
+        const auto isPassiveArmGroup = [](std::string_view group) {
+            if (group.empty())
+                return true;
+            for (std::string_view prefix : { "idle", "walk", "run", "sneak", "brutal_sprint", "jump", "turn", "torch" })
+                if (group.starts_with(prefix))
+                    return true;
+            return false;
+        };
+        const auto isBlockGroup = [](std::string_view group) {
+            return group == "brutal_block" || group.starts_with("brutal_blockhit");
+        };
+        std::array<std::pair<std::string_view, bool>, 3> equipChecks;
+        std::size_t equipCheckCount = 0;
+        const auto isEquipOrUnequip = [this, &equipChecks, &equipCheckCount](std::string_view group) {
+            if (group.empty())
+                return false;
+            const float t = getCurrentTime(group);
+            if (t < 0.f)
+                return false;
+            for (std::size_t i = 0; i < equipCheckCount; ++i)
+                if (equipChecks[i].first == group)
+                    return equipChecks[i].second;
+            const float eqStart = getTextKeyTime(group, "equip start");
+            const float eqStop = getTextKeyTime(group, "equip stop");
+            bool result = eqStart >= 0.f && eqStop >= eqStart && t >= eqStart && t <= eqStop;
+            if (!result)
+            {
+                const float unStart = getTextKeyTime(group, "unequip start");
+                const float unStop = getTextKeyTime(group, "unequip stop");
+                result = unStart >= 0.f && unStop >= unStart && t >= unStart && t <= unStop;
+            }
+            if (equipCheckCount < equipChecks.size())
+                equipChecks[equipCheckCount++] = { group, result };
+            return result;
+        };
+
+        const std::string_view right = getActiveGroup(BoneGroup_RightArm);
+        const std::string_view left = getActiveGroup(BoneGroup_LeftArm);
+        const std::string_view torso = getActiveGroup(BoneGroup_Torso);
+
+        // Dark Messiah viewmodel pitch attenuation (client.dll):
+        // FirstturnPitchParry = 0.8; FirstturnPitchParryShieldDown = 0.3, Up = 0.8.
+        if (isBlockGroup(right) || isBlockGroup(left) || isBlockGroup(torso))
+        {
+            if (mViewmodelSet == BrutalViewmodel_Shield)
+                return pitch > 0.f ? 0.3f : 0.8f;
+            return 0.8f;
+        }
+
+        const bool passiveOrEquip = (isPassiveArmGroup(right) || isEquipOrUnequip(right))
+            && (isPassiveArmGroup(left) || isEquipOrUnequip(left))
+            && (isPassiveArmGroup(torso) || isEquipOrUnequip(torso) || torso.starts_with("brutal_kick"));
+        if (!passiveOrEquip)
+            return 1.f;
+
+        const auto drawState = stats.getDrawState();
+        if (drawState == MWMechanics::DrawState::Spell)
+            return 1.f;
+
+        if (drawState == MWMechanics::DrawState::Nothing)
+        {
+            // Dark Messiah FirstturnPitchIdle = 0 keeps unarmed hands hanging
+            // naturally beside the torso/thighs (matching player_animations/@idle_leftfoot)
+            // when looking down or up. Unarmed sprint (@Megasprint) and weapon
+            // sheath/draw transitions use FirstturnPitch = 0.4.
+            if (right.starts_with("brutal_sprint") || left.starts_with("brutal_sprint")
+                || torso.starts_with("brutal_sprint") || isEquipOrUnequip(right)
+                || isEquipOrUnequip(left) || isEquipOrUnequip(torso))
+                return 0.4f;
+            return 0.f;
+        }
+
+        if (mPtr.getClass().hasInventoryStore(mPtr))
+        {
+            const auto& inv = mPtr.getClass().getInventoryStore(mPtr);
+            const auto weapon = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+            if (weapon == inv.end() || weapon->getType() != ESM::Weapon::sRecordId)
+                return 1.f; // Hand-to-hand fists or lockpick/probe aim directly at crosshair.
+            const int type = weapon->get<ESM::Weapon>()->mBase->mData.mType;
+            if (type == ESM::Weapon::MarksmanBow || type == ESM::Weapon::MarksmanCrossbow
+                || type == ESM::Weapon::MarksmanThrown)
+                return 1.f;
+        }
+
+        // Dark Messiah FirstturnPitch = 0.4 for armed melee passive stance and
+        // weapon draw/sheath: keeps hands, shield and hilt naturally beside the
+        // torso/legs when looking down without rising above the crosshair.
+        return 0.4f;
+    }
+
+    void NpcAnimation::resetDmBodyState()
+    {
+        mDmBody = DmBodyState{};
+    }
+
+    bool NpcAnimation::getDmBodyStepAdvance(int& gait, float& fromCycle, float& toCycle) const
+    {
+        if (!mDmBody.active || !mDmBody.stepAdvanced)
+            return false;
+        gait = mDmBody.lastGait;
+        fromCycle = mDmBody.stepPrevCycle;
+        toCycle = mDmBody.stepNextCycle;
+        return true;
+    }
+
+    bool NpcAnimation::getDmBodyArmMoveState(int& gait, int& sector) const
+    {
+        if (!mDmBody.active || !mDmBody.moving)
+            return false;
+        gait = mDmBody.lastGait;
+        sector = mDmBody.lastSector;
+        return true;
+    }
+
+    NpcAnimation::DmBodyAudit NpcAnimation::getDmBodyAudit() const
+    {
+        DmBodyAudit audit;
+        audit.active = mDmBody.active;
+        audit.moving = mDmBody.moving;
+        audit.halfStepTail = mDmBody.halfStepTail;
+        audit.turningInPlace = mDmBody.turningInPlace;
+        audit.turnRight = mDmBody.turnRight;
+        audit.gait = mDmBody.lastGait;
+        audit.sector = mDmBody.lastSector;
+        audit.idleFoot = static_cast<int>(mDmBody.idleFoot);
+        audit.cycle = mDmBody.cycle;
+        audit.savedCycle = mDmBody.savedCycle;
+        audit.stopTargetCycle = mDmBody.stopTargetCycle;
+        audit.moveYawDeg = mDmBody.moveYawDeg;
+        audit.legsYawDeg = osg::RadiansToDegrees(mDmBody.legsYawOffset);
+        audit.bodyYawDeg = osg::RadiansToDegrees(mDmBody.bodyYaw);
+        audit.armYawDeg = osg::RadiansToDegrees(mDmBody.armYawOffset);
+        audit.turnCycle = mDmBody.turnAnimCycle;
+        audit.chosenGroup = mDmBody.chosenGroup;
+        return audit;
+    }
+
+    float NpcAnimation::targetFirstPersonArmYawFactor() const
+    {
+        if (mBodyAwareness || mViewMode != VM_FirstPerson || useFullBodyFirstPerson()
+            || mNpcType == Type_Werewolf || mPtr != MWMechanics::getPlayer() || !MWMechanics::brutalDmFirstPerson()
+            || mGroundFinisherPitch.has_value())
+            return 1.f;
+
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        const MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (stats.isDead() || stats.getKnockedDown()
+            || stats.mBrutalClinchActive || stats.mBrutalClinchBlendOut > 0.f
+            || stats.mBrutalCarryingObject || stats.mBrutalSlidePhase != 0 || stats.mBrutalSlideBlocked
+            || stats.mBrutalSlideBlend > 0.f || !mDmInput.mGrounded || mDmInput.mActionBlocked
+            || (world->isSwimming(mPtr) && !world->isFlying(mPtr)) || world->isFlying(mPtr))
+            return 1.f;
+
+        if (mDmBody.moving)
+            return 1.f;
+
+        const auto isPassiveArmGroup = [](std::string_view group) {
+            if (group.empty())
+                return true;
+            for (std::string_view prefix : { "idle", "walk", "run", "sneak", "brutal_sprint", "jump", "turn", "torch" })
+                if (group.starts_with(prefix))
+                    return true;
+            return false;
+        };
+        const auto isBlockGroup = [](std::string_view group) {
+            return group == "brutal_block" || group.starts_with("brutal_blockhit");
+        };
+
+        const std::string_view right = getActiveGroup(BoneGroup_RightArm);
+        const std::string_view left = getActiveGroup(BoneGroup_LeftArm);
+        const std::string_view torso = getActiveGroup(BoneGroup_Torso);
+
+        // Dark Messiah server.dll FUN_223dc520:
+        // player_interp_FirstturnYawParry = 0.8
+        if (mDmInput.mBlocking || isBlockGroup(right) || isBlockGroup(left) || isBlockGroup(torso))
+            return 0.8f;
+
+        if (!isPassiveArmGroup(right) || !isPassiveArmGroup(left) || !isPassiveArmGroup(torso))
+            return 1.f;
+
+        const auto drawState = stats.getDrawState();
+        if (drawState == MWMechanics::DrawState::Spell)
+            return 1.f;
+
+        // player_interp_FirstturnYawIdle = 0.4
+        if (drawState == MWMechanics::DrawState::Nothing)
+            return 0.4f;
+
+        if (mPtr.getClass().hasInventoryStore(mPtr))
+        {
+            const auto& inv = mPtr.getClass().getInventoryStore(mPtr);
+            const auto weapon = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+            if (weapon == inv.end() || weapon->getType() != ESM::Weapon::sRecordId)
+                return 1.f;
+            const int type = weapon->get<ESM::Weapon>()->mBase->mData.mType;
+            if (type == ESM::Weapon::MarksmanBow || type == ESM::Weapon::MarksmanCrossbow
+                || type == ESM::Weapon::MarksmanThrown)
+                return 1.f;
+        }
+
+        // player_interp_FirstturnYaw = 0.707
+        return 0.707f;
+    }
+
+    void NpcAnimation::updateDmBodyMechanics(float duration)
+    {
+        mDmBody.stepAdvanced = false;
+        const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+        const MWBase::World* world = MWBase::Environment::get().getWorld();
+        const bool eligible = !mBodyAwareness && mViewMode == VM_FirstPerson && !useFullBodyFirstPerson()
+            && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson()
+            && !mBeastRace && mNpcType != Type_Werewolf && mDmInput.mValid && !stats.isDead() && !stats.getKnockedDown();
+        if (!eligible)
+        {
+            resetDmBodyState();
+            return;
+        }
+
+        const float dt = std::clamp(duration, 0.f, 0.25f);
+        mDmBody.active = true;
+        mDmBody.idleLoopTime += dt;
+
+        const osg::Vec3f curWorldPos = mPtr.getRefData().getPosition().asVec3();
+        bool teleported = false;
+        if (mDmBody.hasPrevWorldPos && dt > 1e-4f)
+        {
+            const osg::Vec3f delta = curWorldPos - mDmBody.prevWorldPos;
+            if (delta.length() >= 100.f)
+                teleported = true;
+        }
+        mDmBody.prevWorldPos = curWorldPos;
+        mDmBody.hasPrevWorldPos = true;
+
+        const float cameraYaw = mPtr.getRefData().getPosition().rot[2];
+        const float cameraPitch = mPtr.getRefData().getPosition().rot[0];
+        if (teleported)
+        {
+            mDmBody.yawInitialized = false;
+            mDmBody.moving = false;
+            mDmBody.halfStepTail = false;
+            mDmBody.releaseGraceTimer = 0.f;
+        }
+        const bool swimming = world->isSwimming(mPtr) && !world->isFlying(mPtr);
+        const bool flying = world->isFlying(mPtr);
+        const bool kicking = isPlaying("brutal_kick") || isPlaying("brutal_kick1h") || isPlaying("brutal_kick1h_low");
+        const bool lowerOverride = !mDmInput.mGrounded || swimming || flying || kicking
+            || stats.mBrutalSlidePhase != 0 || stats.mBrutalSlideBlocked || stats.mBrutalSlideBlend > 0.f
+            || stats.mBrutalClinchActive || stats.mBrutalClinchBlendOut > 0.f
+            || isPlaying("brutal_backstab_in") || isPlaying("brutal_backstab_idle")
+            || isPlaying("brutal_backstab_out") || isPlaying("brutal_backstab_cancel")
+            || isPlayingGroundFinisher();
+        const bool sneaking = !kicking && stats.getStance(MWMechanics::CreatureStats::Stance_Sneak)
+            && !swimming && !flying;
+
+        // 1. Half-step, alternating foot phase, and 8-way direction state machine
+        //    (Dark Messiah server.dll FUN_224362c0 & FUN_2240fbb0)
+        const auto clipDurationFor = [&](int gait, int sector) -> float {
+            if (mBodyAwarenessAnimation)
+            {
+                const bool armed = stats.getDrawState() == MWMechanics::DrawState::Weapon;
+                const std::string group = resolveDmLocomotionGroup(*mBodyAwarenessAnimation, gait, sector, armed);
+                if (!group.empty())
+                {
+                    const float l0 = mBodyAwarenessAnimation->getTextKeyTime(group, "loop start");
+                    const float l1 = mBodyAwarenessAnimation->getTextKeyTime(group, "loop stop");
+                    if (l0 >= 0.f && l1 > l0 + 0.05f)
+                        return l1 - l0;
+                    const float s0 = mBodyAwarenessAnimation->getStartTime(group);
+                    const float s1 = mBodyAwarenessAnimation->getTextKeyTime(group, "stop");
+                    if (s0 >= 0.f && s1 > s0 + 0.05f)
+                        return s1 - s0;
+                }
+            }
+            if (gait == 0)
+                return 23.f / 24.f;
+            if (gait == 3)
+                return 25.f / 24.f;
+            return 20.f / 24.f;
+        };
+
+        const auto updateStopTarget = [&](float cyc, int gait, bool isBack) {
+            // Exact bucket logic from server.dll FUN_224362c0 lines 152-185:
+            // Walk lands on Middle at 0.50/1.00 with 2.0s revert timer; Run/Sprint/Sneak
+            // land on RightFoot/LeftFoot at 0.25/0.75 (inverted when moving backward).
+            mDmBody.pendingRevertTimer = -1.f;
+            if (cyc < 0.25f)
+            {
+                mDmBody.stopTargetCycle = 0.25f;
+                mDmBody.pendingIdleFoot = isBack ? DmIdleFoot::LeftFoot : DmIdleFoot::RightFoot;
+            }
+            else if (cyc < 0.50f)
+            {
+                if (gait == 0)
+                {
+                    mDmBody.stopTargetCycle = 0.50f;
+                    mDmBody.pendingIdleFoot = DmIdleFoot::Middle;
+                    mDmBody.pendingRevertTimer = 2.0f;
+                }
+                else
+                {
+                    mDmBody.stopTargetCycle = 0.75f;
+                    mDmBody.pendingIdleFoot = isBack ? DmIdleFoot::RightFoot : DmIdleFoot::LeftFoot;
+                }
+            }
+            else if (cyc < 0.75f)
+            {
+                mDmBody.stopTargetCycle = 0.75f;
+                mDmBody.pendingIdleFoot = isBack ? DmIdleFoot::RightFoot : DmIdleFoot::LeftFoot;
+            }
+            else
+            {
+                if (gait == 0)
+                {
+                    mDmBody.stopTargetCycle = 1.0f;
+                    mDmBody.pendingIdleFoot = DmIdleFoot::Middle;
+                    mDmBody.pendingRevertTimer = 2.0f;
+                }
+                else
+                {
+                    mDmBody.stopTargetCycle = 0.25f;
+                    mDmBody.pendingIdleFoot = isBack ? DmIdleFoot::LeftFoot : DmIdleFoot::RightFoot;
+                }
+            }
+        };
+
+        if (lowerOverride)
+        {
+            mDmBody.moving = false;
+            mDmBody.halfStepTail = false;
+            mDmBody.halfStepTailAge = 0.f;
+            mDmBody.releaseGraceTimer = 0.f;
+            mDmBody.stopTargetCycle = -1.f;
+            mDmBody.revertIdleTimer = -1.f;
+            mDmBody.middleToLeftTime = 0.f;
+            mDmBody.turningInPlace = false;
+            mDmBody.turnDelta = 0.f;
+            mDmBody.turnProgress = 0.f;
+            mDmBody.turnAnimCycle = 0.f;
+        }
+        else if (mDmInput.mHasMoveInput)
+        {
+            mDmBody.releaseGraceTimer = 0.11f;
+            const float targetMoveYawDeg
+                = osg::RadiansToDegrees(std::atan2(-mDmInput.mMoveX, mDmInput.mMoveY));
+            const int curDirY = mDmInput.mMoveY > 0.1f ? 1 : (mDmInput.mMoveY < -0.1f ? -1 : 0);
+            const float wrapped = std::fmod(targetMoveYawDeg + 360.f + 22.5f, 360.f);
+            const int curSector = static_cast<int>(wrapped / 45.f) & 7;
+            const bool isBack = curDirY < 0;
+
+            if (!mDmBody.moving)
+            {
+                // Starting from idle: restore savedCycle and flip +0.5 on Forward<->Backward reversal
+                // (server.dll FUN_2240fbb0 lines 501-509).
+                float startCycle = mDmBody.savedCycle;
+                if (mDmBody.lastMoveDirY != 0 && curDirY != 0 && mDmBody.lastMoveDirY * curDirY < 0)
+                {
+                    startCycle += 0.5f;
+                    if (startCycle >= 1.0f)
+                        startCycle -= 1.0f;
+                }
+                mDmBody.cycle = std::clamp(startCycle, 0.f, 0.9999f);
+                mDmBody.moveYawDeg = targetMoveYawDeg;
+                mDmBody.moving = true;
+                mDmBody.halfStepTail = false;
+                mDmBody.halfStepTailAge = 0.f;
+                mDmBody.revertIdleTimer = -1.f;
+                mDmBody.middleToLeftTime = 0.f;
+            }
+            else
+            {
+                // Mid-stride reversal between forward and backward hemispheres keeps foot phase continuous.
+                if (mDmBody.lastMoveDirY != 0 && curDirY != 0 && mDmBody.lastMoveDirY * curDirY < 0)
+                {
+                    mDmBody.cycle += 0.5f;
+                    if (mDmBody.cycle >= 1.0f)
+                        mDmBody.cycle -= 1.0f;
+                }
+                mDmBody.moveYawDeg = targetMoveYawDeg;
+                mDmBody.halfStepTail = false;
+                mDmBody.halfStepTailAge = 0.f;
+            }
+
+            if (curDirY != 0)
+                mDmBody.lastMoveDirY = curDirY;
+            mDmBody.lastGait = mDmInput.mGait;
+            mDmBody.lastSector = curSector;
+
+            const float prevCycle = mDmBody.cycle;
+            const float clipDur = std::max(clipDurationFor(mDmBody.lastGait, mDmBody.lastSector), 0.1f);
+            const float deltaCycle = dt / clipDur;
+            const float rawNext = prevCycle + deltaCycle;
+            mDmBody.cycle = std::fmod(rawNext, 1.0f);
+            if (deltaCycle > 0.f)
+            {
+                mDmBody.stepAdvanced = true;
+                mDmBody.stepPrevCycle = prevCycle;
+                mDmBody.stepNextCycle = rawNext;
+            }
+            updateStopTarget(mDmBody.cycle, mDmBody.lastGait, isBack);
+        }
+        else if (mDmBody.moving)
+        {
+            // While horizontal momentum is still decelerating (PlayerKinetics / smooth movement)
+            // or within the brief key-spam grace window, keep running continuously (matching
+            // Dark Messiah's velocity-driven PLAYER_WALK -> PLAYER_IDLE handoff). Once momentum
+            // drops below the stop threshold, finish the half-step cleanly to stopTargetCycle.
+            if (mDmBody.releaseGraceTimer > 0.f)
+                mDmBody.releaseGraceTimer = std::max(0.f, mDmBody.releaseGraceTimer - dt);
+            const bool coasting = mDmBody.releaseGraceTimer > 0.f;
+            if (coasting)
+            {
+                mDmBody.halfStepTail = false;
+                mDmBody.halfStepTailAge = 0.f;
+                const float prevCycle = mDmBody.cycle;
+                const float clipDur = std::max(clipDurationFor(mDmBody.lastGait, mDmBody.lastSector), 0.1f);
+                const float deltaCycle = dt / clipDur;
+                const float rawNext = prevCycle + deltaCycle;
+                mDmBody.cycle = std::fmod(rawNext, 1.0f);
+                if (deltaCycle > 0.f)
+                {
+                    mDmBody.stepAdvanced = true;
+                    mDmBody.stepPrevCycle = prevCycle;
+                    mDmBody.stepNextCycle = rawNext;
+                }
+                updateStopTarget(mDmBody.cycle, mDmBody.lastGait, mDmBody.lastMoveDirY < 0);
+            }
+            else
+            {
+                mDmBody.halfStepTail = true;
+                mDmBody.halfStepTailAge += dt;
+
+                const float prevCycle = mDmBody.cycle;
+                const float clipDur = std::max(clipDurationFor(mDmBody.lastGait, mDmBody.lastSector), 0.1f);
+                const float deltaCycle = dt / clipDur;
+                const float rawNext = prevCycle + deltaCycle;
+                const float target = mDmBody.stopTargetCycle;
+                bool finished = (target < 0.f) || (mDmBody.halfStepTailAge >= 0.65f);
+                if (!finished)
+                {
+                    const float requiredRaw = target > prevCycle ? target : (target + 1.0f);
+                    if (rawNext >= requiredRaw)
+                        finished = true;
+                }
+
+                if (deltaCycle > 0.f)
+                {
+                    mDmBody.stepAdvanced = true;
+                    mDmBody.stepPrevCycle = prevCycle;
+                    mDmBody.stepNextCycle = finished && target >= 0.f
+                        ? (target > prevCycle ? target : (target + 1.0f))
+                        : rawNext;
+                }
+
+                if (finished)
+                {
+                    mDmBody.moving = false;
+                    mDmBody.halfStepTail = false;
+                    mDmBody.halfStepTailAge = 0.f;
+                    const float landed = (target >= 0.999f || target < 0.f) ? 0.f : target;
+                    mDmBody.savedCycle = landed;
+                    mDmBody.cycle = landed;
+                    mDmBody.stopTargetCycle = -1.f;
+                    mDmBody.idleFoot = mDmBody.pendingIdleFoot;
+                    mDmBody.revertIdleTimer = mDmBody.pendingRevertTimer;
+                    mDmBody.pendingRevertTimer = -1.f;
+                    mDmBody.middleToLeftTime = 0.f;
+                    mDmBody.idleLoopTime = 0.f;
+                }
+                else
+                {
+                    mDmBody.cycle = std::fmod(rawNext, 1.0f);
+                }
+            }
+        }
+        else
+        {
+            // Standing idle: handle 2.0s Middle -> MiddleToLeft -> LeftFoot revert
+            // (server.dll FUN_224362c0 lines 101-118).
+            if (sneaking)
+            {
+                mDmBody.revertIdleTimer = -1.f;
+                if (mDmBody.idleFoot == DmIdleFoot::MiddleToLeft)
+                {
+                    mDmBody.idleFoot = DmIdleFoot::LeftFoot;
+                    mDmBody.savedCycle = 0.75f;
+                    mDmBody.middleToLeftTime = 0.f;
+                }
+            }
+            else if (mDmBody.idleFoot == DmIdleFoot::Middle && mDmBody.revertIdleTimer >= 0.f)
+            {
+                mDmBody.revertIdleTimer -= dt;
+                if (mDmBody.revertIdleTimer <= 0.f)
+                {
+                    mDmBody.revertIdleTimer = -1.f;
+                    mDmBody.idleFoot = DmIdleFoot::MiddleToLeft;
+                    mDmBody.middleToLeftTime = 0.f;
+                }
+            }
+            else if (mDmBody.idleFoot == DmIdleFoot::MiddleToLeft)
+            {
+                mDmBody.middleToLeftTime += dt;
+                float transDur = 0.5f;
+                if (mBodyAwarenessAnimation && mBodyAwarenessAnimation->hasAnimation("brutal_idle_middle_to_leftfoot"))
+                {
+                    const float s0 = mBodyAwarenessAnimation->getStartTime("brutal_idle_middle_to_leftfoot");
+                    const float s1 = mBodyAwarenessAnimation->getTextKeyTime("brutal_idle_middle_to_leftfoot", "stop");
+                    if (s1 > s0 + 0.05f)
+                        transDur = s1 - s0;
+                }
+                if (mDmBody.middleToLeftTime >= transDur)
+                {
+                    mDmBody.idleFoot = DmIdleFoot::LeftFoot;
+                    mDmBody.savedCycle = 0.75f;
+                    mDmBody.middleToLeftTime = 0.f;
+                    mDmBody.idleLoopTime = 0.f;
+                }
+            }
+        }
+
+        // 2. Body & camera yaw separation (Dark Messiah server.dll FUN_22436e10)
+        //    Legs stay planted while standing idle until angle threshold (90 deg normal,
+        //    45 deg when looking down > 60 deg) or movement/action begins.
+        if (!mDmBody.yawInitialized)
+        {
+            mDmBody.yawInitialized = true;
+            mDmBody.feetYaw = cameraYaw;
+            mDmBody.currentArmWorldYaw = cameraYaw;
+            mDmBody.turnDelta = 0.f;
+            mDmBody.turnProgress = 0.f;
+            mDmBody.turningInPlace = false;
+            mDmBody.turnAnimCycle = 0.f;
+            mDmBody.legsYawOffset = 0.f;
+            mDmBody.bodyYaw = 0.f;
+            mDmBody.armYawOffset = 0.f;
+        }
+
+        const bool canLockLegs = !lowerOverride && !mDmBody.moving && !sneaking && !mDmInput.mActionBlocked;
+        if (!canLockLegs)
+        {
+            // Player started moving, sneaking, attacking, kicking, or left ground:
+            // legs catch up quickly to camera yaw.
+            const float currentLegsWorld = wrapAnglePi(mDmBody.feetYaw + mDmBody.turnProgress);
+            mDmBody.turnDelta = 0.f;
+            mDmBody.turnProgress = 0.f;
+            mDmBody.turningInPlace = false;
+            mDmBody.turnAnimCycle = 0.f;
+            if (lowerOverride || dt <= 0.f)
+                mDmBody.feetYaw = cameraYaw;
+            else
+            {
+                const float diff = wrapAnglePi(cameraYaw - currentLegsWorld);
+                const float alpha = 1.f - std::exp(-18.f * dt);
+                mDmBody.feetYaw = wrapAnglePi(currentLegsWorld + diff * alpha);
+                if (std::abs(wrapAnglePi(cameraYaw - mDmBody.feetYaw)) < 0.002f)
+                    mDmBody.feetYaw = cameraYaw;
+            }
+        }
+        else
+        {
+            const float normalTurnThresh = osg::DegreesToRadians(90.f);     // mm_player_angle_for_turn
+            const float specialPitchThresh = osg::DegreesToRadians(60.f);   // mm_player_pitch_for_special_turn
+            const float specialTurnThresh = osg::DegreesToRadians(45.f);    // mm_player_angle_for_special_turn
+            const float maxAngleNoTurn = osg::DegreesToRadians(100.f);      // mm_player_max_angle_no_turn
+            constexpr float timeToTurn = 0.5f;                                  // mm_player_time_to_turn
+            constexpr float timeToTurnFast = 0.1f;                              // mm_player_time_to_turn_fast
+
+            float angleDiff = wrapAnglePi(cameraYaw - mDmBody.feetYaw);
+            const float absDiff = std::abs(angleDiff);
+            if (!mDmBody.turningInPlace)
+            {
+                const float thresh = cameraPitch > specialPitchThresh ? specialTurnThresh : normalTurnThresh;
+                if (absDiff >= thresh)
+                {
+                    mDmBody.turnDelta = angleDiff;
+                    mDmBody.turnProgress = 0.f;
+                    mDmBody.turnAnimCycle = 0.f;
+                    mDmBody.turningInPlace = true;
+                    mDmBody.turnRight = angleDiff > 0.f;
+                }
+            }
+            else
+            {
+                // Keep tracking further camera rotation in the same turn direction (FUN_22436e10 lines 129-165).
+                const bool reversed = angleDiff * mDmBody.turnDelta < 0.f;
+                const bool caughtUp = reversed || std::abs(angleDiff) < std::abs(mDmBody.turnProgress);
+                if (caughtUp)
+                    mDmBody.turnDelta = mDmBody.turnProgress;
+                else
+                    mDmBody.turnDelta = angleDiff;
+
+                const float turnDur = absDiff < maxAngleNoTurn ? timeToTurn : timeToTurnFast;
+                if (!caughtUp)
+                {
+                    mDmBody.turnProgress += (dt / turnDur) * mDmBody.turnDelta;
+                    if (std::abs(mDmBody.turnProgress) > std::abs(mDmBody.turnDelta))
+                        mDmBody.turnProgress = mDmBody.turnDelta;
+                }
+
+                const float ratio = std::abs(mDmBody.turnDelta) > 1e-4f
+                    ? std::clamp(mDmBody.turnProgress / mDmBody.turnDelta, 0.f, 1.f)
+                    : 1.f;
+                if (ratio > mDmBody.turnAnimCycle)
+                    mDmBody.turnAnimCycle = ratio;
+
+                if (std::abs(mDmBody.turnProgress) >= std::abs(mDmBody.turnDelta))
+                {
+                    mDmBody.feetYaw = wrapAnglePi(mDmBody.feetYaw + mDmBody.turnDelta);
+                    mDmBody.turnDelta = 0.f;
+                    mDmBody.turnProgress = 0.f;
+                    mDmBody.turningInPlace = false;
+                    mDmBody.turnAnimCycle = 0.f;
+                }
+            }
+        }
+
+        const float currentLegsWorld = wrapAnglePi(mDmBody.feetYaw + mDmBody.turnProgress);
+        const float legsOffset = wrapAnglePi(cameraYaw - currentLegsWorld);
+        mDmBody.legsYawOffset = legsOffset;
+
+        // Upper torso traces camera up to Dark Messiah's player_basic.mdl body_yaw range (+-47.71 deg).
+        const float maxBodyYaw = osg::DegreesToRadians(47.71f);
+        mDmBody.bodyYaw = std::clamp(legsOffset, -maxBodyYaw, maxBodyYaw);
+
+        // 3. First-person arms yaw follow (Dark Messiah server.dll FUN_223dc520)
+        const float targetArmFactor = targetFirstPersonArmYawFactor();
+        mDmBody.armYawFactor = targetArmFactor;
+        const float targetArmWorldYaw = wrapAnglePi(currentLegsWorld + legsOffset * targetArmFactor);
+        const float armInterpRate = targetArmFactor >= 0.999f ? 32.f : 20.f;
+        const float armDelta = wrapAnglePi(targetArmWorldYaw - mDmBody.currentArmWorldYaw);
+        const float armAlpha = dt > 0.f ? (1.f - std::exp(-armInterpRate * dt)) : 1.f;
+        mDmBody.currentArmWorldYaw = wrapAnglePi(mDmBody.currentArmWorldYaw + armDelta * armAlpha);
+        const float rawArmOffset = wrapAnglePi(cameraYaw - mDmBody.currentArmWorldYaw);
+        const float maxArmYawOffset = osg::DegreesToRadians(45.f);
+        mDmBody.armYawOffset = std::abs(rawArmOffset) > 1e-4f
+            ? std::clamp(rawArmOffset, -maxArmYawOffset, maxArmYawOffset)
+            : 0.f;
     }
 
     osg::Vec3f NpcAnimation::runAnimation(float timepassed)
@@ -2321,8 +5462,8 @@ namespace MWRender
         updateBodyRaceOverride();
 
         restoreTransientPose();
-        prewarmBloodDecals();
-        updateCutBloodFlow(timepassed);
+        updateDismembermentState(timepassed);
+        updateWeaponBlood(timepassed);
         if(mDecapitationRenderPrewarm)
         {
             mDecapitationRenderPrewarm->update();
@@ -2331,13 +5472,16 @@ namespace MWRender
             else if(mDecapitationRenderPrewarm->timedOut())
             {++mDecapitationWarmTimedOut;mDecapitationRenderPrewarm.reset();}
         }
-        if(mDecapitation && (!Settings::game().mBrutalDismemberment || !Settings::game().mBrutalRagdoll || !mPtr.getClass().getNpcStats(mPtr).isDead()))
-            setHeadSevered(false);
-        if(mBisection && (!Settings::game().mBrutalDismemberment || !Settings::game().mBrutalRagdoll || !mPtr.getClass().getNpcStats(mPtr).isDead()))
-            setTorsoSevered(false);
-        if(mLimbSevering && (!Settings::game().mBrutalDismemberment || !Settings::game().mBrutalRagdoll || !mPtr.getClass().getNpcStats(mPtr).isDead()))
-            setLimbsSevered(0);
         osg::Vec3f ret = Animation::runAnimation(timepassed);
+        if (mViewMode == VM_FirstPerson && !useFullBodyFirstPerson())
+        {
+            const auto* state = mObjectRoot->getStateSet();
+            const bool overlay = state && state->useRenderBinDetails() && state->getBinName() == "DepthClear";
+            if (overlay == (isPlaying("brutal_backstab_out") || isPlayingGroundFinisher() || isPlayingSwimArms()))
+                setRenderBin();
+        }
+        updateNpcGuardPose(timepassed);
+        updateNpcTwoHandGuardPose(timepassed);
 
         mHeadAnimationTime->update(timepassed);
 
@@ -2348,28 +5492,158 @@ namespace MWRender
             else
                 mAimingFactor = std::max(0.f, mAimingFactor - timepassed * 0.5f);
 
-            float rotateFactor = useFullBodyFirstPerson() || MWMechanics::brutalDmFirstPerson()
+            const bool dmFirstPerson = mNpcType != Type_Werewolf && MWMechanics::brutalDmFirstPerson();
+            float rotateFactor = useFullBodyFirstPerson() || dmFirstPerson
                 ? 1.f
                 : 0.75f + 0.25f * mAimingFactor;
 
             mFirstPersonNeckController->setRotate(
-                osg::Quat(mPtr.getRefData().getPosition().rot[0] * rotateFactor, osg::Vec3f(-1, 0, 0)));
-            mFirstPersonNeckController->setOffset(useFullBodyFirstPerson() ? osg::Vec3f() : mFirstPersonOffset);
+                osg::Quat(mGroundFinisherPitch.value_or(mPtr.getRefData().getPosition().rot[0] * rotateFactor),
+                    osg::Vec3f(-1, 0, 0)));
             if (useFullBodyFirstPerson())
+            {
+                resetDmBodyState();
+                mSwimCameraPivotBlend = 0.f;
+                mArmPitchFactor = 1.f;
+                mArmPitchFactorInitialized = false;
+                mFirstPersonNeckController->setPivotTarget(nullptr, 0.f);
+                mFirstPersonNeckController->setPostPivotOffset(osg::Vec3f());
                 mFirstPersonNeckController->setRotationPivot(
                     osg::Vec3f(0.f, Settings::game().mFirstPersonBodyForward.get(), 124.f + mFirstPersonOffset.z()));
-            else if (MWMechanics::brutalDmFirstPerson())
+                for (auto& ctrl : mFirstPersonArmPitchControllers)
+                    if (ctrl)
+                        ctrl->setEnabled(false);
+            }
+            else if (dmFirstPerson)
             {
                 // The imported rig supplies its source-derived base eye. CameraAdd
-                // is an absolute offset about this pivot, including during pitch.
-                if (const auto* pivot = dynamic_cast<const osg::MatrixTransform*>(getNode("Brutal Camera Pivot")))
-                    mFirstPersonNeckController->setRotationPivot(pivot->getMatrix().getTrans());
+                // is an absolute offset about this pivot on land, including during pitch.
+                // While swimming, pitch around the eye node itself so looking down on
+                // the surface does not dip the eye below the water plane; arms rotate
+                // around the same pivot and stay identically framed.
+                const auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+                const MWBase::World* world = MWBase::Environment::get().getWorld();
+                const bool swimPivot = !stats.isDead() && world->isSwimming(mPtr) && !world->isFlying(mPtr);
+                constexpr float blendDuration = 0.25f;
+                const float step = std::max(0.f, timepassed) / blendDuration;
+                mSwimCameraPivotBlend = swimPivot ? std::min(1.f, mSwimCameraPivotBlend + step)
+                                                  : std::max(0.f, mSwimCameraPivotBlend - step);
+                const float w = mSwimCameraPivotBlend * mSwimCameraPivotBlend * (3.f - 2.f * mSwimCameraPivotBlend);
+                if (useStableCrossbowCamera())
+                {
+                    const osg::Vec3f pivot = mStableCrossbowEyeLocal - sCrossbowDmPivotDelta;
+                    const float pitch = mGroundFinisherPitch.value_or(mPtr.getRefData().getPosition().rot[0]);
+                    const osg::Quat rot(pitch, osg::Vec3f(-1, 0, 0));
+                    const osg::Vec3f rotatedEye
+                        = (mStableCrossbowEyeLocal - pivot) * osg::Matrixf::rotate(rot) + pivot;
+                    const float swimLift = (w > 0.f && rotatedEye.z() < mStableCrossbowEyeLocal.z())
+                        ? (mStableCrossbowEyeLocal.z() - rotatedEye.z()) * w
+                        : 0.f;
+                    mFirstPersonNeckController->setRotationPivot(pivot);
+                    mFirstPersonNeckController->setPostPivotOffset(osg::Vec3f(
+                        sCrossbowDmEyeXY.x() - mStableCrossbowEyeLocal.x(),
+                        sCrossbowDmEyeXY.y() - mStableCrossbowEyeLocal.y(),
+                        swimLift));
+                    mFirstPersonNeckController->setPivotTarget(nullptr, 0.f);
+                }
+                else
+                {
+                    if (const auto* pivot = dynamic_cast<const osg::MatrixTransform*>(getNode("Brutal Camera Pivot")))
+                        mFirstPersonNeckController->setRotationPivot(pivot->getMatrix().getTrans());
+                    mFirstPersonNeckController->setPostPivotOffset(osg::Vec3f());
+                    mFirstPersonNeckController->setPivotTarget(getNode("Camera"), w);
+                }
+
+                updateDmBodyMechanics(timepassed);
+
+                const float pitch = mPtr.getRefData().getPosition().rot[0];
+                const float target = targetFirstPersonArmPitchFactor(pitch);
+                if (!mArmPitchFactorInitialized)
+                {
+                    mArmPitchFactor = target;
+                    mArmPitchFactorInitialized = true;
+                }
+                else
+                {
+                    // Smooth exponential blend between passive/idle look-down attenuation (0.4)
+                    // and active aim/attack pitch (1.0) without abrupt velocity knees.
+                    const float rate = target > mArmPitchFactor ? 10.f : 5.f;
+                    const float alpha = 1.f - std::exp(-rate * std::max(0.f, timepassed));
+                    mArmPitchFactor += (target - mArmPitchFactor) * alpha;
+                    if (std::abs(target - mArmPitchFactor) < 1e-3f)
+                        mArmPitchFactor = target;
+                }
+                const float deltaPitch = -(1.f - mArmPitchFactor) * pitch;
+                const float armYaw = mDmBody.active ? mDmBody.armYawOffset : 0.f;
+                const bool rotateArms = std::abs(deltaPitch) > 1e-4f || std::abs(armYaw) > 1e-4f;
+                // First undo camera pitch in actor-local X, then lag arms around vertical Z.
+                const osg::Quat armAdjust
+                    = osg::Quat(deltaPitch, osg::Vec3f(-1, 0, 0)) * osg::Quat(armYaw, osg::Vec3f(0, 0, 1));
+                for (auto& ctrl : mFirstPersonArmPitchControllers)
+                {
+                    if (!ctrl)
+                        continue;
+                    ctrl->setEnabled(rotateArms);
+                    if (rotateArms)
+                        ctrl->setRotate(armAdjust);
+                }
+            }
+            else
+            {
+                resetDmBodyState();
+                mSwimCameraPivotBlend = 0.f;
+                mArmPitchFactor = 1.f;
+                mArmPitchFactorInitialized = false;
+                mFirstPersonNeckController->setPivotTarget(nullptr, 0.f);
+                mFirstPersonNeckController->setPostPivotOffset(osg::Vec3f());
+                for (auto& ctrl : mFirstPersonArmPitchControllers)
+                    if (ctrl)
+                        ctrl->setEnabled(false);
             }
         }
 
-        if (!mBodyAwareness)
+        if (!mBodyAwareness || mShadowOnly)
             WeaponAnimation::configureControllers(mPtr.getRefData().getPosition().rot[0] + getBodyPitchRadians());
         syncBodyAwareness(timepassed);
+        if (mFirstPersonNeckController)
+        {
+            // The eye and the arms move together with the visible torso.
+            // (liveBodyEyeOffset() is added by the controller itself during traversal.)
+            auto offset = mFirstPersonOffset;
+            offset.z() += mPtr.getClass().getCreatureStats(mPtr).mBrutalBackstabEyeLift;
+            offset.z() -= mGroundFinisherLowering;
+            mFirstPersonNeckController->setOffset(useFullBodyFirstPerson() ? osg::Vec3f() : offset);
+        }
+        if (mViewMode == VM_FirstPerson && !mBodyAwareness && mObjectParts[ESM::PRT_Shield] && carriesLeftWeapon())
+        {
+            // Hide the equipped offhand mesh while the open left hand reaches
+            // for the NPC. The mount and inventory slot stay active.
+            const auto past = [this](std::string_view group, std::string_view key) {
+                const float marker = getTextKeyTime(key);
+                return marker >= 0.f && getCurrentTime(group) >= marker;
+            };
+            const bool hidden = isPlaying("brutal_backstab_idle")
+                || past("brutal_backstab_in", "brutal_backstab_in: hide offhand")
+                || (isPlaying("brutal_backstab_out") && !past("brutal_backstab_out", "brutal_backstab_out: show offhand"))
+                || (isPlaying("brutal_backstab_cancel")
+                    && !past("brutal_backstab_cancel", "brutal_backstab_cancel: show offhand"));
+            mObjectParts[ESM::PRT_Shield]->getNode()->setNodeMask(hidden ? 0u : ~0u);
+        }
+        if (mViewMode == VM_FirstPerson && !mBodyAwareness && mObjectParts[ESM::PRT_Weapon])
+        {
+            // Dark Messiah hides the right dagger off-screen during the dual-dagger
+            // ground impale (events 2157/2167) so the open right palm drives the
+            // left dagger's pommel straight down into the victim.
+            const auto past = [this](std::string_view key) {
+                const float marker = getTextKeyTime(key);
+                return marker >= 0.f && getCurrentTime("brutal_ground_finisher") >= marker;
+            };
+            const bool hidden = mViewmodelSet == BrutalViewmodel_Dagger
+                && isPlaying("brutal_ground_finisher")
+                && past("brutal_ground_finisher: hide mainhand")
+                && !past("brutal_ground_finisher: show mainhand");
+            mObjectParts[ESM::PRT_Weapon]->getNode()->setNodeMask(hidden ? 0u : ~0u);
+        }
 
         updateRagdollGarmentCoverage(timepassed);
         updateRagdollGarmentAudit(timepassed);
@@ -2385,6 +5659,13 @@ namespace MWRender
         if(mBodyAwarenessAnimation)
             return mBodyAwarenessAnimation->getPartForNodePath(path);
         return -1;
+    }
+
+    osg::Node* NpcAnimation::getPartNode(ESM::PartReferenceType part) const
+    {
+        if (part < 0 || part >= ESM::PRT_Count || !mObjectParts[part])
+            return nullptr;
+        return mObjectParts[part]->getNode().get();
     }
 
     std::map<std::string, osg::Vec3f> NpcAnimation::getFootGeometryForAudit(const osg::Vec3f& normal) const
@@ -2433,6 +5714,39 @@ namespace MWRender
     NpcAnimation::WeaponGripGeometry NpcAnimation::getWeaponGripGeometryForAudit() const
     {
         WeaponGripGeometry result;
+        const auto* leftItem = mObjectParts[ESM::PRT_Shield].get();
+        result.leftItemVisible = leftItem && leftItem->getNode()->getNodeMask() != 0u;
+        if (mViewmodelSet == BrutalViewmodel_Bow && mArrowMount && mAmmunition)
+        {
+            const auto arrow = mAmmunition->getNode();
+            const auto paths = arrow->getParentalNodePaths();
+            const auto nock = getBowNockWorld();
+            const auto left = getBoneWorldMatrix("Bip01 L Hand");
+            if (!paths.empty() && nock && left)
+            {
+                const osg::Matrixf arrowWorld = osg::computeLocalToWorld(paths.front());
+                result.roots["arrowNock"] = osg::Matrixf::translate(0.f, mNockedArrowBack, 0.f) * arrowWorld;
+                result.roots["bowNock"] = osg::Matrixf::translate(*nock);
+                result.roots["bowRest"] = osg::Matrixf::translate(mArrowMount->mRest * *left);
+            }
+        }
+        if (mViewmodelSet == BrutalViewmodel_Bow && !mBowstringMorphs.empty())
+        {
+            const auto& bm = mBowstringMorphs.front();
+            osg::ref_ptr<SceneUtil::MorphGeometry> geom;
+            if (bm.mGeometry.lock(geom) && bm.mLiveOffsets && !bm.mVertices.empty()
+                && geom->getMorphTargetList().size() >= 2)
+            {
+                const auto mpaths = geom->getParentalNodePaths();
+                if (!mpaths.empty())
+                {
+                    const float w = geom->getMorphTarget(1).getWeight();
+                    const osg::Vec3f localNock = bm.mRestNock + bm.mLastAppliedPull * w;
+                    const osg::Matrixf morphWorld = osg::computeLocalToWorld(mpaths.front());
+                    result.roots["bowstringNock"] = osg::Matrixf::translate(localNock * morphWorld);
+                }
+            }
+        }
         const std::function<std::optional<osg::Matrixf>(std::string_view)> boneWorld
             = [&](std::string_view name) { return getBoneWorldMatrix(name); };
         for (const auto& [name, part] : { std::pair{ "leftHand", ESM::PRT_LHand },
@@ -2472,6 +5786,86 @@ namespace MWRender
             }
         }
         return result;
+    }
+
+    namespace
+    {
+        // A point-to-triangle query with the eye translated to the origin.
+        double eyeDistanceSquared(const osg::Vec3d& a, const osg::Vec3d& b, const osg::Vec3d& c)
+        {
+            const osg::Vec3d normal = (b - a) ^ (c - a);
+            const double areaSquared = normal.length2();
+            if (areaSquared > 1e-12 && (((b - a) ^ -a) * normal) >= 0.
+                && (((c - b) ^ -b) * normal) >= 0. && (((a - c) ^ -c) * normal) >= 0.)
+            {
+                const double plane = a * normal;
+                return plane * plane / areaSquared;
+            }
+            const auto edgeDistance = [](const osg::Vec3d& start, const osg::Vec3d& end) {
+                const osg::Vec3d edge = end - start;
+                const double along = std::clamp(-(start * edge) / std::max(edge.length2(), 1e-12), 0., 1.);
+                return (start + edge * along).length2();
+            };
+            return std::min({ edgeDistance(a, b), edgeDistance(b, c), edgeDistance(c, a) });
+        }
+
+        double eyeSolidAngle(const osg::Vec3d& a, const osg::Vec3d& b, const osg::Vec3d& c)
+        {
+            const double la = a.length(), lb = b.length(), lc = c.length();
+            return 2. * std::atan2(a * (b ^ c), la * lb * lc + (a * b) * lc + (b * c) * la + (c * a) * lb);
+        }
+    }
+
+    std::map<std::string, double> NpcAnimation::getDeathCameraClearanceForAudit(const osg::Vec3f& eye) const
+    {
+        if (!mPlayerDeathView)
+            return {};
+
+        double closest = std::numeric_limits<double>::infinity();
+        int nearestPart = -1;
+        std::size_t triangles = 0, insideParts = 0, unsupported = 0;
+        const std::function<std::optional<osg::Matrixf>(std::string_view)> bones
+            = [this](std::string_view name) { return getBoneWorldMatrix(name); };
+        for (std::size_t index = 0; index < std::size(mObjectParts); ++index)
+        {
+            const auto& part = mObjectParts[index];
+            if (!part || !part->getNode()->getNodeMask())
+                continue;
+            std::vector<DecapitationGeometry::Snapshot> snapshots;
+            DecapitationGeometry::SnapshotVisitor visitor(snapshots, bones, osg::Matrixf(), false);
+            visitor.setNodeMaskOverride(0u);
+            visitor.snapshot(part->getNode());
+            unsupported += visitor.failed;
+            double solidAngle = 0.;
+            for (const auto& snapshot : snapshots)
+            {
+                const auto* vertices = dynamic_cast<const osg::Vec3Array*>(snapshot.geometry->getVertexArray());
+                if (!vertices)
+                {
+                    ++unsupported;
+                    continue;
+                }
+                osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> faces;
+                snapshot.geometry->accept(faces);
+                for (const auto& face : faces.triangles)
+                {
+                    const osg::Vec3d a = osg::Vec3d((*vertices)[face[0]]) - osg::Vec3d(eye);
+                    const osg::Vec3d b = osg::Vec3d((*vertices)[face[1]]) - osg::Vec3d(eye);
+                    const osg::Vec3d c = osg::Vec3d((*vertices)[face[2]]) - osg::Vec3d(eye);
+                    const double distance = eyeDistanceSquared(a, b, c);
+                    if (distance < closest)
+                    {
+                        closest = distance;
+                        nearestPart = static_cast<int>(index);
+                    }
+                    solidAngle += eyeSolidAngle(a, b, c);
+                    ++triangles;
+                }
+            }
+            insideParts += std::abs(solidAngle) > 2. * osg::PI;
+        }
+        return { { "surfaceDistance", std::sqrt(closest) }, { "nearestPart", nearestPart },
+            { "triangles", triangles }, { "insideParts", insideParts }, { "unsupported", unsupported } };
     }
 
     std::map<std::string, osg::Vec3f> NpcAnimation::getShieldGeometryForAudit() const
@@ -2518,15 +5912,13 @@ namespace MWRender
         const auto* root = ammunition ? mAmmunition.get() : mObjectParts[part].get();
         if (!root || (!ammunition && mPartModels[part].empty()))
             return {};
+        const auto& inventory = mPtr.getClass().getInventoryStore(mPtr);
+        const auto item = inventory.getSlot(slot);
+        if (item == inventory.end())
+            return {};
         auto saved = std::make_shared<ESM::ReleasedEquipmentState>();
         if (ammunition)
-        {
-            const auto& inventory = mPtr.getClass().getInventoryStore(mPtr);
-            const auto item = inventory.getSlot(slot);
-            if (item == inventory.end())
-                return {};
             saved->mModel = item->getClass().getCorrectedModel(*item).value();
-        }
         else
             saved->mModel = mPartModels[part];
         saved->mMass = mass;
@@ -2543,7 +5935,12 @@ namespace MWRender
             };
         ReleasedEquipmentCapture capture(*saved, root->getNode(),
             !ammunition && mAmmunition ? mAmmunition->getNode().get() : nullptr, itemRoot, bones,
-            mPtr.getRefData().getBaseNode());
+            mPtr.getRefData().getBaseNode(), item->getType() == ESM::Light::sRecordId);
+        // The dropped shield is restored from its own model. Projectiles stuck
+        // to the actor's shield are separate visual attachments.
+        if (left)
+            for (const auto& stuck : mStuckProjectiles)
+                capture.excludeAttachment(stuck.mNode.get());
         capture.snapshot();
         maxWorldVertexError = capture.maxWorldVertexError;
         if (!saved->valid())
@@ -2552,6 +5949,15 @@ namespace MWRender
             throw std::runtime_error("Equipped item continuity error " + std::to_string(maxWorldVertexError)
                 + " exceeds 0.001 world units");
         return saved;
+    }
+
+    osg::Matrixf NpcAnimation::getShieldReleaseTransform(const osg::Matrixf& releasedRoot) const
+    {
+        const auto* shield = mObjectParts[ESM::PRT_Shield].get();
+        if (!shield)
+            return {};
+        return osg::computeLocalToWorld(releasedEquipmentPath(shield->getNode(), mPtr.getRefData().getBaseNode()))
+            * osg::Matrixd::inverse(osg::Matrixd(releasedRoot));
     }
 
     bool NpcAnimation::getReleasedEquipmentOwnerIsLeft(int slot) const
@@ -2654,14 +6060,25 @@ namespace MWRender
 
     bool NpcAnimation::setHeadSevered(bool severed)
     {
-        if (!severed) { mDecapitation.reset(); return true; }
-        if (mBisection || mLimbSevering) return false;
-        if (mDecapitation) return true;
-        int previous=mDecapitationFailure;
-        bool result=rebuildSeveredHead();
-        if (!result && previous!=mDecapitationFailure)
-            Log(Debug::Warning)<<"Procedural head separation unavailable, stage "<<mDecapitationFailure;
-        return result;
+        if (!severed)
+        {
+            mDecapitationReplacedParts.fill(false);
+            const bool ok = ActorAnimation::setHeadSevered(false);
+            if (mLimbSevering)
+                rebuildSeveredLimbs(mLimbSevering->mask);
+            return ok;
+        }
+        const bool hadDecap = bool(mDecapitation);
+        if (!ActorAnimation::setHeadSevered(true))
+            return false;
+        if (!hadDecap && mLimbSevering)
+        {
+            // Reconcile shared seamless torso meshes (e.g. Better Bodies / Robert's Bodies)
+            // now owned by mDecapitation and apply head-bone freezing to limb surfaces.
+            if (!rebuildSeveredLimbs(mLimbSevering->mask))
+                syncDismembermentBoneOverrides();
+        }
+        return true;
     }
 
     bool NpcAnimation::canSeverLegs() const
@@ -2672,31 +6089,42 @@ namespace MWRender
             && inventory.getSlot(MWWorld::InventoryStore::Slot_Robe) == inventory.end();
     }
 
-    unsigned NpcAnimation::getSeveredLimbsMask() const
-    {
-        return mLimbSevering ? mLimbSevering->mask : 0u;
-    }
-
     bool NpcAnimation::setLimbsSevered(unsigned mask)
     {
-        if (mask & ~15u) return false;
         if (mask == 0)
         {
-            if (mLimbSevering) clearCutBloodFlow();
-            mLimbSevering.reset();
             mLimbReplacedParts.fill(false);
-            mLimbSeveringFailure = 0;
-            return true;
+            const bool ok = ActorAnimation::setLimbsSevered(0);
+            if (mDecapitation)
+            {
+                for (auto& [node, _] : mDecapitation->originals)
+                    node->setNodeMask(0);
+                syncDismembermentBoneOverrides();
+            }
+            return ok;
         }
-        if (mask == getSeveredLimbsMask()) return true;
-        return rebuildSeveredLimbs(mask);
+        return ActorAnimation::setLimbsSevered(mask);
+    }
+
+    unsigned NpcAnimation::getLimbReplacedPartMask() const
+    {
+        unsigned replacedPartMask = 0;
+        for (unsigned part = 0; part < ESM::PRT_Count; ++part)
+            if (mLimbReplacedParts[part])
+                replacedPartMask |= 1u << part;
+        return replacedPartMask;
+    }
+
+    bool NpcAnimation::canPrewarmDecapitationMaterial() const
+    {
+        return mPtr != MWMechanics::getPlayer() && !mBodyAwareness && mViewMode == VM_Normal;
     }
 
     bool NpcAnimation::rebuildSeveredLimbs(unsigned mask)
     {
         const auto started = std::chrono::steady_clock::now();
         mLimbSeveringFailure = 1;
-        if (!mask || (mask & ~15u) || mDecapitation || mBisection || mPtr == MWMechanics::getPlayer()
+        if (!mask || (mask & ~15u) || mBisection || mPtr == MWMechanics::getPlayer()
             || mBodyAwareness || mNpcType == Type_Werewolf || mViewMode != VM_Normal
             || ((mask & 3u) && !mLimbSevering && !canSeverLegs())) return false;
         const auto& nodes = getNodeMap();
@@ -2710,7 +6138,7 @@ namespace MWRender
             if (found == liveNodes->end() || !found->second.lock(node)) return {};
             const auto paths = node->getParentalNodePaths();
             if (paths.empty()) return {};
-            return osg::computeLocalToWorld(paths.front());
+            return SceneUtil::computeLocalToWorldUnmasked(paths.front());
         };
         const auto descendant = [&](std::string_view name, std::string_view ancestor) {
             const auto found = nodes.find(std::string(name));
@@ -2748,8 +6176,11 @@ namespace MWRender
         };
         const LimbSeveringGeometry::BoneTargets distalTargets = [&](std::string_view name) {
             unsigned targets = 0;
-            for (const auto& cut : cuts)
-                if (!Misc::StringUtils::ciEqual(name, cut.child) && descendant(name, cut.child)) targets |= cut.bit;
+            for (std::size_t i = 0; i < cuts.size(); ++i)
+                if (descendant(name, nextBones[i])
+                    || (cuts[i].bit == 1u && Misc::StringUtils::ciEqual(name, "Left Ankle"))
+                    || (cuts[i].bit == 2u && Misc::StringUtils::ciEqual(name, "Right Ankle")))
+                    targets |= cuts[i].bit;
             return targets;
         };
         // Reconstruct each original joint while rebuilding equipment on an already
@@ -2766,6 +6197,13 @@ namespace MWRender
                             *result *= osg::Matrixf::inverse(*actual) * previous.childInParent * *parent;
                         break;
                     }
+            if (result && mDecapitation && descendant(name, mDecapitation->headBone))
+            {
+                const auto actualHead = liveBones(mDecapitation->headBone);
+                const auto neck = liveBones(mDecapitation->neckBone);
+                if (actualHead && neck)
+                    *result *= osg::Matrixf::inverse(*actualHead) * mDecapitation->headInNeck * *neck;
+            }
             return result;
         };
         for (std::size_t i = 0; i < cuts.size(); ++i)
@@ -2776,9 +6214,26 @@ namespace MWRender
             cut.normal = posedBones(nextBones[i])->getTrans() - cut.childWorld.getTrans();
             cut.length = cut.normal.normalize();
             if (cut.length < .1f) return false;
-            // The cut lies just inside the calf/upper arm. This includes modular
-            // skin and armor whose proximal end is exactly on the joint seam.
-            cut.distance = std::clamp(cut.length * .075f, .75f, 2.5f);
+            // Place leg cuts just below the knee joint and arm cuts near mid-bicep
+            // below the oblique shoulder/armpit seam so torso armholes stay intact
+            // and the upper arm forms a closed cylindrical cross-section.
+            // On a lying ragdoll whose knee is deeply flexed, shift the shin plane
+            // slightly distal so it clears the bent kneecap and folded thigh skin.
+            if (cut.bit & 12u)
+                cut.distance = std::clamp(cut.length * .48f, 3.f, 16.f);
+            else
+            {
+                osg::Vec3f thighDir = cut.childWorld.getTrans() - cut.parentWorld.getTrans();
+                float fraction = .075f;
+                float maxDist = 2.5f;
+                if (thighDir.normalize() > .1f)
+                {
+                    const float bend = std::clamp((.7f - (thighDir * cut.normal)) / .7f, 0.f, 1.f);
+                    fraction = .075f + .165f * bend;
+                    maxDist = 2.5f + 3.5f * bend;
+                }
+                cut.distance = std::clamp(cut.length * fraction, .75f, maxDist);
+            }
             if (mLimbSevering)
                 for (const auto& previous : mLimbSevering->cuts)
                     if (previous.bit == cut.bit) cut.distance = previous.distance;
@@ -2789,6 +6244,47 @@ namespace MWRender
             mLimbSeveringFailure = 2;
             std::vector<DecapitationGeometry::Snapshot> snapshots;
             std::array<bool, ESM::PRT_Count> replaced{};
+            const auto hasClippableLimbVertices = [&](const DecapitationGeometry::RetainedRigVisitor& retained,
+                                                      osg::Node* partNode) -> bool {
+                for (const auto& [rig, path] : retained.rigs)
+                {
+                    const auto srcGeom = rig->getSourceGeometry();
+                    const auto* verts = srcGeom ? dynamic_cast<const osg::Vec3Array*>(srcGeom->getVertexArray()) : nullptr;
+                    const std::size_t count = verts ? verts->size() : 0;
+                    if (count == 0)
+                        continue;
+                    std::vector<unsigned> owners(count, 0u);
+                    for (const auto& name : rig->getInfluencingBoneNames())
+                    {
+                        const unsigned r = boneRegion(name);
+                        for (unsigned idx : rig->getVerticesInfluencedBy(name))
+                            if (idx < count)
+                                owners[idx] |= 1u << r;
+                    }
+                    for (std::size_t ci = 0; ci < cuts.size(); ++ci)
+                    {
+                        const unsigned regionBit = 1u << (ci + 1);
+                        if (cuts[ci].bit & 12u)
+                        {
+                            for (std::size_t vi = 0; vi < count; ++vi)
+                                if ((owners[vi] & regionBit) && !(owners[vi] & 1u))
+                                    return true;
+                        }
+                        else
+                        {
+                            for (std::size_t vi = 0; vi < count; ++vi)
+                                if (owners[vi] & regionBit)
+                                    return true;
+                        }
+                    }
+                }
+                const auto paths = partNode->getParentalNodePaths();
+                if (!paths.empty())
+                    for (const auto* node : paths.front())
+                        if (boneRegion(node->getName()) != 0)
+                            return true;
+                return false;
+            };
             for (int part = 0; part < ESM::PRT_Count; ++part)
             {
                 if (!mObjectParts[part] || part == ESM::PRT_Head || part == ESM::PRT_Hair
@@ -2806,6 +6302,16 @@ namespace MWRender
                 if (!paths.empty())
                     for (const auto* node : paths.front()) if (boneTargets(node->getName())) relevant = true;
                 if (!relevant) continue;
+                if (mDecapitation && mDecapitationReplacedParts[part])
+                {
+                    // Seamless torso skin (e.g. Better Bodies / Robert's Bodies Tri Chest)
+                    // is owned by mDecapitation for the neck cut and freezes severed shoulder
+                    // weights via ArticulatedSource::limbOverrides. Only reject if the same
+                    // mesh also spans dedicated unblended limb geometry across a limb cut.
+                    if (hasClippableLimbVertices(retained, mObjectParts[part]->getNode()))
+                        return false;
+                    continue;
+                }
                 const std::size_t first = snapshots.size();
                 DecapitationGeometry::SnapshotVisitor visitor(snapshots, posedBones, osg::Matrixf::identity(), false);
                 visitor.snapshot(mObjectParts[part]->getNode());
@@ -2813,6 +6319,7 @@ namespace MWRender
                 for (std::size_t i = first; i < snapshots.size(); ++i)
                 {
                     auto& snapshot = snapshots[i];
+                    snapshot.part = part;
                     if (dynamic_cast<SceneUtil::RigGeometry*>(snapshot.sourceDrawable.get())) continue;
                     for (auto node = snapshot.sourcePath.rbegin(); node != snapshot.sourcePath.rend(); ++node)
                         if (const auto actual = liveBones((*node)->getName()))
@@ -2839,10 +6346,10 @@ namespace MWRender
                 Log(Debug::Warning) << "Procedural limb separation unavailable, stage " << mLimbSeveringFailure;
                 return false;
             }
-            transferBloodDecalsToLimbs(*prepared);
             for (const auto& region : prepared->regions) mResourceSystem->getSceneManager()->recreateShaders(region);
             for (const auto& cut : prepared->cuts)
                 for (const auto& cap : cut.caps) mResourceSystem->getSceneManager()->recreateShaders(cap);
+            transferBloodDecalsToLimbs(*prepared, true);
             prepared->prepareDrawBuffers();
             // Stage every attachment while hidden. Allocation or attachment
             // failure destroys only this candidate; the old visible state remains.
@@ -2864,6 +6371,9 @@ namespace MWRender
                     || !nodes.at(cut.child)->addChild(cut.caps[1])) return false;
             }
             if (mLimbSevering) mLimbSevering->restore();
+            if (mDecapitation)
+                for (auto& [node, _] : mDecapitation->originals)
+                    node->setNodeMask(0);
             clearRagdollGarmentCoverage();
             for (auto& [node, oldMask] : prepared->originals)
             {
@@ -2879,6 +6389,7 @@ namespace MWRender
             mLimbReplacedParts = replaced;
             mLimbSevering = std::move(prepared);
             mLimbSeveringFailure = 0;
+            syncDismembermentBoneOverrides();
             return true;
         }
         catch (const std::exception& error)
@@ -2886,70 +6397,6 @@ namespace MWRender
             Log(Debug::Warning) << "Procedural limb separation rejected: " << error.what();
             return false;
         }
-    }
-
-    std::map<std::string, double> NpcAnimation::getLimbSeveringStats() const
-    {
-        std::map<std::string, double> out{ { "mask", getSeveredLimbsMask() },
-            { "severed", mLimbSevering ? 1. : 0. }, { "failure", mLimbSeveringFailure } };
-        if (!mLimbSevering) return out;
-        const auto& cut = *mLimbSevering;
-        out["sourceTriangles"] = cut.sourceTriangles;
-        out["resultTriangles"] = cut.resultTriangles;
-        out["capTriangles"] = cut.capTriangles;
-        out["capLoops"] = cut.capLoops;
-        out["seamFallbacks"] = cut.seamFallbacks;
-        out["articulatedSurfaces"] = cut.articulatedSurfaces;
-        out["decalTriangles"] = cut.decalTriangles;
-        out["reconstructionError"] = cut.reconstructionError;
-        out["preparationMilliseconds"] = cut.preparationMilliseconds;
-        out["replacedParts"] = cut.originals.size();
-        unsigned replacedPartMask = 0;
-        for (unsigned part = 0; part < ESM::PRT_Count; ++part)
-            if (mLimbReplacedParts[part]) replacedPartMask |= 1u << part;
-        out["replacedPartMask"] = replacedPartMask;
-        for (const auto& limb : cut.cuts)
-        {
-            out[limb.name + "CutDistance"] = limb.distance;
-            out[limb.name + "StumpRadius"] = limb.surfaceRadii[0];
-            out[limb.name + "FragmentRadius"] = limb.surfaceRadii[1];
-            out[limb.name + "StumpAttached"] = limb.caps[0]->getNumParents();
-            out[limb.name + "FragmentAttached"] = limb.caps[1]->getNumParents();
-        }
-        return out;
-    }
-
-    std::map<std::string, osg::Vec3f> NpcAnimation::getLimbSeveringSurfacesForAudit() const
-    {
-        std::map<std::string, osg::Vec3f> out;
-        if (!mLimbSevering) return out;
-        for (const auto& cut : mLimbSevering->cuts)
-            for (unsigned side = 0; side < 2; ++side)
-            {
-                const auto world = getBoneWorldMatrix(side ? cut.child : cut.parent);
-                if (!world) continue;
-                const auto u = osg::Matrixf::transform3x3(cut.surfaceU[side], *world),
-                    v = osg::Matrixf::transform3x3(cut.surfaceV[side], *world);
-                auto normal = u ^ v;
-                normal.normalize();
-                const auto prefix = cut.name + (side ? "Fragment" : "Stump");
-                out[prefix + "Center"] = cut.surfaceCenters[side] * *world;
-                out[prefix + "Normal"] = normal;
-                out[prefix + "Radius"] = osg::Vec3f(cut.surfaceRadii[side], 0, 0);
-            }
-        return out;
-    }
-
-    bool NpcAnimation::setTorsoSevered(bool severed)
-    {
-        if (!severed)
-        {
-            if (mBisection) clearCutBloodFlow();
-            mBisection.reset();
-            return true;
-        }
-        if (mBisection) return true;
-        return rebuildSeveredTorso();
     }
 
     bool NpcAnimation::rebuildSeveredTorso()
@@ -2981,7 +6428,7 @@ namespace MWRender
             if (found == liveNodes->end() || !found->second.lock(node)) return {};
             const auto paths = node->getParentalNodePaths();
             if (paths.empty()) return {};
-            return osg::computeLocalToWorld(paths.front());
+            return SceneUtil::computeLocalToWorldUnmasked(paths.front());
         };
         const BisectionGeometry::BoneSide boneSide = [&](std::string_view name) {
             const auto found = nodes.find(std::string(name));
@@ -3016,14 +6463,19 @@ namespace MWRender
         {
             mBisectionFailure = 2;
             std::vector<DecapitationGeometry::Snapshot> snapshots;
-            // A custom full-body mesh installed in an extremity slot must not
-            // remain as an uncut skin bridge. Ordinary modular limbs stay on
-            // their existing bone branch and do not enter the clipping path.
+            // Some body replacers blend a leg mesh into Spine1. Bone weights
+            // spanning the waist do not make a mesh unsupported: include it in
+            // the same split so its cross-waist weights follow the proper half.
+            // Single-branch modular limbs retain their ordinary attachment.
+            std::array<bool, ESM::PRT_Count> splitParts{};
+            for (auto part : { ESM::PRT_Cuirass, ESM::PRT_Groin, ESM::PRT_Skirt })
+                splitParts[part] = true;
             for (int part = 0; part < ESM::PRT_Count; ++part)
                 if (part != ESM::PRT_Cuirass && part != ESM::PRT_Groin && part != ESM::PRT_Skirt
                     && mObjectParts[part])
                 {
                     DecapitationGeometry::RetainedRigVisitor retained;
+                    retained.setNodeMaskOverride(~0u);
                     retained.snapshot(mObjectParts[part]->getNode());
                     for (const auto& [rig, path] : retained.rigs)
                     {
@@ -3035,11 +6487,11 @@ namespace MWRender
                                 if (side < 0) { mBisectionFailure = 13; return false; }
                                 branches |= 1u << side;
                             }
-                        if (branches == 3) { mBisectionFailure = 13; return false; }
+                        if (branches == 3) splitParts[part] = true;
                     }
                 }
-            for (auto part : { ESM::PRT_Cuirass, ESM::PRT_Groin, ESM::PRT_Skirt })
-                if (mObjectParts[part])
+            for (int part = 0; part < ESM::PRT_Count; ++part)
+                if (splitParts[part] && mObjectParts[part])
                 {
                     DecapitationGeometry::SnapshotVisitor visitor(snapshots, boneWorld, osg::Matrixf::identity(), false);
                     const std::size_t first = snapshots.size();
@@ -3048,6 +6500,7 @@ namespace MWRender
                     for (std::size_t i = first; i < snapshots.size(); ++i)
                     {
                         auto& snapshot = snapshots[i];
+                        snapshot.part = part;
                         if (dynamic_cast<SceneUtil::RigGeometry*>(snapshot.sourceDrawable.get())) continue;
                         const bool upper = std::any_of(snapshot.sourcePath.begin(), snapshot.sourcePath.end(),
                             [](const auto* node) { return Misc::StringUtils::ciEqual(node->getName(), "Bip01 Spine1"); });
@@ -3077,15 +6530,15 @@ namespace MWRender
                 Log(Debug::Warning) << "Procedural waist separation unavailable, stage " << mBisectionFailure;
                 return false;
             }
-            transferBloodDecalsToTorso(*prepared);
             mResourceSystem->getSceneManager()->recreateShaders(prepared->lower);
             mResourceSystem->getSceneManager()->recreateShaders(prepared->upper);
+            transferBloodDecalsToTorso(*prepared, true);
             prepared->prepareDrawBuffers();
             // Geometry, contours, materials, and both draw buffers are ready.
             // This is the only mutation of the actor's visible source graph.
             if (mBisection) mBisection->restore();
-            for (auto part : { ESM::PRT_Cuirass, ESM::PRT_Groin, ESM::PRT_Skirt })
-                if (mObjectParts[part])
+            for (int part = 0; part < ESM::PRT_Count; ++part)
+                if (splitParts[part] && mObjectParts[part])
                 {
                     auto node = mObjectParts[part]->getNode();
                     prepared->originals.emplace_back(node, node->getNodeMask());
@@ -3099,6 +6552,7 @@ namespace MWRender
                 std::chrono::steady_clock::now() - started).count();
             mBisection = std::move(prepared);
             mBisectionFailure = 0;
+            refreshDetachedVisibilityNodes();
             return true;
         }
         catch (const std::exception& error)
@@ -3106,149 +6560,6 @@ namespace MWRender
             Log(Debug::Warning) << "Procedural waist separation rejected: " << error.what();
             return false;
         }
-    }
-
-    std::map<std::string, double> NpcAnimation::getBisectionStats() const
-    {
-        std::map<std::string, double> out{ { "severed", mBisection ? 1. : 0. }, { "failure", mBisectionFailure } };
-        if (mBisection)
-        {
-            const auto& cut = *mBisection;
-            out["sourceTriangles"] = cut.sourceTriangles;
-            out["resultTriangles"] = cut.resultTriangles;
-            out["capTriangles"] = cut.capTriangles;
-            out["capLoops"] = cut.capLoops;
-            out["protectedTriangles"] = cut.protectedTriangles;
-            out["articulatedSurfaces"] = cut.articulatedSurfaces;
-            out["decalTriangles"] = cut.decalTriangles;
-            out["cutDistance"] = cut.cutDistance;
-            out["surfaceRadius"] = cut.surfaceRadius;
-            out["reconstructionError"] = cut.reconstructionError;
-            out["preparationMilliseconds"] = cut.preparationMilliseconds;
-            out["lowerAttached"] = cut.lower->getNumParents();
-            out["upperAttached"] = cut.upper->getNumParents();
-            out["replacedParts"] = cut.originals.size();
-        }
-        return out;
-    }
-
-    std::map<std::string, osg::Vec3f> NpcAnimation::getBisectionSurfacesForAudit() const
-    {
-        std::map<std::string, osg::Vec3f> out;
-        if (!mBisection) return out;
-        for (unsigned side = 0; side < 2; ++side)
-        {
-            const auto world = getBoneWorldMatrix(side ? "Bip01 Spine1" : "Bip01 Pelvis");
-            if (!world) continue;
-            const auto u = osg::Matrixf::transform3x3(mBisection->surfaceU[side], *world),
-                v = osg::Matrixf::transform3x3(mBisection->surfaceV[side], *world);
-            auto normal = u ^ v;
-            normal.normalize();
-            const std::string prefix = side ? "upper" : "lower";
-            out[prefix + "Center"] = mBisection->surfaceCenters[side] * *world;
-            out[prefix + "Normal"] = normal;
-            out[prefix + "Radius"] = osg::Vec3f(mBisection->surfaceRadius, 0, 0);
-        }
-        return out;
-    }
-
-    std::map<std::string, double> NpcAnimation::getDecapitationStats() const
-    {
-        std::map<std::string,double> out{{"severed", mDecapitation ? 1. : 0.}, {"failure", mDecapitationFailure}};
-        out["prewarmQueued"]=mDecapitationPrewarmQueued;
-        out["warmDrawn"]=mDecapitationWarmDrawn;
-        out["warmTimedOut"]=mDecapitationWarmTimedOut;
-        out["warmDrawables"]=mDecapitationWarmDrawables;
-        out["warmPending"]=mDecapitationRenderPrewarm ? 1. : 0.;
-        if (mDecapitation)
-        {
-            out["sourceTriangles"]=mDecapitation->sourceTriangles;
-            out["resultTriangles"]=mDecapitation->resultTriangles;
-            out["capTriangles"]=mDecapitation->capTriangles;
-            out["capLoops"]=mDecapitation->capLoops;
-            out["helmetInteriorTriangles"]=mDecapitation->helmetInteriorTriangles;
-            out["helmetSurfaceError"]=mDecapitation->helmetSurfaceError;
-            out["cutDistance"]=mDecapitation->cutDistance;
-            out["posedCutPlane"]=mDecapitation->posedCutPlane;
-            out["retainedRigs"]=mDecapitation->retainedRigs.size();
-            out["retainedVertices"]=mDecapitation->retainedVertices;
-            out["retainedVertexMaximum"]=mDecapitation->retainedVertexMaximum;
-            out["reconstructionError"]=mDecapitation->reconstructionError;
-            out["preparationMilliseconds"]=mDecapitation->preparationMilliseconds;
-            out["lowerAttached"]=mDecapitation->lower->getNumParents();
-            out["upperAttached"]=mDecapitation->upper->getNumParents();
-        }
-        return out;
-    }
-
-    std::map<std::string, osg::Vec3f> NpcAnimation::getDecapitationSurfacesForAudit() const
-    {
-        std::map<std::string,osg::Vec3f> out;
-        if(!mDecapitation)return out;
-        for(int side=0;side<2;++side)
-        {
-            const auto world=getBoneWorldMatrix(side?"Bip01 Head":"Bip01 Neck");
-            if(!world)continue;
-            const auto u=osg::Matrixf::transform3x3(mDecapitation->surfaceU[side],*world);
-            const auto v=osg::Matrixf::transform3x3(mDecapitation->surfaceV[side],*world);
-            auto normal=u^v;normal.normalize();
-            const std::string prefix=side?"upper":"lower";
-            out[prefix+"Center"]=mDecapitation->surfaceCenters[side] * *world;
-            out[prefix+"Normal"]=normal;
-            out[prefix+"Radius"]=osg::Vec3f(mDecapitation->surfaceRadius,0,0);
-        }
-        return out;
-    }
-
-    bool NpcAnimation::prewarmDecapitationMaterial()
-    {
-        if(mDecapitationCapState&&mDecapitationHeadCapState)return true;
-        if(mPtr==MWMechanics::getPlayer()||mBodyAwareness||mViewMode!=VM_Normal)return false;
-        static std::mutex mutex;
-        using MaterialPair=std::array<osg::observer_ptr<osg::StateSet>,2>;
-        static std::map<Resource::ResourceSystem*,MaterialPair> materials;
-        std::lock_guard lock(mutex);
-        auto& cached=materials[mResourceSystem];
-        if(cached[0].lock(mDecapitationCapState)&&cached[1].lock(mDecapitationHeadCapState))return true;
-        try
-        {
-            std::array<osg::ref_ptr<osg::StateSet>,2> prepared;
-            for(unsigned side=0;side<2;++side)
-            {
-                const VFS::Path::NormalizedView original(side?"textures/brutal_dm/cut_head.png":"textures/brutal_dm/cut_body.png");
-                const VFS::Path::NormalizedView fallback("textures/brutal/neck_cut.png");
-                const auto path=mResourceSystem->getVFS()->exists(original)?original:fallback;
-                if(!mResourceSystem->getVFS()->exists(path))return false;
-                osg::ref_ptr<osg::Texture2D> texture=new osg::Texture2D(mResourceSystem->getImageManager()->getImage(path));
-                texture->setWrap(osg::Texture::WRAP_S,osg::Texture::CLAMP_TO_EDGE);
-                texture->setWrap(osg::Texture::WRAP_T,osg::Texture::CLAMP_TO_EDGE);
-                texture->setResizeNonPowerOfTwoHint(false);
-                mResourceSystem->getSceneManager()->applyFilterSettings(texture);
-                osg::ref_ptr<osg::StateSet> state=new osg::StateSet;
-                osg::ref_ptr<osg::Material> material=new osg::Material;
-                material->setDiffuse(osg::Material::FRONT_AND_BACK,osg::Vec4(1,1,1,1));
-                material->setAmbient(osg::Material::FRONT_AND_BACK,osg::Vec4(.6f,.6f,.6f,1));
-                state->setAttributeAndModes(material,osg::StateAttribute::ON);
-                state->setMode(GL_LIGHTING,osg::StateAttribute::ON);
-                state->setMode(GL_CULL_FACE,osg::StateAttribute::ON);
-                state->setMode(GL_BLEND,osg::StateAttribute::OFF);
-                state->setAttributeAndModes(new SceneUtil::AutoDepth);
-                state->setTextureAttributeAndModes(0,texture,osg::StateAttribute::ON);
-                state->setTextureAttribute(0,new SceneUtil::TextureType("diffuseMap"));
-                const std::vector<DecapitationGeometry::Vertex> vertices{
-                    {osg::Vec3f(0,0,0),osg::Vec3f(0,0,1),osg::Vec2f(0,0),osg::Vec4f(1,1,1,1)},
-                    {osg::Vec3f(1,0,0),osg::Vec3f(0,0,1),osg::Vec2f(1,0),osg::Vec4f(1,1,1,1)},
-                    {osg::Vec3f(0,1,0),osg::Vec3f(0,0,1),osg::Vec2f(0,1),osg::Vec4f(1,1,1,1)}};
-                auto warm=DecapitationGeometry::makeGeometry(vertices,state,osg::Matrixf::identity());
-                mResourceSystem->getSceneManager()->recreateShaders(warm);
-                if(auto* compile=mResourceSystem->getSceneManager()->getIncrementalCompileOperation())
-                {compile->add(warm);++mDecapitationPrewarmQueued;}
-                prepared[side]=warm->getStateSet();cached[side]=prepared[side];
-            }
-            mDecapitationCapState=prepared[0];mDecapitationHeadCapState=prepared[1];return true;
-        }
-        catch(const std::exception& error)
-        {Log(Debug::Warning)<<"Could not prewarm neck material: "<<error.what();return false;}
     }
 
     bool NpcAnimation::rebuildSeveredHead(bool prewarmOnly)
@@ -3262,7 +6573,7 @@ namespace MWRender
         const auto& nodes=getNodeMap();
         auto neckNode=nodes.find("Bip01 Neck"), headNode=nodes.find("Bip01 Head");
         if (!neck || !actualHead || neckNode==nodes.end() || headNode==nodes.end()) return false;
-        const osg::Matrixf head=mDecapitation ? mDecapitation->headInNeck * *neck : *actualHead;
+        const auto attemptBuild = [&](const osg::Matrixf& head, bool logRejection) -> bool {
         const osg::Matrixf correction=osg::Matrixf::inverse(*actualHead)*head;
         const std::function<std::optional<osg::Matrixf>(std::string_view)> boneWorld=
             [&](std::string_view name)->std::optional<osg::Matrixf>
@@ -3272,15 +6583,50 @@ namespace MWRender
                 if(found!=nodes.end())
                 {
                     auto paths=found->second->getParentalNodePaths();
-                    if(!paths.empty())for(auto* node:paths.front())
-                        if(Misc::StringUtils::ciEqual(node->getName(),"Bip01 Head"))
-                        { *world *= correction;break; }
+                    if(!paths.empty())
+                    {
+                        for(auto* node:paths.front())
+                            if(Misc::StringUtils::ciEqual(node->getName(),"Bip01 Head"))
+                            { *world *= correction;break; }
+                        if (mLimbSevering)
+                            for (const auto& previous : mLimbSevering->cuts)
+                                if (std::any_of(paths.front().begin(), paths.front().end(), [&](const auto* n) {
+                                        return Misc::StringUtils::ciEqual(n->getName(), previous.child);
+                                    }))
+                                {
+                                    const auto actual = getBoneWorldMatrix(previous.child);
+                                    const auto parent = getBoneWorldMatrix(previous.parent);
+                                    if (actual && parent)
+                                        *world *= osg::Matrixf::inverse(*actual) * previous.childInParent * *parent;
+                                    break;
+                                }
+                    }
                 }
                 return world;
             };
         try
         {
             mDecapitationFailure=2;
+            using WeakBoneMap = std::unordered_map<std::string, osg::observer_ptr<osg::MatrixTransform>,
+                Misc::StringUtils::CiHash, Misc::StringUtils::CiEqual>;
+            auto liveNodes = std::make_shared<WeakBoneMap>();
+            for (const auto& [name, node] : nodes) liveNodes->emplace(name, node.get());
+            const DecapitationGeometry::BoneWorld liveBoneWorld = [liveNodes](std::string_view name) -> std::optional<osg::Matrixf> {
+                const auto found = liveNodes->find(std::string(name));
+                osg::ref_ptr<osg::MatrixTransform> node;
+                if (found == liveNodes->end() || !found->second.lock(node)) return {};
+                const auto paths = node->getParentalNodePaths();
+                if (paths.empty()) return {};
+                return SceneUtil::computeLocalToWorldUnmasked(paths.front());
+            };
+            const auto followsBone = [&](std::string_view name, std::string_view ancestor) {
+                const auto found = nodes.find(std::string(name));
+                if (found == nodes.end()) return false;
+                const auto paths = found->second->getParentalNodePaths();
+                return !paths.empty() && std::any_of(paths.front().begin(), paths.front().end(),
+                    [&](const osg::Node* n) { return Misc::StringUtils::ciEqual(n->getName(), ancestor); });
+            };
+            std::array<bool, ESM::PRT_Count> replaced{};
             std::vector<DecapitationGeometry::Snapshot> snapshots;
             std::vector<ESM::PartReferenceType> snapshotParts;
             for(auto type:{ESM::PRT_Head,ESM::PRT_Hair,ESM::PRT_Neck})
@@ -3290,9 +6636,13 @@ namespace MWRender
                         || mPartslots[type]==MWWorld::InventoryStore::Slot_Helmet;
                     DecapitationGeometry::SnapshotVisitor visitor(snapshots,boneWorld,correction,wholeHeadPart,
                         mPartslots[type]==MWWorld::InventoryStore::Slot_Helmet);
+                    const std::size_t first = snapshots.size();
                     visitor.snapshot(mObjectParts[type]->getNode());
                     if(visitor.failed)return false;
+                    for (std::size_t si = first; si < snapshots.size(); ++si)
+                        snapshots[si].part = type;
                     snapshotParts.resize(snapshots.size(),type);
+                    replaced[type] = true;
                 }
             if(snapshots.empty())return false;
             mDecapitationFailure=11;
@@ -3303,164 +6653,367 @@ namespace MWRender
             const float neckLength=cutAxis.normalize();
             if(neckLength<.1f){mDecapitationFailure=3;return false;}
             const osg::Matrixf neckInverse=osg::Matrixf::inverse(*neck);
-            DecapitationGeometry::RetainedRigVisitor retained;
-            std::vector<osg::Vec3f> retainedPoints;
-            const bool auditRejection = !prewarmOnly && decapitationAuditEnabled();
-            std::vector<osg::ref_ptr<osg::Geometry>> retainedAuditSurfaces;
-            for(int part=0;part<ESM::PRT_Count;++part)
-                if(part!=ESM::PRT_Head && part!=ESM::PRT_Hair && part!=ESM::PRT_Neck && mObjectParts[part])
-                    retained.snapshot(mObjectParts[part]->getNode());
-            for(const auto& [rig,path]:retained.rigs)
+
+            float neckMinimum=std::numeric_limits<float>::max();
+            float neckMaximum=std::numeric_limits<float>::lowest();
+            float headMinimum=std::numeric_limits<float>::max();
+            std::vector<osg::Vec3f> neckPoints,headPoints;
+            for(std::size_t i=0;i<snapshots.size();++i)
             {
-                SceneUtil::RigGeometry::BonePoseOverrides overrides;
-                std::set<unsigned short> affected;
-                for(const auto& name:rig->getInfluencingBoneNames())
+                const auto& snapshot=snapshots[i];
+                if(snapshot.hair || snapshot.helmet)continue;
+                if(snapshotParts[i]!=ESM::PRT_Head && snapshotParts[i]!=ESM::PRT_Neck)continue;
+                const auto* vertices=dynamic_cast<const osg::Vec3Array*>(snapshot.geometry->getVertexArray());
+                if(!vertices)continue;
+                for(const auto& vertex:*vertices)
                 {
-                    auto bone=nodes.find(name);if(bone==nodes.end())continue;
-                    auto paths=bone->second->getParentalNodePaths();if(paths.empty())continue;
-                    const bool followsHead=std::any_of(paths.front().begin(),paths.front().end(),[](const osg::Node* node){
-                        return Misc::StringUtils::ciEqual(node->getName(),"Bip01 Head");});
-                    if(!followsHead)continue;
-                    const auto vertices=rig->getVerticesInfluencedBy(name);
-                    if(vertices.empty())continue;
-                    auto world=boneWorld(name);if(!world)
-                    {mDecapitationFailure=13;if(!prewarmOnly && previousFailure!=13)Log(Debug::Warning)<<"Decapitation retained bone unavailable: "<<name;return false;}
-                    overrides.emplace(name,SceneUtil::RigGeometry::BonePoseOverride{"Bip01 Neck",*world*neckInverse,nullptr});
-                    affected.insert(vertices.begin(),vertices.end());
+                    const float distance=(vertex-neck->getTrans())*cutAxis;
+                    if(snapshotParts[i]==ESM::PRT_Neck)
+                    {
+                        neckPoints.push_back(vertex);
+                        neckMinimum=std::min(neckMinimum,distance);
+                        neckMaximum=std::max(neckMaximum,distance);
+                    }
+                    else
+                    {
+                        headPoints.push_back(vertex);
+                        headMinimum=std::min(headMinimum,distance);
+                    }
                 }
-                if(overrides.empty())continue;
-                const auto snapshot=rig->snapshotWorldGeometry(path,boneWorld);
-                if(!snapshot)
-                {mDecapitationFailure=13;if(!prewarmOnly && previousFailure!=13)Log(Debug::Warning)<<"Decapitation retained rig snapshot unavailable";return false;}
-                const auto* vertices=static_cast<const osg::Vec3Array*>(snapshot->getVertexArray());
-                if (auditRejection)
-                    retainedAuditSurfaces.push_back(snapshot);
-                for(auto index:affected)
-                {
-                    if(index>=vertices->size())
-                    {mDecapitationFailure=13;if(!prewarmOnly && previousFailure!=13)Log(Debug::Warning)<<"Decapitation retained vertex out of range: "<<index<<"/"<<vertices->size();return false;}
-                    prepared->retainedVertexMaximum=std::max(prepared->retainedVertexMaximum,
-                        ((*vertices)[index]-neck->getTrans())*cutAxis);
-                    retainedPoints.push_back((*vertices)[index]);
-                }
-                prepared->retainedVertices+=affected.size();
-                prepared->retainedRigs.push_back({rig,std::move(overrides)});
             }
-            // Keep the plane above retained body skin. The usual bone-distance limit is
-            // conservative, but a bent loaded death pose can place valid neck skin past it.
-            // In that case require the actual Neck surface to cross the plane, with all
-            // non-helmet Head geometry strictly above it; never move the cut into the chin.
-            float cutDistance=std::max(neckLength*.5f,prepared->retainedVertexMaximum+.15f);
-            if(cutDistance>neckLength*.9f)
+
+            struct RigCandidate
             {
-                float neckMinimum=std::numeric_limits<float>::max();
-                float neckMaximum=std::numeric_limits<float>::lowest();
-                float headMinimum=std::numeric_limits<float>::max();
-                std::vector<osg::Vec3f> neckPoints,headPoints;
-                std::vector<std::array<osg::Vec3f,3>> neckTriangles;
-                AnatomicalCutSearchDiagnostics searchDiagnostics;
-                for(std::size_t i=0;i<snapshots.size();++i)
+                osg::ref_ptr<SceneUtil::RigGeometry> rig;
+                osg::ref_ptr<osg::Geometry> snapshot;
+                SceneUtil::RigGeometry::BonePoseOverrides overrides;
+                std::map<std::string, osg::Matrixf, Misc::StringUtils::CiComp> neckOverrideMap;
+                std::set<unsigned short> affected;
+                std::set<unsigned short> neckOrHead;
+                float maxHeadDist = std::numeric_limits<float>::lowest();
+            };
+            std::array<std::vector<RigCandidate>, ESM::PRT_Count> partCandidates;
+            bool hasSeamlessNeckCandidate = false;
+            for(int part=0;part<ESM::PRT_Count;++part)
+            {
+                if(part==ESM::PRT_Head || part==ESM::PRT_Hair || part==ESM::PRT_Neck
+                    || part==ESM::PRT_Weapon || part==ESM::PRT_Shield || !mObjectParts[part])
+                    continue;
+                DecapitationGeometry::RetainedRigVisitor partRigs;
+                partRigs.setNodeMaskOverride(~0u);
+                partRigs.snapshot(mObjectParts[part]->getNode());
+                for(const auto& [rig,path]:partRigs.rigs)
                 {
-                    const auto& snapshot=snapshots[i];
-                    if(snapshot.hair || snapshot.helmet)continue;
-                    if(snapshotParts[i]!=ESM::PRT_Head && snapshotParts[i]!=ESM::PRT_Neck)continue;
-                    const auto* vertices=dynamic_cast<const osg::Vec3Array*>(snapshot.geometry->getVertexArray());
-                    if(!vertices)continue;
-                    for(const auto& vertex:*vertices)
+                    RigCandidate cand;
+                    cand.rig = rig;
+                    for(const auto& name:rig->getInfluencingBoneNames())
                     {
-                        const float distance=(vertex-neck->getTrans())*cutAxis;
-                        if(snapshotParts[i]==ESM::PRT_Neck)
+                        const bool isHead = followsBone(name, "Bip01 Head");
+                        const bool isNeck = isHead || followsBone(name, "Bip01 Neck");
+                        if (!isNeck) continue;
+                        const auto vertices = rig->getVerticesInfluencedBy(name);
+                        if (vertices.empty()) continue;
+                        cand.neckOrHead.insert(vertices.begin(), vertices.end());
+                        if (!isHead) continue;
+                        auto world = boneWorld(name);
+                        if (!world)
                         {
-                            neckPoints.push_back(vertex);
-                            neckMinimum=std::min(neckMinimum,distance);
-                            neckMaximum=std::max(neckMaximum,distance);
+                            mDecapitationFailure=13;
+                            if(!prewarmOnly && previousFailure!=13)Log(Debug::Warning)<<"Decapitation retained bone unavailable: "<<name;
+                            return false;
                         }
-                        else
+                        const osg::Matrixf rel = *world * neckInverse;
+                        cand.overrides.emplace(name, SceneUtil::RigGeometry::BonePoseOverride{"Bip01 Neck", rel, nullptr});
+                        cand.neckOverrideMap.emplace(name, rel);
+                        cand.affected.insert(vertices.begin(), vertices.end());
+                    }
+                    if(cand.overrides.empty())continue;
+                    cand.snapshot = rig->snapshotWorldGeometry(path, boneWorld);
+                    if(!cand.snapshot)
+                    {
+                        mDecapitationFailure=13;
+                        if(!prewarmOnly && previousFailure!=13)Log(Debug::Warning)<<"Decapitation retained rig snapshot unavailable";
+                        return false;
+                    }
+                    const auto* vertices = static_cast<const osg::Vec3Array*>(cand.snapshot->getVertexArray());
+                    for(auto index : cand.affected)
+                    {
+                        if(index >= vertices->size())
                         {
-                            headPoints.push_back(vertex);
-                            headMinimum=std::min(headMinimum,distance);
+                            mDecapitationFailure=13;
+                            if(!prewarmOnly && previousFailure!=13)Log(Debug::Warning)<<"Decapitation retained vertex out of range: "<<index<<"/"<<vertices->size();
+                            return false;
                         }
+                        cand.maxHeadDist = std::max(cand.maxHeadDist, ((*vertices)[index] - neck->getTrans()) * cutAxis);
+                    }
+                    if (cand.maxHeadDist > headMinimum - .25f)
+                        hasSeamlessNeckCandidate = true;
+                    partCandidates[part].push_back(std::move(cand));
+                }
+            }
+
+            const std::size_t baseSnapshotsCount = snapshots.size();
+            const float baseNeckMinimum = neckMinimum, baseNeckMaximum = neckMaximum, baseHeadMinimum = headMinimum;
+            const osg::Vec3f baseCutAxis = cutAxis;
+            const auto baseNeckPoints = neckPoints;
+            const bool auditRejection = !prewarmOnly && decapitationAuditEnabled();
+
+            std::vector<osg::Vec3f> retainedPoints;
+            std::vector<osg::ref_ptr<osg::Geometry>> retainedAuditSurfaces;
+            std::vector<std::array<osg::Vec3f,3>> neckTriangles;
+            AnatomicalCutSearchDiagnostics searchDiagnostics;
+            float cutDistance = 0.f;
+            bool insideNeck = false;
+
+            const auto tryResolvePlane = [&](bool allowSplitSeamless) -> bool {
+                snapshots.resize(baseSnapshotsCount);
+                snapshotParts.resize(baseSnapshotsCount);
+                for (int part = 0; part < ESM::PRT_Count; ++part)
+                    if (part != ESM::PRT_Head && part != ESM::PRT_Hair && part != ESM::PRT_Neck)
+                        replaced[part] = false;
+                neckMinimum = baseNeckMinimum;
+                neckMaximum = baseNeckMaximum;
+                headMinimum = baseHeadMinimum;
+                cutAxis = baseCutAxis;
+                neckPoints = baseNeckPoints;
+                retainedPoints.clear();
+                retainedAuditSurfaces.clear();
+                prepared->retainedRigs.clear();
+                prepared->retainedVertexMaximum = -1000000.f;
+                prepared->retainedVertices = 0;
+                prepared->posedCutPlane = false;
+
+                for (int part = 0; part < ESM::PRT_Count; ++part)
+                {
+                    const auto& candidates = partCandidates[part];
+                    if (candidates.empty())
+                        continue;
+                    const bool splitPart = allowSplitSeamless && std::any_of(candidates.begin(), candidates.end(),
+                        [&](const RigCandidate& c) { return c.maxHeadDist > baseHeadMinimum - .25f; });
+                    if (!splitPart)
+                    {
+                        for (const auto& cand : candidates)
+                        {
+                            const auto* vertices = static_cast<const osg::Vec3Array*>(cand.snapshot->getVertexArray());
+                            if (auditRejection)
+                                retainedAuditSurfaces.push_back(cand.snapshot);
+                            for (auto index : cand.affected)
+                            {
+                                prepared->retainedVertexMaximum = std::max(prepared->retainedVertexMaximum,
+                                    ((*vertices)[index] - neck->getTrans()) * cutAxis);
+                                retainedPoints.push_back((*vertices)[index]);
+                            }
+                            prepared->retainedVertices += cand.affected.size();
+                            prepared->retainedRigs.push_back({ cand.rig, cand.overrides });
+                        }
+                        continue;
+                    }
+                    // Seamless chest-to-head skin (such as Better Bodies Tri Chest) wraps all around
+                    // the neck into the head so no unclipped plane exists: slice its neck cylinder
+                    // across the decapitation plane while keeping torso and arms live-articulated.
+                    if (mLimbSevering)
+                    {
+                        // Do not take over a part that already has dedicated unblended limb
+                        // geometry clipped by mLimbSevering (e.g. a full-body onesie).
+                        bool conflictsWithLimbs = false;
+                        for (const auto& cand : candidates)
+                        {
+                            const auto srcGeom = cand.rig->getSourceGeometry();
+                            const auto* verts = srcGeom ? dynamic_cast<const osg::Vec3Array*>(srcGeom->getVertexArray()) : nullptr;
+                            const std::size_t count = verts ? verts->size() : 0;
+                            if (count == 0) continue;
+                            std::vector<unsigned> owners(count, 0u);
+                            for (const auto& bName : cand.rig->getInfluencingBoneNames())
+                            {
+                                unsigned region = 0;
+                                for (std::size_t ci = 0; ci < mLimbSevering->cuts.size(); ++ci)
+                                    if (followsBone(bName, mLimbSevering->cuts[ci].child))
+                                    { region = unsigned(ci + 1); break; }
+                                for (unsigned idx : cand.rig->getVerticesInfluencedBy(bName))
+                                    if (idx < count) owners[idx] |= 1u << region;
+                            }
+                            for (std::size_t ci = 0; ci < mLimbSevering->cuts.size() && !conflictsWithLimbs; ++ci)
+                            {
+                                const unsigned regionBit = 1u << (ci + 1);
+                                if (mLimbSevering->cuts[ci].bit & 12u)
+                                {
+                                    for (std::size_t vi = 0; vi < count; ++vi)
+                                        if ((owners[vi] & regionBit) && !(owners[vi] & 1u))
+                                        { conflictsWithLimbs = true; break; }
+                                }
+                                else
+                                {
+                                    for (std::size_t vi = 0; vi < count; ++vi)
+                                        if (owners[vi] & regionBit)
+                                        { conflictsWithLimbs = true; break; }
+                                }
+                            }
+                        }
+                        if (conflictsWithLimbs)
+                            return false;
+                    }
+                    const std::size_t firstSnap = snapshots.size();
+                    DecapitationGeometry::SnapshotVisitor partVisitor(snapshots, boneWorld, correction, false, false);
+                    partVisitor.snapshot(mObjectParts[part]->getNode());
+                    if (partVisitor.failed || snapshots.size() == firstSnap)
+                        return false;
+                    snapshotParts.resize(snapshots.size(), static_cast<ESM::PartReferenceType>(part));
+                    for (std::size_t si = firstSnap; si < snapshots.size(); ++si)
+                    {
+                        auto& snap = snapshots[si];
+                        snap.part = part;
+                        auto* rig = dynamic_cast<SceneUtil::RigGeometry*>(snap.sourceDrawable.get());
+                        if (!rig)
+                            return false;
+                        const auto* vertices = static_cast<const osg::Vec3Array*>(snap.geometry->getVertexArray());
+                        snap.bodySkin = true;
+                        snap.liveBones = liveBoneWorld;
+                        snap.neckVertices.assign(vertices->size(), false);
+                        auto match = std::find_if(candidates.begin(), candidates.end(),
+                            [&](const RigCandidate& c) { return c.rig.get() == rig; });
+                        if (match != candidates.end())
+                        {
+                            snap.neckBoneOverrides = match->neckOverrideMap;
+                            for (auto idx : match->neckOrHead)
+                                if (idx < snap.neckVertices.size())
+                                    snap.neckVertices[idx] = true;
+                            osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> tris;
+                            snap.geometry->accept(tris);
+                            for (const auto& tri : tris.triangles)
+                                if (tri[0] < vertices->size() && tri[1] < vertices->size() && tri[2] < vertices->size()
+                                    && (match->affected.count(tri[0]) || match->affected.count(tri[1]) || match->affected.count(tri[2])))
+                                {
+                                    snap.neckVertices[tri[0]] = true;
+                                    snap.neckVertices[tri[1]] = true;
+                                    snap.neckVertices[tri[2]] = true;
+                                }
+                            std::vector<bool> unclippedVerts(vertices->size(), false);
+                            for (const auto& tri : tris.triangles)
+                                if (tri[0] < vertices->size() && tri[1] < vertices->size() && tri[2] < vertices->size()
+                                    && !snap.neckVertices[tri[0]] && !snap.neckVertices[tri[1]] && !snap.neckVertices[tri[2]])
+                                {
+                                    unclippedVerts[tri[0]] = true;
+                                    unclippedVerts[tri[1]] = true;
+                                    unclippedVerts[tri[2]] = true;
+                                }
+                            for (std::size_t vi = 0; vi < vertices->size(); ++vi)
+                                if (unclippedVerts[vi] && ((*vertices)[vi] - neck->getTrans()).length2() <= 18.f * 18.f)
+                                {
+                                    prepared->retainedVertexMaximum = std::max(prepared->retainedVertexMaximum,
+                                        ((*vertices)[vi] - neck->getTrans()) * cutAxis);
+                                    retainedPoints.push_back((*vertices)[vi]);
+                                    ++prepared->retainedVertices;
+                                }
+                            if (neckPoints.empty())
+                                for (std::size_t vi = 0; vi < vertices->size(); ++vi)
+                                    if (snap.neckVertices[vi])
+                                    {
+                                        const float d = ((*vertices)[vi] - neck->getTrans()) * cutAxis;
+                                        neckPoints.push_back((*vertices)[vi]);
+                                        neckMinimum = std::min(neckMinimum, d);
+                                        neckMaximum = std::max(neckMaximum, d);
+                                    }
+                        }
+                    }
+                    replaced[part] = true;
+                }
+
+                const float ceiling = std::min({ neckMaximum, headMinimum, neckLength });
+                cutDistance = std::max(neckLength * .5f, prepared->retainedVertexMaximum + .15f);
+                if (cutDistance >= ceiling - .05f)
+                {
+                    const float low = std::max(neckMinimum + .05f, prepared->retainedVertexMaximum + .15f);
+                    if (low < ceiling - .05f)
+                        cutDistance = .5f * (low + ceiling - .05f);
+                }
+                neckTriangles.clear();
+                for (std::size_t i = 0; i < snapshots.size(); ++i)
+                {
+                    const auto& snapshot = snapshots[i];
+                    if (snapshot.hair || snapshot.helmet) continue;
+                    if (snapshotParts[i] != ESM::PRT_Neck && !(neckTriangles.empty() && snapshot.bodySkin)) continue;
+                    const auto* vertices = dynamic_cast<const osg::Vec3Array*>(snapshot.geometry->getVertexArray());
+                    if (!vertices) continue;
+                    osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> triangles;
+                    snapshot.geometry->accept(triangles);
+                    for (const auto& triangle : triangles.triangles)
+                    {
+                        if (triangle[0] >= vertices->size() || triangle[1] >= vertices->size()
+                            || triangle[2] >= vertices->size()) return false;
+                        if (snapshot.bodySkin && !snapshot.neckVertices[triangle[0]]
+                            && !snapshot.neckVertices[triangle[1]] && !snapshot.neckVertices[triangle[2]])
+                            continue;
+                        neckTriangles.push_back({ (*vertices)[triangle[0]], (*vertices)[triangle[1]], (*vertices)[triangle[2]] });
                     }
                 }
-                // A helmet may replace the flesh Head part entirely. Its complete mesh
-                // stays with the head; the Head bone origin remains the upper limit.
-                const float ceiling=std::min({neckMaximum,headMinimum,neckLength});
-                bool insideNeck=cutDistance>neckMinimum+.05f && cutDistance<ceiling-.05f;
-                if(!insideNeck)
+                insideNeck = cutDistance > neckMinimum + .05f && cutDistance < ceiling - .05f
+                    && hasClosedCutContour(neckTriangles, neck->getTrans() + cutAxis * cutDistance, cutAxis);
+                if (!insideNeck)
                 {
-                    // Head flesh was required to lie wholly above every candidate
-                    // plane; hair and helmets remain whole. Only Neck triangles can
-                    // contribute a cut contour. Cache them once for bounded graph
-                    // validation instead of repeatedly building complete geometry.
-                    for(std::size_t i=0;i<snapshots.size();++i)
-                    {
-                        const auto& snapshot=snapshots[i];
-                        if(snapshotParts[i]!=ESM::PRT_Neck || snapshot.hair || snapshot.helmet)continue;
-                        const auto* vertices=dynamic_cast<const osg::Vec3Array*>(snapshot.geometry->getVertexArray());
-                        if(!vertices)continue;
-                        osg::TriangleIndexFunctor<DecapitationGeometry::TriangleList> triangles;
-                        snapshot.geometry->accept(triangles);
-                        for(const auto& triangle:triangles.triangles)
-                        {
-                            if(triangle[0]>=vertices->size() || triangle[1]>=vertices->size()
-                                || triangle[2]>=vertices->size())return false;
-                            neckTriangles.push_back({(*vertices)[triangle[0]],(*vertices)[triangle[1]],(*vertices)[triangle[2]]});
-                        }
-                    }
+                    searchDiagnostics = {};
                     AnatomicalCutPlane posed;
-                    if(selectAnatomicalCutPlane(neck->getTrans(),head.getTrans(),
-                        osg::Matrixf::transform3x3(osg::Vec3f(1,0,0),head),
-                        osg::Matrixf::transform3x3(osg::Vec3f(1,0,0),*neck),
-                        osg::Matrixf::transform3x3(osg::Vec3f(0,1,0),head),
-                        retainedPoints,neckPoints,headPoints,posed,
-                        [&](const osg::Vec3f& normal,float distance){
-                            return hasClosedCutContour(neckTriangles,neck->getTrans()+normal*distance,normal);
+                    if (selectAnatomicalCutPlane(neck->getTrans(), head.getTrans(),
+                        osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), head),
+                        osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), *neck),
+                        osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), head),
+                        retainedPoints, neckPoints, headPoints, posed,
+                        [&](const osg::Vec3f& normal, float distance) {
+                            return hasClosedCutContour(neckTriangles, neck->getTrans() + normal * distance, normal);
                         }, &searchDiagnostics))
                     {
-                        cutAxis=posed.normal;
-                        cutDistance=posed.distance;
-                        prepared->retainedVertexMaximum=posed.retainedMaximum;
-                        prepared->posedCutPlane=true;
-                        neckMinimum=posed.neckMinimum;
-                        neckMaximum=posed.neckMaximum;
-                        headMinimum=posed.headMinimum;
-                        insideNeck=true;
-                        if(!prewarmOnly)
-                            Log(Debug::Info)<<"Decapitation posed plane accepted: clearance="<<posed.clearance
-                                <<" normal="<<cutAxis.x()<<","<<cutAxis.y()<<","<<cutAxis.z();
+                        cutAxis = posed.normal;
+                        cutDistance = posed.distance;
+                        prepared->retainedVertexMaximum = posed.retainedMaximum;
+                        prepared->posedCutPlane = true;
+                        neckMinimum = posed.neckMinimum;
+                        neckMaximum = posed.neckMaximum;
+                        headMinimum = posed.headMinimum;
+                        insideNeck = true;
+                        if (!prewarmOnly)
+                            Log(Debug::Info) << "Decapitation posed plane accepted: clearance=" << posed.clearance
+                                << " normal=" << cutAxis.x() << "," << cutAxis.y() << "," << cutAxis.z();
                     }
                 }
-                if(!prewarmOnly && (previousFailure!=13 || insideNeck))
-                    Log(insideNeck?Debug::Info:Debug::Warning)<<"Decapitation anatomical plane "
-                        <<(insideNeck?"accepted":"rejected")<<": neckLength="<<neckLength
-                        <<" retainedMaximum="<<prepared->retainedVertexMaximum<<" cutDistance="<<cutDistance
-                        <<" neckRange="<<neckMinimum<<","<<neckMaximum<<" headMinimum="<<headMinimum;
-                if(!insideNeck)
-                {
-                    mDecapitationFailure=13;
-                    if (!prewarmOnly && previousFailure != 13)
-                        Log(Debug::Warning) << "Decapitation plane search rejected: candidates="
-                            << searchDiagnostics.normalCandidates << " axisRejected=" << searchDiagnostics.axisRejected
-                            << " intervalRejected=" << searchDiagnostics.intervalRejected
-                            << " contourTests=" << searchDiagnostics.contourTests
-                            << " contourRejected=" << searchDiagnostics.contourRejected
-                            << " bestClearance=" << searchDiagnostics.bestClearance
-                            << " fallbackNormals=" << searchDiagnostics.fallbackNormalCandidates
-                            << " fallbackContourTests=" << searchDiagnostics.fallbackContourTests
-                            << " fallbackSlabTests=" << searchDiagnostics.fallbackSlabTests
-                            << " budgetExhausted=" << searchDiagnostics.fallbackBudgetExhausted
-                            << " invalidInput=" << searchDiagnostics.invalidInput;
-                    if (auditRejection)
-                        dumpRejectedDecapitation(*neck, head, retainedPoints, neckPoints, headPoints, neckTriangles,
-                            snapshots, snapshotParts, retainedAuditSurfaces, searchDiagnostics);
-                    if(!prewarmOnly && previousFailure!=13)
-                        Log(Debug::Warning)<<"Decapitation retained-skin plane rejected: neckLength="<<neckLength
-                            <<" retainedMaximum="<<prepared->retainedVertexMaximum<<" cutDistance="<<cutDistance
-                            <<" retainedRigs="<<prepared->retainedRigs.size()<<" retainedVertices="<<prepared->retainedVertices
-                            <<" neck="<<neck->getTrans().x()<<","<<neck->getTrans().y()<<","<<neck->getTrans().z()
-                            <<" head="<<head.getTrans().x()<<","<<head.getTrans().y()<<","<<head.getTrans().z();
+                return true;
+            };
+
+            if (!tryResolvePlane(false))
+                return false;
+            if (!insideNeck && hasSeamlessNeckCandidate)
+            {
+                if (!tryResolvePlane(true))
                     return false;
+            }
+            if (!insideNeck)
+            {
+                mDecapitationFailure = 13;
+                if (logRejection && !prewarmOnly && previousFailure != 13)
+                {
+                    Log(Debug::Warning) << "Decapitation anatomical plane rejected: neckLength=" << neckLength
+                        << " retainedMaximum=" << prepared->retainedVertexMaximum << " cutDistance=" << cutDistance
+                        << " neckRange=" << neckMinimum << "," << neckMaximum << " headMinimum=" << headMinimum;
+                    Log(Debug::Warning) << "Decapitation plane search rejected: candidates="
+                        << searchDiagnostics.normalCandidates << " axisRejected=" << searchDiagnostics.axisRejected
+                        << " intervalRejected=" << searchDiagnostics.intervalRejected
+                        << " contourTests=" << searchDiagnostics.contourTests
+                        << " contourRejected=" << searchDiagnostics.contourRejected
+                        << " bestClearance=" << searchDiagnostics.bestClearance
+                        << " fallbackNormals=" << searchDiagnostics.fallbackNormalCandidates
+                        << " fallbackContourTests=" << searchDiagnostics.fallbackContourTests
+                        << " fallbackSlabTests=" << searchDiagnostics.fallbackSlabTests
+                        << " budgetExhausted=" << searchDiagnostics.fallbackBudgetExhausted
+                        << " invalidInput=" << searchDiagnostics.invalidInput;
                 }
+                if (logRejection && auditRejection)
+                    dumpRejectedDecapitation(*neck, head, retainedPoints, neckPoints, headPoints, neckTriangles,
+                        snapshots, snapshotParts, retainedAuditSurfaces, searchDiagnostics);
+                if (logRejection && !prewarmOnly && previousFailure != 13)
+                    Log(Debug::Warning) << "Decapitation retained-skin plane rejected: neckLength=" << neckLength
+                        << " retainedMaximum=" << prepared->retainedVertexMaximum << " cutDistance=" << cutDistance
+                        << " retainedRigs=" << prepared->retainedRigs.size() << " retainedVertices=" << prepared->retainedVertices
+                        << " neck=" << neck->getTrans().x() << "," << neck->getTrans().y() << "," << neck->getTrans().z()
+                        << " head=" << head.getTrans().x() << "," << head.getTrans().y() << "," << head.getTrans().z();
+                return false;
             }
             prepared->lower->setName("Brutal Decapitation Lower");
             prepared->upper->setName("Brutal Decapitation Upper");
@@ -3480,7 +7033,11 @@ namespace MWRender
             }
             mResourceSystem->getSceneManager()->recreateShaders(prepared->lower);
             mResourceSystem->getSceneManager()->recreateShaders(prepared->upper);
-            if(!prewarmOnly)transferBloodDecalsToHead(*prepared, true);
+            if (!prewarmOnly)
+            {
+                transferBloodDecalsToHead(*prepared, true);
+                prepared->prepareDrawBuffers();
+            }
             if(prewarmOnly)
             {
                 if(auto* compile=mResourceSystem->getSceneManager()->getIncrementalCompileOperation())
@@ -3498,29 +7055,84 @@ namespace MWRender
             }
             // All allocation, decoding and contour validation finished before any visible mutation.
             if(mDecapitation)mDecapitation->restore();
-            for(auto type:{ESM::PRT_Head,ESM::PRT_Hair,ESM::PRT_Neck})
-                if(mObjectParts[type])
+            bool replacedBodyPart = false;
+            for(int part=0;part<ESM::PRT_Count;++part)
+                if(replaced[part] && mObjectParts[part])
                 {
-                    auto node=mObjectParts[type]->getNode();
-                    prepared->originals.emplace_back(node,node->getNodeMask());node->setNodeMask(0);
+                    if (part != ESM::PRT_Head && part != ESM::PRT_Hair && part != ESM::PRT_Neck)
+                        replacedBodyPart = true;
+                    auto node=mObjectParts[part]->getNode();
+                    osg::Node::NodeMask origMask = node->getNodeMask();
+                    if (origMask == 0 && mLimbSevering)
+                        for (const auto& [limbNode, limbMask] : mLimbSevering->originals)
+                            if (limbNode == node && limbMask != 0)
+                            {
+                                origMask = limbMask;
+                                break;
+                            }
+                    prepared->originals.emplace_back(node, origMask);
+                    node->setNodeMask(0);
                 }
+            if (replacedBodyPart)
+                clearRagdollGarmentCoverage();
             neckNode->second->addChild(prepared->lower);
             headNode->second->addChild(prepared->upper);
             prepared->committed=true;
-            for(auto& retained:prepared->retainedRigs)
-                retained.geometry->setBonePoseOverrides(std::move(retained.poses));
+            for(auto& retainedRig:prepared->retainedRigs)
+                retainedRig.geometry->setBonePoseOverrides(std::move(retainedRig.poses));
             prepared->preparationMilliseconds=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-preparationStart).count();
+            mDecapitationReplacedParts = replaced;
             mDecapitation=std::move(prepared);
             mDecapitationFailure=0;
+            syncDismembermentBoneOverrides();
             return true;
         }
         catch(const std::exception& error)
-        { if(!prewarmOnly)Log(Debug::Warning)<<"Procedural head separation rejected: "<<error.what();return false; }
+        { if(logRejection && !prewarmOnly)Log(Debug::Warning)<<"Procedural head separation rejected: "<<error.what();return false; }
+        };
+        const osg::Matrixf posedHead = mDecapitation ? mDecapitation->headInNeck * *neck
+            : mRestoredHeadInNeck ? *mRestoredHeadInNeck * *neck : *actualHead;
+        // A replacement helmet/neck mesh can need a different anatomical snapshot.
+        // Retry through the same contour/closure guards before retaining old geometry.
+        const bool canNeutralFallback = !prewarmOnly;
+        osg::Vec3f neckPos, neckScale, actualHeadPos, actualHeadScale;
+        osg::Quat neckRot, neckSo, actualHeadRot, actualHeadSo;
+        neck->decompose(neckPos, neckRot, neckScale, neckSo);
+        actualHead->decompose(actualHeadPos, actualHeadRot, actualHeadScale, actualHeadSo);
+        const float maxAnatomicalNeck = 9.0f * std::max(1.f, std::max({ neckScale.x(), neckScale.y(), neckScale.z() }));
+        const float rawNeckLen = (posedHead.getTrans() - neckPos).length();
+        const bool headDisplaced = canNeutralFallback && rawNeckLen > maxAnatomicalNeck;
+        if (!headDisplaced && attemptBuild(posedHead, !canNeutralFallback))
+            return true;
+        if (canNeutralFallback)
+        {
+            // A lying ragdoll corpse (or stock death pose / restored ragdoll pose on reload)
+            // can flex the chin into the chest or already have Bip01 Head separated from
+            // Bip01 Neck. Reconstruct an un-bent anatomical head relative to neck purely
+            // for snapshot clipping; upper still attaches to live Bip01 Head at its exact
+            // floor pose.
+            osg::Vec3f neckUp = osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), *neck);
+            if (neckUp.normalize() > 1e-4f)
+            {
+                const float scaleRef = std::max(0.85f, std::max({ neckScale.x(), neckScale.y(), neckScale.z() }));
+                const float neutralLen = headDisplaced
+                    ? (6.2f * scaleRef)
+                    : std::clamp((actualHeadPos - neckPos).length(), 5.f * scaleRef, 7.5f * scaleRef);
+                const osg::Matrixf neutralHead = osg::Matrixf::scale(actualHeadScale)
+                    * osg::Matrixf::rotate(neckRot)
+                    * osg::Matrixf::translate(neckPos + neckUp * neutralLen);
+                if (attemptBuild(neutralHead, true))
+                    return true;
+            }
+        }
+        return false;
     }
 
     void NpcAnimation::removeIndividualPart(ESM::PartReferenceType type)
     {
+        if (type == ESM::PRT_Weapon)
+            mBowMountAdjust.makeIdentity();
         if (type == ESM::PRT_Skirt || type == ESM::PRT_LKnee || type == ESM::PRT_RKnee)
             clearRagdollGarmentCoverage();
         mPartPriorities[type] = 0;
@@ -3570,8 +7182,11 @@ namespace MWRender
             {
                 if (auto* rig = dynamic_cast<SceneUtil::RigGeometry*>(&drawable))
                     mRigs.push_back(rig);
+                else if (auto* holder = dynamic_cast<SceneUtil::RigGeometryHolder*>(&drawable))
+                    mRigHolders.push_back(holder);
             }
             std::vector<SceneUtil::RigGeometry*> mRigs;
+            std::vector<SceneUtil::RigGeometryHolder*> mRigHolders;
         };
     }
 
@@ -3670,7 +7285,7 @@ namespace MWRender
     bool NpcAnimation::addOrReplaceIndividualPart(ESM::PartReferenceType type, int group, int priority,
         VFS::Path::NormalizedView mesh, bool enchantedGlow, osg::Vec4f* glowColor, bool isLight)
     {
-        if (mBodyAwareness)
+        if (mBodyAwareness && !mShadowOnly)
         {
             // Keep the actual worn torso/leg records. Arms, head and carried equipment
             // belong exclusively to the primary viewmodel, including during a kick.
@@ -3685,11 +7300,14 @@ namespace MWRender
                     return false;
             }
         }
-        // Hide only the camera's enclosing geometry; torso and equipment keep their actual race/body records.
-        if (Settings::game().mFirstPersonFullBody && mPtr == MWMechanics::getPlayer()
-            && (type == ESM::PRT_Head || type == ESM::PRT_Hair || type == ESM::PRT_Neck))
-            return false;
-        if ((Settings::game().mFirstPersonFullBody || MWMechanics::brutalDmFirstPerson())
+        if ((mPlayerDeathView || useFullBodyFirstPerson()) && mPtr == MWMechanics::getPlayer())
+        {
+            // A death pose can expose the collar. Keep its neck surface in place.
+            if (type == ESM::PRT_Head || type == ESM::PRT_Hair || (type == ESM::PRT_Neck && !mPlayerDeathView))
+                return false;
+        }
+        if (mViewMode == VM_FirstPerson && mNpcType != Type_Werewolf && !mShadowOnly && !mPlayerDeathView
+            && (Settings::game().mFirstPersonFullBody || MWMechanics::brutalDmFirstPerson())
             && mPtr == MWMechanics::getPlayer() && (type == ESM::PRT_LPauldron || type == ESM::PRT_RPauldron))
             return false;
         if (priority <= mPartPriorities[type])
@@ -3703,7 +7321,12 @@ namespace MWRender
             std::string_view bonename = sPartList.at(type);
             if (type == ESM::PRT_Shield && carriesLeftWeapon())
                 bonename = sBrutalLeftWeaponBone;
-            if (type == ESM::PRT_Weapon)
+            // The Dark Messiah bow set holds the bow in the left hand's own mount.
+            const bool leftBow = type == ESM::PRT_Weapon && (mViewMode == VM_FirstPerson || mShadowOnly)
+                && mViewmodelSet == BrutalViewmodel_Bow && getNode(sBrutalLeftWeaponBone);
+            if (leftBow)
+                bonename = sBrutalLeftWeaponBone;
+            else if (type == ESM::PRT_Weapon)
             {
                 const MWWorld::InventoryStore& inv = mPtr.getClass().getInventoryStore(mPtr);
                 MWWorld::ConstContainerStoreIterator weapon = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
@@ -3725,10 +7348,34 @@ namespace MWRender
             // PRT_Hair seems to be the only type that breaks consistency and uses a filter that's different from the
             // attachment bone
             const std::string_view bonefilter = (type == ESM::PRT_Hair) ? std::string_view{ "hair" } : bonename;
-            mObjectParts[type] = insertBoundedPart(mesh, bonename, bonefilter, enchantedGlow, glowColor, isLight);
+            mObjectParts[type] = insertBoundedPart(mesh, bonename, bonefilter, enchantedGlow && !mShadowOnly, glowColor, isLight);
             mPartModels[type] = mesh.value();
+            if (mViewMode == VM_FirstPerson && mNpcType != Type_Werewolf && !useFullBodyFirstPerson() && !mBodyAwareness
+                && mPtr == MWMechanics::getPlayer() && MWMechanics::brutalDmFirstPerson()
+                && type != ESM::PRT_Weapon && type != ESM::PRT_Shield)
+            {
+                // Some ordinary .1st garments include a chest weighted to Spine2.
+                // That torso lies outside the arm rig's aimed/lowered neck subtree.
+                // The separate body owns it; keep only arm-owned surfaces here.
+                RobeRigVisitor visitor;
+                mObjectParts[type]->getNode()->accept(visitor);
+                const auto retainArms = [](auto* rig) {
+                    std::vector<std::string> arms{ "Bip01 L Clavicle", "Bip01 R Clavicle",
+                        "Bip01 L UpperArm", "Bip01 R UpperArm", "Bip01 L Forearm", "Bip01 R Forearm",
+                        "Bip01 L Hand", "Bip01 R Hand" };
+                    for (const auto& bone : rig->getInfluencingBoneNames())
+                        if (Misc::StringUtils::lowerCase(bone).starts_with("bip01 l finger")
+                            || Misc::StringUtils::lowerCase(bone).starts_with("bip01 r finger"))
+                            arms.push_back(bone);
+                    rig->retainTrianglesOfBones(arms);
+                };
+                for (auto* rig : visitor.mRigs)
+                    retainArms(rig);
+                for (auto* rig : visitor.mRigHolders)
+                    retainArms(rig);
+            }
             if (group == MWWorld::InventoryStore::Slot_Robe && mPtr == MWMechanics::getPlayer()
-                && (mBodyAwareness || (mViewMode == VM_FirstPerson && !useFullBodyFirstPerson())))
+                && !mShadowOnly && (mBodyAwareness || (mViewMode == VM_FirstPerson && !useFullBodyFirstPerson())))
                 fitFirstPersonRobe(*mObjectParts[type]->getNode());
         }
         catch (std::exception& e)
@@ -3857,10 +7504,36 @@ namespace MWRender
     {
         Animation::addControllers();
 
-        // This world-space body never aims its limbs with the camera pitch.
+        mLevitationLegControllers = {};
+        mBodyTwistControllers = {};
         if (mBodyAwareness)
+        {
+            mLevitationLegControllers[0] = addRotateController("bip01 l thigh");
+            mLevitationLegControllers[1] = addRotateController("bip01 r thigh");
+            for (auto& controller : mLevitationLegControllers)
+                if (controller)
+                    controller->setEnabled(false);
+
+            static constexpr std::array<std::string_view, 3> spineBones
+                = { "bip01 spine", "bip01 spine1", "bip01 spine2" };
+            for (size_t i = 0; i < spineBones.size(); ++i)
+            {
+                mBodyTwistControllers[i] = addRotateController(spineBones[i]);
+                if (mBodyTwistControllers[i])
+                    mBodyTwistControllers[i]->setEnabled(false);
+            }
+        }
+
+        // The visible torso and legs keep their world-space pose.
+        if (mBodyAwareness && !mShadowOnly)
             return;
         mFirstPersonNeckController = nullptr;
+        mFirstPersonArmPitchControllers = {};
+        if (mViewMode != VM_FirstPerson)
+        {
+            mArmPitchFactor = 1.f;
+            mArmPitchFactorInitialized = false;
+        }
         WeaponAnimation::deleteControllers();
 
         if (mViewMode == VM_FirstPerson)
@@ -3874,23 +7547,48 @@ namespace MWRender
                 {
                     osg::MatrixTransform* node = found->second.get();
                     mFirstPersonNeckController = new RotateController(mObjectRoot.get());
-                    if (MWMechanics::brutalDmFirstPerson())
+                    mFirstPersonNeckController->setOffsetProvider([this] { return liveBodyEyeOffset(); });
+                    const bool dmFirstPerson = mNpcType != Type_Werewolf && MWMechanics::brutalDmFirstPerson();
+                    if (dmFirstPerson)
                         mFirstPersonNeckController->setRotationCarrier(
                             dynamic_cast<const osg::MatrixTransform*>(getNode("Brutal Camera Carrier")));
                     node->addUpdateCallback(mFirstPersonNeckController);
                     mActiveControllers.emplace_back(node, mFirstPersonNeckController);
+                    if (!useFullBodyFirstPerson() && !mBodyAwareness && mPtr == MWMechanics::getPlayer()
+                        && dmFirstPerson)
+                    {
+                        int idx = 0;
+                        for (const char* bone : { "bip01 l clavicle", "bip01 r clavicle" })
+                        {
+                            if (auto it = mNodeMap.find(bone); it != mNodeMap.end())
+                            {
+                                osg::MatrixTransform* clavicle = it->second.get();
+                                auto* ctrl = new RotateController(mObjectRoot.get());
+                                ctrl->setTransientPose(true);
+                                ctrl->setPivotProvider([this] {
+                                    return mFirstPersonNeckController ? mFirstPersonNeckController->getLastPostPivot()
+                                                                      : osg::Vec3f();
+                                });
+                                ctrl->setEnabled(false);
+                                clavicle->addUpdateCallback(ctrl);
+                                mActiveControllers.emplace_back(clavicle, ctrl);
+                                mFirstPersonArmPitchControllers[idx++] = ctrl;
+                            }
+                        }
+                    }
                 }
             }
         }
         else if (mViewMode == VM_Normal)
         {
+            mSwimCameraPivotBlend = 0.f;
             WeaponAnimation::addControllers(mNodeMap, mActiveControllers, mObjectRoot.get());
         }
     }
 
     void NpcAnimation::showWeapons(bool showWeapon)
     {
-        if (mBodyAwareness)
+        if (mBodyAwareness && !mShadowOnly)
             return; // In particular, do not clear the real player's attacking flag.
         mShowWeapons = showWeapon;
         mAmmunition.reset();
@@ -3920,16 +7618,22 @@ namespace MWRender
         {
             removeIndividualPart(ESM::PRT_Weapon);
             // If we remove/hide weapon from player, we should reset attack animation as well
-            if (mPtr == MWMechanics::getPlayer())
+            if (!mBodyAwareness && mPtr == MWMechanics::getPlayer())
                 mPtr.getClass().getCreatureStats(mPtr).setAttackingOrSpell(false);
         }
 
         updateHolsteredWeapon(!mShowWeapons);
         updateQuiver();
+        if (mPlayerShadowAnimation)
+            mPlayerShadowAnimation->showWeapons(mShowWeapons);
     }
 
     bool NpcAnimation::updateCarriedLeftVisible(const int weaptype) const
     {
+        if (mPtr == MWMechanics::getPlayer()
+            && mPtr.getClass().getCreatureStats(mPtr).mBrutalCarryingObject)
+            return false;
+
         if (carriesLeftWeapon())
             return mPtr.getClass().getCreatureStats(mPtr).getDrawState() == MWMechanics::DrawState::Weapon;
 
@@ -3965,7 +7669,7 @@ namespace MWRender
 
     void NpcAnimation::showCarriedLeft(bool show)
     {
-        if (mBodyAwareness)
+        if (mBodyAwareness && !mShadowOnly)
             return;
         if (show && mViewMode == VM_FirstPerson && MWMechanics::brutalDmFirstPerson()
             && mPtr == MWMechanics::getPlayer() && carriesShield()
@@ -3995,20 +7699,532 @@ namespace MWRender
             {
                 if (mesh.empty())
                     reserveIndividualPart(ESM::PRT_Shield, MWWorld::InventoryStore::Slot_CarriedLeft, 1);
-                if (iter->getType() == ESM::Light::sRecordId && mObjectParts[ESM::PRT_Shield])
+                if (!mShadowOnly && iter->getType() == ESM::Light::sRecordId && mObjectParts[ESM::PRT_Shield])
                     addExtraLight(mObjectParts[ESM::PRT_Shield]->getNode()->asGroup(),
                         SceneUtil::LightCommon(*iter->get<ESM::Light>()->mBase));
+            }
+            if (!mShadowOnly && iter->getType() == ESM::Armor::sRecordId && mObjectParts[ESM::PRT_Shield])
+            {
+                auto* shield = mObjectParts[ESM::PRT_Shield]->getNode()->asGroup();
+                const auto& saved = iter->getRefData().getAnimationState().mEquippedShieldProjectiles;
+                if (shield && !saved.empty() && std::ranges::none_of(mStuckProjectiles,
+                        [shield](const auto& missile) { return missile.mParent.get() == shield; }))
+                    for (const auto& missile : saved)
+                        restoreStuckProjectile(*shield, missile.mItem, osg::Matrixf(missile.mTransform.data()));
             }
         }
         else
             removeIndividualPart(ESM::PRT_Shield);
 
         updateHolsteredShield(mShowCarriedLeft);
+        if (mPlayerShadowAnimation)
+            mPlayerShadowAnimation->showCarriedLeft(mShowCarriedLeft);
+    }
+
+    void NpcAnimation::loadArrowMount()
+    {
+        mArrowMount.reset();
+        constexpr VFS::Path::NormalizedView path("animations/brutal_fp_bow/arrow-mount.txt");
+        if (!mResourceSystem->getVFS()->exists(path))
+            return;
+        try
+        {
+            Files::IStreamPtr stream = mResourceSystem->getVFS()->get(path);
+            std::string word;
+            ArrowMount mount;
+            int found = 0;
+            while (*stream >> word)
+            {
+                osg::Vec3f* target = word == "nock" ? &mount.mNock
+                    : word == "rest"                ? &mount.mRest
+                    : word == "hold"                ? &mount.mHold
+                                                    : nullptr;
+                if (target == nullptr)
+                    continue;
+                *stream >> target->x() >> target->y() >> target->z();
+                ++found;
+            }
+            if (found >= 2)
+                mArrowMount = mount;
+        }
+        catch (const std::exception& e)
+        {
+            Log(Debug::Warning) << "Bow arrow mount: " << e.what();
+        }
+    }
+
+    std::optional<osg::Vec3f> NpcAnimation::getBowNockWorld() const
+    {
+        if (!mArrowMount)
+            return std::nullopt;
+        // Anchor the nock and bowstring in the first-joint hook crease of the curled index and
+        // middle fingers (Mediterranean draw) rather than Dark Messiah's wrist-adjacent offset
+        // or the curled-in fingertips (which cross too far left at full draw).
+        const auto f11 = getBoneWorldMatrix("Bip01 R Finger11");
+        const auto f21 = getBoneWorldMatrix("Bip01 R Finger21");
+        if (f11 && f21)
+            return (f11->getTrans() + f21->getTrans()) * 0.5f;
+        if (const auto right = getBoneWorldMatrix("Bip01 R Hand"))
+            return mArrowMount->mNock * *right;
+        return std::nullopt;
+    }
+
+    std::optional<osg::Vec3f> NpcAnimation::getBowstringNockWorld() const
+    {
+        if (mBowstringMorphs.empty())
+            return std::nullopt;
+        const auto& bm = mBowstringMorphs.front();
+        osg::ref_ptr<SceneUtil::MorphGeometry> geom;
+        if (!bm.mGeometry.lock(geom) || !bm.mLiveOffsets || bm.mVertices.empty()
+            || geom->getMorphTargetList().size() < 2)
+            return std::nullopt;
+        const auto mpaths = geom->getParentalNodePaths();
+        if (mpaths.empty())
+            return std::nullopt;
+        const float w = geom->getMorphTarget(1).getWeight();
+        const osg::Vec3f localNock = bm.mRestNock + bm.mLastAppliedPull * w;
+        return localNock * osg::computeLocalToWorld(mpaths.front());
+    }
+
+    void NpcAnimation::collectBowstringMorphs(osg::Node& root)
+    {
+        struct BowstringMorphVisitor final : osg::NodeVisitor
+        {
+            std::vector<BowstringMorph>& mOut;
+            explicit BowstringMorphVisitor(std::vector<BowstringMorph>& out)
+                : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
+                , mOut(out)
+            {
+                setNodeMaskOverride(~0u);
+            }
+            void apply(osg::Drawable& drawable) override
+            {
+                auto* geom = dynamic_cast<SceneUtil::MorphGeometry*>(&drawable);
+                if (!geom || geom->getMorphTargetList().size() < 2)
+                    return;
+                const osg::Vec3Array* baseVerts = geom->getMorphTarget(0).getOffsets();
+                const osg::Vec3Array* origOffsets = geom->getMorphTarget(1).getOffsets();
+                if (!baseVerts || !origOffsets || baseVerts->size() != origOffsets->size() || baseVerts->empty())
+                    return;
+
+                float maxDelta = 0.f;
+                for (const osg::Vec3f& d : *origOffsets)
+                    maxDelta = std::max(maxDelta, d.length());
+                if (maxDelta < 15.f)
+                    return;
+
+                osg::Vec3f restNockSum;
+                osg::Vec3f origDeltaSum;
+                std::size_t peakCount = 0;
+                const float peakThreshold = maxDelta * 0.90f;
+                for (std::size_t i = 0; i < origOffsets->size(); ++i)
+                {
+                    if ((*origOffsets)[i].length() >= peakThreshold)
+                    {
+                        restNockSum += (*baseVerts)[i];
+                        origDeltaSum += (*origOffsets)[i];
+                        ++peakCount;
+                    }
+                }
+                if (peakCount == 0)
+                    return;
+
+                const osg::Vec3f restNock = restNockSum / static_cast<float>(peakCount);
+                const osg::Vec3f origNockDelta = origDeltaSum / static_cast<float>(peakCount);
+                const float origDeltaLen2 = origNockDelta.length2();
+                if (origDeltaLen2 < 1e-4f)
+                    return;
+
+                BowstringMorph morph;
+                morph.mGeometry = geom;
+                morph.mRestNock = restNock;
+                morph.mOrigNockDelta = origNockDelta;
+                morph.mLastDrawPull = osg::Vec3f(origNockDelta.x(), 0.f, 0.f);
+                morph.mLastAppliedPull = origNockDelta;
+
+                const float stringThreshold = maxDelta * 0.50f;
+                for (std::size_t i = 0; i < origOffsets->size(); ++i)
+                {
+                    const osg::Vec3f& d = (*origOffsets)[i];
+                    if (d.length() > stringThreshold)
+                    {
+                        const float alpha = std::clamp((d * origNockDelta) / origDeltaLen2, 0.f, 1.f);
+                        morph.mVertices.push_back({ i, d, alpha });
+                    }
+                }
+                if (morph.mVertices.empty())
+                    return;
+
+                // Deep-clone target [1] offsets so we never mutate the shared VFS template.
+                morph.mLiveOffsets = new osg::Vec3Array(*origOffsets);
+                geom->getMorphTarget(1).setOffsets(morph.mLiveOffsets.get());
+                mOut.push_back(std::move(morph));
+            }
+        };
+
+        BowstringMorphVisitor visitor(mBowstringMorphs);
+        root.accept(visitor);
+    }
+
+    void NpcAnimation::fitBowstring()
+    {
+        osg::Node* weaponNode = mObjectParts[ESM::PRT_Weapon] ? mObjectParts[ESM::PRT_Weapon]->getNode() : nullptr;
+        if (!mArrowMount || mViewMode != VM_FirstPerson || mViewmodelSet != BrutalViewmodel_Bow || !weaponNode)
+        {
+            mBowstringMorphs.clear();
+            mBowstringWeaponNode = nullptr;
+            return;
+        }
+        if (weaponNode != mBowstringWeaponNode.get())
+        {
+            mBowstringMorphs.clear();
+            mBowstringWeaponNode = weaponNode;
+            collectBowstringMorphs(*weaponNode);
+        }
+        if (mBowstringMorphs.empty())
+            return;
+
+        const auto nockOpt = getBowNockWorld();
+        if (!nockOpt)
+            return;
+
+        const osg::Vec3f nockWorld = *nockOpt;
+        const float time = getCurrentTime("bowandarrow");
+        const float fastStart = getTextKeyTime("bowandarrow: shoot fast start");
+        const bool fast = fastStart >= 0.f && time >= fastStart;
+        const float pullStart = getTextKeyTime(fast ? "bowandarrow: shoot fast min attack" : "bowandarrow: shoot min attack");
+        const float maxAttack = getTextKeyTime(fast ? "bowandarrow: shoot fast max attack" : "bowandarrow: shoot max attack");
+        const bool drawingOrHolding
+            = mAmmunition && time >= 0.f && pullStart >= 0.f && maxAttack >= 0.f && time <= maxAttack + 0.01f;
+
+        float engage = 0.f;
+        if (drawingOrHolding)
+        {
+            constexpr float halfBlend = 0.04f;
+            const float u = std::clamp((time - (pullStart - halfBlend)) / (2.f * halfBlend), 0.f, 1.f);
+            engage = u * u * (3.f - 2.f * u);
+        }
+
+        for (BowstringMorph& morph : mBowstringMorphs)
+        {
+            osg::ref_ptr<SceneUtil::MorphGeometry> geom;
+            if (!morph.mGeometry.lock(geom) || !morph.mLiveOffsets || geom->getMorphTargetList().size() < 2)
+                continue;
+
+            const float w = geom->getMorphTarget(1).getWeight();
+            osg::Vec3f desiredPull = morph.mLastDrawPull;
+
+            if (drawingOrHolding)
+            {
+                const osg::NodePathList paths = geom->getParentalNodePaths();
+                if (!paths.empty())
+                {
+                    const osg::Matrixf morphToWorld = osg::computeLocalToWorld(paths.front());
+                    const osg::Vec3f nockLocal = nockWorld * osg::Matrixf::inverse(morphToWorld);
+                    osg::Vec3f rawPull = nockLocal - morph.mRestNock;
+                    // Bowstrings only pull backward toward the archer (-X in Morrowind bow space).
+                    if (rawPull.x() > 0.f)
+                        rawPull.set(0.f, 0.f, 0.f);
+                    const osg::Vec3f actualPull = rawPull * engage;
+                    morph.mLastDrawPull = actualPull;
+                    desiredPull = w > 0.05f ? actualPull / w : actualPull;
+                }
+            }
+
+            if ((desiredPull - morph.mLastAppliedPull).length2() <= 1e-6f)
+                continue;
+
+            const osg::Vec3f deltaCorrection = desiredPull - morph.mOrigNockDelta;
+            for (const BowstringMorphVertex& v : morph.mVertices)
+                (*morph.mLiveOffsets)[v.mIndex] = v.mOrigOffset + deltaCorrection * v.mAlpha;
+
+            morph.mLastAppliedPull = desiredPull;
+            // Offsets can rotate as well as grow. MorphGeometry::dirty() retains
+            // its cached all-target bound, so explicitly invalidate changed shapes.
+            geom->dirtyBound();
+            geom->dirty();
+        }
+    }
+
+    void NpcAnimation::fitBowArm()
+    {
+        if (!mArrowMount || mViewMode != VM_FirstPerson || useFullBodyFirstPerson() || mBodyAwareness
+            || mViewmodelSet != BrutalViewmodel_Bow)
+            return;
+
+        const float time = getCurrentTime("bowandarrow");
+        if (time < 0.f)
+            return;
+
+        const float fastStart = getTextKeyTime("bowandarrow: shoot fast start");
+        const bool fast = fastStart >= 0.f && time >= fastStart;
+        const float pullStart = getTextKeyTime(fast ? "bowandarrow: shoot fast min attack" : "bowandarrow: shoot min attack");
+        const float maxAttack = getTextKeyTime(fast ? "bowandarrow: shoot fast max attack" : "bowandarrow: shoot max attack");
+        const float followStart
+            = getTextKeyTime(fast ? "bowandarrow: shoot fast follow start" : "bowandarrow: shoot follow start");
+        const float followStop
+            = getTextKeyTime(fast ? "bowandarrow: shoot fast follow stop" : "bowandarrow: shoot follow stop");
+        if (pullStart < 0.f || maxAttack <= pullStart || time < pullStart)
+            return;
+
+        float w = 0.f;
+        if (time <= maxAttack)
+        {
+            const float u = std::clamp((time - pullStart) / (maxAttack - pullStart), 0.f, 1.f);
+            w = u * u * (3.f - 2.f * u);
+        }
+        else if (followStart < 0.f || time <= followStart)
+        {
+            w = 1.f;
+        }
+        else if (followStop > followStart && time < followStop)
+        {
+            const float u = std::clamp((followStop - time) / (followStop - followStart), 0.f, 1.f);
+            w = u * u * (3.f - 2.f * u);
+        }
+        if (w <= 1e-4f)
+            return;
+
+        const NodeMap& nodeMap = getNodeMap();
+        const auto findBone = [&](std::string_view name) -> osg::MatrixTransform* {
+            const auto it = nodeMap.find(Misc::StringUtils::lowerCase(name));
+            return it != nodeMap.end() ? it->second.get() : nullptr;
+        };
+
+        osg::MatrixTransform* upperBone = findBone("Bip01 L UpperArm");
+        osg::MatrixTransform* forearmBone = findBone("Bip01 L Forearm");
+        osg::MatrixTransform* handBone = findBone("Bip01 L Hand");
+        osg::MatrixTransform* bowBone = findBone(sBrutalLeftWeaponBone);
+        if (!upperBone || !forearmBone || !handBone || !bowBone || upperBone->getNumParents() == 0)
+            return;
+
+        const auto upperParentPaths = upperBone->getParent(0)->getParentalNodePaths();
+        const auto wUpperOpt = getBoneWorldMatrix("Bip01 L UpperArm");
+        const auto wForearmOpt = getBoneWorldMatrix("Bip01 L Forearm");
+        const auto wHandOpt = getBoneWorldMatrix("Bip01 L Hand");
+        const auto wBowOpt = getBoneWorldMatrix(sBrutalLeftWeaponBone);
+        const auto wFinger1Opt = getBoneWorldMatrix("Bip01 L Finger1");
+        if (upperParentPaths.empty() || !wUpperOpt || !wForearmOpt || !wHandOpt || !wBowOpt)
+            return;
+
+        const osg::Matrixf wUpperParent = osg::computeLocalToWorld(upperParentPaths.front());
+        const osg::Matrixf wUpper = *wUpperOpt;
+        const osg::Matrixf wForearm = *wForearmOpt;
+        const osg::Matrixf wHand = *wHandOpt;
+        const osg::Matrixf wBow = *wBowOpt;
+
+        const osg::Vec3f pShOrig = wUpper.getTrans();
+        const osg::Vec3f pEl = wForearm.getTrans();
+        const osg::Vec3f pHa = wHand.getTrans();
+
+        // Shift the left shoulder slightly outward (closer to true shoulder width) at full draw
+        // so the straightened left sleeve clears the arrow fletching and bowstring cleanly.
+        const float actorYaw = mPtr.getRefData().getPosition().rot[2];
+        const osg::Vec3f leftDir(-std::cos(actorYaw), std::sin(actorYaw), 0.f);
+        const osg::Vec3f pSh = pShOrig + leftDir * (2.6f * w);
+
+        osg::Vec3f dShEl = pEl - pShOrig;
+        osg::Vec3f dStraight = pHa - pSh;
+        if (dShEl.normalize() < 1e-3f || dStraight.normalize() < 1e-3f)
+            return;
+
+        const auto rotateWorldInPlace = [](const osg::Matrixf& mat, const osg::Quat& q) {
+            osg::Matrixf out = mat;
+            out.setTrans(0.f, 0.f, 0.f);
+            out = out * osg::Matrixf::rotate(q);
+            out.setTrans(mat.getTrans());
+            return out;
+        };
+
+        // 1. Straighten upper arm onto shoulder -> hand line at full draw and release.
+        osg::Quat qUpperFull, qUpper;
+        qUpperFull.makeRotate(dShEl, dStraight);
+        qUpper.slerp(w, osg::Quat(), qUpperFull);
+        osg::Matrixf wUpperNew = rotateWorldInPlace(wUpper, qUpper);
+        wUpperNew.setTrans(pSh);
+        const osg::Matrixf mUpperNew = wUpperNew * osg::Matrixf::inverse(wUpperParent);
+
+        // 2. Extend forearm straight along the new upper-arm axis (0 deg elbow bend at w = 1).
+        const osg::Matrixf mForearmOrig = forearmBone->getMatrix();
+        const osg::Matrixf mHandOrig = handBone->getMatrix();
+        const osg::Matrixf wForearmAfterU = mForearmOrig * wUpperNew;
+        const osg::Vec3f pElNew = wForearmAfterU.getTrans();
+        osg::Vec3f dElHaCurr = (mHandOrig * wForearmAfterU).getTrans() - pElNew;
+        osg::Vec3f dUpperNew = pElNew - pSh;
+        if (dElHaCurr.normalize() < 1e-3f || dUpperNew.normalize() < 1e-3f)
+            return;
+
+        osg::Quat qForearmFull, qForearm;
+        qForearmFull.makeRotate(dElHaCurr, dUpperNew);
+        qForearm.slerp(w, osg::Quat(), qForearmFull);
+        const osg::Matrixf wForearmNew = rotateWorldInPlace(wForearmAfterU, qForearm);
+        const osg::Matrixf mForearmNew = wForearmNew * osg::Matrixf::inverse(wUpperNew);
+
+        const osg::Vec3f pHaNew = (mHandOrig * wForearmNew).getTrans();
+
+        // 3. Remove the sideways wrist kink introduced by hand_map["L"] so forearm -> wrist ->
+        // fist forms one strong straight line pushing into the bow grip, while counter-rotating
+        // Brutal Left Weapon around the seated grip center so bow aim stays unchanged.
+        osg::Quat qWrist;
+        if (wFinger1Opt)
+        {
+            osg::Vec3f dHandOrig = wFinger1Opt->getTrans() - pHa;
+            if (dHandOrig.normalize() >= 1e-3f)
+            {
+                osg::Quat qWristFull;
+                qWristFull.makeRotate(dHandOrig, dUpperNew);
+                qWrist.slerp(0.75f * w, osg::Quat(), qWristFull);
+            }
+        }
+        osg::Matrixf wHandNew = rotateWorldInPlace(wHand, qWrist);
+        wHandNew.setTrans(pHaNew);
+        const osg::Matrixf mHandNew = wHandNew * osg::Matrixf::inverse(wForearmNew);
+
+        const osg::Matrixf mBowOrig = bowBone->getMatrix();
+        const osg::Vec3f gripLocal(0.5f, 3.6f, -0.10f);
+        const osg::Vec3f pGripNew = (gripLocal * mBowOrig) * wHandNew;
+        osg::Matrixf wBowNew = wBow;
+        wBowNew.setTrans(0.f, 0.f, 0.f);
+        wBowNew.setTrans(pGripNew - osg::Matrixf::transform3x3(gripLocal, wBowNew));
+        const osg::Matrixf mBowNew = wBowNew * osg::Matrixf::inverse(wHandNew);
+
+        mBowArmSourcePose.emplace_back(upperBone, upperBone->getMatrix());
+        mBowArmSourcePose.emplace_back(forearmBone, mForearmOrig);
+        mBowArmSourcePose.emplace_back(handBone, mHandOrig);
+        mBowArmSourcePose.emplace_back(bowBone, mBowOrig);
+
+        upperBone->setMatrix(mUpperNew);
+        forearmBone->setMatrix(mForearmNew);
+        handBone->setMatrix(mHandNew);
+        bowBone->setMatrix(mBowNew);
+
+        if (mSkeleton)
+            mSkeleton->markDirty();
+    }
+
+    void NpcAnimation::fitNockedArrow()
+    {
+        fitBowArm();
+        fitBowstring();
+
+        if (!mAmmunition)
+            mHasLastBowArrowAim = false;
+
+        if (mArrowMount && mNockedArrow && mAmmunition && mViewMode == VM_FirstPerson
+            && mViewmodelSet == BrutalViewmodel_Bow && mNockedArrow->getNumParents() > 0)
+        {
+            const auto right = getBoneWorldMatrix("Bip01 R Hand");
+            const auto left = getBoneWorldMatrix("Bip01 L Hand");
+            const auto nockOpt = getBowNockWorld();
+            const osg::NodePathList paths = mNockedArrow->getParent(0)->getParentalNodePaths();
+            if (right && left && nockOpt && !paths.empty())
+            {
+                const float time = getCurrentTime("bowandarrow");
+                const float fastStart = getTextKeyTime("bowandarrow: shoot fast start");
+                const bool fast = fastStart >= 0.f && time >= fastStart;
+                const float fastNock = fast ? getTextKeyTime("bowandarrow: shoot fast nock") : -1.f;
+                const float maxAttack
+                    = getTextKeyTime(fast ? "bowandarrow: shoot fast max attack" : "bowandarrow: shoot max attack");
+                // In Dark Messiah's fast-reload clip the right hand grabs the next arrow behind/above
+                // the camera before sweeping into view from the top-right; keep the long shaft hidden
+                // until the hand actually enters the frame so it doesn't poke in from the top-left sky.
+                const bool hideEarlyFast = fast && fastNock >= 0.f && time < fastNock - 0.04f;
+                mNockedArrow->setNodeMask(hideEarlyFast ? 0u : ~0u);
+
+                const bool launching = maxAttack >= 0.f && time > maxAttack + 0.005f;
+                osg::Vec3f nock = *nockOpt;
+                osg::Vec3f rest = mArrowMount->mRest * *left;
+                if (const auto bowMount = getBoneWorldMatrix(sBrutalLeftWeaponBone))
+                {
+                    const osg::Vec3f restLocal = rest * osg::Matrixf::inverse(*bowMount);
+                    rest = (restLocal * mBowMountAdjust) * *bowMount;
+                }
+                osg::Vec3f forward = rest - nock;
+                bool validForward = false;
+                if (launching && mHasLastBowArrowAim)
+                {
+                    // During the release power stroke (maxAttack -> shoot release), slide the arrow
+                    // straight forward along its full-draw aim ray driven by the snapping bowstring
+                    // so the string propels the arrow instead of overtaking it.
+                    forward = mLastBowArrowForward;
+                    validForward = true;
+                    if (const auto strNock = getBowstringNockWorld())
+                    {
+                        const float advance = std::max(0.f, (*strNock - mLastBowArrowNock) * forward);
+                        nock = mLastBowArrowNock + forward * advance;
+                    }
+                    else
+                        nock = mLastBowArrowNock;
+                }
+                else if (forward.normalize() >= 1e-3f)
+                {
+                    validForward = true;
+                    // Turn the arrow onto the rest as the source animation starts pulling the string.
+                    osg::Vec3f held = osg::Matrixf::transform3x3(mArrowMount->mHold, *right);
+                    const float pull = fast
+                        ? (getTextKeyTime("bowandarrow: shoot fast min attack") >= 0.f
+                                ? getTextKeyTime("bowandarrow: shoot fast min attack") + 0.06f
+                                : fastNock)
+                        : getTextKeyTime("bowandarrow: shoot min attack");
+                    if (pull >= 0.f && time >= 0.f && time < pull && held.normalize() > 1e-3f)
+                    {
+                        const float nockTime = fast ? 0.14f : 0.15f;
+                        const float u = std::clamp(1.f + (time - pull) / nockTime, 0.f, 1.f);
+                        const float onBow = u * u * (3.f - 2.f * u);
+                        forward = held * (1.f - onBow) + forward * onBow;
+                        if (forward.normalize() < 1e-3f)
+                            validForward = false;
+                    }
+                    if (validForward)
+                    {
+                        mLastBowArrowNock = nock;
+                        mLastBowArrowForward = forward;
+                        mHasLastBowArrowAim = true;
+                    }
+                }
+                if (validForward)
+                {
+                    // Same orientation as in flight: +Y forward, no roll.
+                    osg::Vec3f side = forward ^ osg::Z_AXIS;
+                    if (side.normalize() < 1e-4f)
+                        side = osg::X_AXIS;
+                    const osg::Vec3f up = side ^ forward;
+                    const osg::Matrixf world = osg::Matrixf(side.x(), side.y(), side.z(), 0.f, forward.x(),
+                                                   forward.y(), forward.z(), 0.f, up.x(), up.y(), up.z(), 0.f, 0.f,
+                                                   0.f, 0.f, 1.f)
+                        * osg::Matrixf::translate(nock - forward * mNockedArrowBack);
+                    mNockedArrow->setMatrix(world * osg::Matrixf::inverse(osg::computeLocalToWorld(paths.front())));
+                }
+            }
+        }
     }
 
     void NpcAnimation::attachArrow()
     {
         WeaponAnimation::attachArrow(mPtr);
+
+        // The Dark Messiah bow: the arrow follows the fingers that hold it, not the bow's own arrow bone.
+        if (mArrowMount && mAmmunition && mViewMode == VM_FirstPerson && mViewmodelSet == BrutalViewmodel_Bow)
+        {
+            osg::ref_ptr<osg::Node> arrow = mAmmunition->getNode();
+            if (arrow->getNumParents() > 0)
+            {
+                osg::Group* bone = arrow->getParent(0);
+                if (!mNockedArrow)
+                    mNockedArrow = new osg::MatrixTransform;
+                if (mNockedArrow->getNumParents() > 0 && mNockedArrow->getParent(0) != bone)
+                    mNockedArrow->getParent(0)->removeChild(mNockedArrow);
+                if (mNockedArrow->getNumParents() == 0)
+                    bone->addChild(mNockedArrow);
+                bone->removeChild(arrow);
+                mNockedArrow->addChild(arrow);
+                osg::ComputeBoundsVisitor bounds;
+                arrow->accept(bounds);
+                // The nock is the back end of the shaft.
+                mNockedArrowBack = bounds.getBoundingBox().valid() ? bounds.getBoundingBox().yMin() : 0.f;
+                fitNockedArrow();
+            }
+        }
 
         const MWWorld::InventoryStore& inv = mPtr.getClass().getInventoryStore(mPtr);
         MWWorld::ConstContainerStoreIterator ammo = inv.getSlot(MWWorld::InventoryStore::Slot_Ammunition);
@@ -4087,6 +8303,8 @@ namespace MWRender
 
     void NpcAnimation::equipmentChanged()
     {
+        clearNpcGuardPose();
+        clearNpcTwoHandGuardPose();
         if (Settings::game().mShieldSheathing)
         {
             int weaptype = ESM::Weapon::None;
@@ -4121,6 +8339,8 @@ namespace MWRender
         mHeadAnimationTime->updatePtr(updated);
         if (mBodyAwarenessAnimation)
             mBodyAwarenessAnimation->updatePtr(updated);
+        if (mPlayerShadowAnimation)
+            mPlayerShadowAnimation->updatePtr(updated);
     }
 
     // Remember body parts so we only have to search through the store once for each race/gender/viewmode combination

@@ -94,6 +94,7 @@ namespace MWPhysics
         bool mInWater = false;
         bool mInWaterZone = false;  // Near water, needs buoyancy checks
         float mSubmersionDepth = 0.0f;
+        float mBuoyancy = -1.f; // Jolt buoyancy factor from the prop's material (computed on first use)
     };
 }
 

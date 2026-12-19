@@ -77,6 +77,7 @@ bool parseOptions(int argc, char** argv, OMW::Engine& engine, Files::Configurati
 
     Debug::setupLogging(cfgMgr.getLogPath(), "OpenMW");
     Log(Debug::Info) << Version::getOpenmwVersionDescription();
+    Log(Debug::Info) << "Executable dir: " << cfgMgr.getLocalPath();
 
     // Self-heal duplicate content=/groundcover= entries in the user's config files so a stray duplicate never
     // aborts the game with "Content file specified more than once".

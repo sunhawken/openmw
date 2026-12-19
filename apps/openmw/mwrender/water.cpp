@@ -309,8 +309,8 @@ namespace MWRender
         unsigned int mNodeMask;
 
         static constexpr unsigned int sDefaultCullMask = Mask_Effect | Mask_Scene | Mask_Object | Mask_Static
-            | Mask_Terrain | Mask_Actor | Mask_ParticleSystem | Mask_Sky | Mask_Sun | Mask_Player | Mask_Lighting
-            | Mask_Groundcover;
+            | Mask_Terrain | Mask_Actor | Mask_ParticleSystem | Mask_Sky | Mask_Sun | Mask_Player | Mask_FirstPerson
+            | Mask_Lighting | Mask_Groundcover;
     };
 
     class Reflection : public SceneUtil::RTTNode

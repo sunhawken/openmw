@@ -108,7 +108,8 @@ namespace MWBase
 
         /// Makes \a ptr fight \a target. Also shouts a combat taunt.
         virtual void startCombat(
-            const MWWorld::Ptr& ptr, const MWWorld::Ptr& target, const std::set<MWWorld::Ptr>* targetAllies)
+            const MWWorld::Ptr& ptr, const MWWorld::Ptr& target, const std::set<MWWorld::Ptr>* targetAllies,
+            bool temporaryArrestCombat = false)
             = 0;
 
         /// Removes an actor and its allies from combat with the actor's targets.
@@ -268,6 +269,8 @@ namespace MWBase
         virtual bool isCastingSpell(const MWWorld::Ptr& ptr) const = 0;
         virtual bool isReadyToBlock(const MWWorld::Ptr& ptr) const = 0;
         virtual bool isAttackingOrSpell(const MWWorld::Ptr& ptr) const = 0;
+        virtual bool isMeleeAttackActive(const MWWorld::Ptr& ptr) const = 0;
+        virtual bool isMissileAttackActive(const MWWorld::Ptr& ptr) const = 0;
 
         virtual void castSpell(const MWWorld::Ptr& ptr, const ESM::RefId& spellId, bool scriptedSpell) = 0;
 
@@ -302,6 +305,8 @@ namespace MWBase
         virtual void applyWerewolfAcrobatics(const MWWorld::Ptr& actor) = 0;
 
         virtual void cleanupSummonedCreature(ESM::RefNum creature) = 0;
+
+        virtual bool isSummonedCreature(const MWWorld::Ptr& ptr) const { return false; }
 
         virtual void confiscateStolenItemToOwner(
             const MWWorld::Ptr& player, const MWWorld::Ptr& item, const MWWorld::Ptr& victim, int count)

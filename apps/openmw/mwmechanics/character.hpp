@@ -1,13 +1,16 @@
 #ifndef GAME_MWMECHANICS_CHARACTER_HPP
 #define GAME_MWMECHANICS_CHARACTER_HPP
 
+#include "../mwworld/detachedfragment.hpp"
 #include <deque>
+#include <optional>
 
 #include <components/esm3/loadweap.hpp>
 
 #include "../mwworld/ptr.hpp"
 
 #include "../mwrender/animation.hpp"
+#include "brutalnpccombat.hpp"
 
 namespace MWWorld
 {
@@ -125,6 +128,7 @@ namespace MWMechanics
     };
 
     struct WeaponInfo;
+    struct MeleeFollowThrough;
 
     class CharacterController : public MWRender::Animation::TextKeyListener
     {
@@ -149,18 +153,38 @@ namespace MWMechanics
 
         CharacterState mIdleState{ CharState_None };
         std::string mCurrentIdle;
+        std::string mCurrentThrownLeftIdle;
 
         CharacterState mMovementState{ CharState_None };
         std::string mCurrentMovement;
         float mMovementAnimSpeed{ 0.f };
         bool mAdjustMovementAnimSpeed{ false };
         bool mBrutalSprinting{ false }; // kinetic player sprints forward this frame
-        bool mBrutalSprintAnim{ false }; // the current movement clip is the sprint
+        bool mBrutalSprintRequested{ false }; // sprint request at the last movement animation refresh
+        bool mBrutalWounded{ false }; // the NPC plays Dark Messiah's wounded clips
+        // ACT_GRAB_WEAPON: the world item this NPC takes into its hand at "pickup contact".
+        MWWorld::SafePtr mBrutalPickupItem;
+        std::string mBrutalPickupGroup; // the crouch from the ground or the reach to a table
+        MWWorld::SafePtr mBrutalBowKickTarget;
+        ESM::RefNum mBrutalBowKickWeapon;
+        double mBrutalBowKickReadyAt = 0.;
+        // Dark Messiah Stage 1 NPC melee special moves (dodges without i-frames, dodgestrike,
+        // shield bash, melee kick, block counterattack, attack_right, 2-hit attack_fast).
+        BrutalNpcAction mBrutalNpcAction{ BrutalNpcAction::None };
+        std::string mBrutalNpcActionGroup;
+        MWWorld::SafePtr mBrutalNpcActionTarget;
+        ESM::RefNum mBrutalNpcActionWeapon;
+        ESM::RefNum mBrutalNpcActionShield;
+        bool mBrutalNpcActionHit1Done{ false };
+        bool mBrutalNpcActionHit2Done{ false };
+        bool mBrutalNpcActionBraceEnded{ false };
+        BrutalNpcCombat::ActionTiming mBrutalNpcActionTiming;
         float mBrutalStepPhase{ 0.f }; // player footstep clock, a fraction of the leg cycle
         int mBrutalStepGait{ 0 }; // BrutalFootsteps::Gait of the last player step
         bool mMovementAnimationHasMovement{ false };
 
         CharacterState mDeathState{ CharState_None };
+        float mBrutalSummonDeathElapsed = 0.f;
         std::string mCurrentDeath;
         bool mFloatToSurface{ true };
 
@@ -177,6 +201,7 @@ namespace MWMechanics
             Lowering
         };
         BrutalBlock mBrutalBlock{ BrutalBlock::None };
+        std::string mBrutalNpcGuardGroup; // Owned shield/weapon guard layer; stock block reactions remain separate.
 
         // Dark Messiah player combos: Rush_Attack and Falling_Attack (In, Idle, Out).
         enum class BrutalCombo
@@ -189,7 +214,52 @@ namespace MWMechanics
         };
         BrutalCombo mBrutalCombo{ BrutalCombo::None };
         bool mBrutalComboRelease{ false }; // The attack that started a combo must be released first.
-        bool mBrutalRushLanded{ false }; // The rush's first blow struck; the charge stops at the target.
+        unsigned mBrutalRushPushes = 0; // Consumed source movement events, independent of hits.
+        float mBrutalRushLastZ = 0.f; // Previous Z while rushing, for airborne fall-speed cancel.
+        struct GroundFinisher
+        {
+            MWWorld::SafePtr mVictim;
+            MWWorld::SafePtr mHeldVictim; // Survives the hit key until Lua damage or animation cleanup.
+            MWWorld::SafePtr mWeapon;
+            osg::Vec3f mContact;
+            osg::Vec3f mTorsoOffset;
+            std::optional<osg::Vec3f> mStrikeOffset;
+            float mStrikePitch, mEyeHeight, mAuthoredDrop, mLowering;
+            float mInitialYaw, mInitialPitch;
+            float mFocusYaw, mFocusPitch;
+            int mAttackType;
+        };
+        std::optional<GroundFinisher> mGroundFinisher;
+        enum class BrutalBackstabPhase
+        {
+            None,
+            Entering,
+            Ready,
+            Canceling,
+            Executing
+        };
+        struct BrutalBackstab
+        {
+            BrutalBackstabPhase mPhase = BrutalBackstabPhase::None;
+            MWWorld::SafePtr mVictim;
+            MWWorld::SafePtr mWeapon;
+            MWWorld::SafePtr mOffhandWeapon;
+            osg::Vec3f mPlayerOrigin;
+            osg::Vec3f mVictimOrigin;
+            osg::Vec3f mVictimGoal;
+            float mPlayerYaw = 0.f;
+            float mPlayerPitch = 0.f;
+            float mVictimYaw = 0.f;
+            float mPairYaw = 0.f;
+            float mNeckPitch = 0.f;
+            float mEyeLift = 0.f;
+            float mTotalDamage = 0.f;
+            float mDealtDamage = 0.f;
+            bool mAttackQueued = false;
+            bool mLethal = false;
+            bool mReleased = false;
+        };
+        BrutalBackstab mBackstab;
         // Dark Messiah clicks: a release before the windup ends strikes the fixed fast attack chain.
         enum class BrutalFast
         {
@@ -201,7 +271,10 @@ namespace MWMechanics
         };
         BrutalFast mBrutalFast{ BrutalFast::None };
         int mBrutalFastIndex{ 0 }; // First_basic chain counter: 1 is A.
+        std::string mBrutalFastClip;
         bool mBrutalFastQueued{ false };
+        bool mBrutalStrokeInterrupted{ false };
+        bool mBrutalWasKicking{ false };
         bool mBrutalFastButton{ false };
         float mBrutalFastHeld{ 0.f };
         // Adapted input tolerance: authored recovery may play while the next
@@ -209,6 +282,8 @@ namespace MWMechanics
         float mBrutalFastGrace{ 0.f };
         int mBrutalFastResumeIndex{ 0 };
         int mBrutalFastWindupIndex{ 0 };
+        int mBrutalSpearStrafe{ 0 }; // Side sampled when the next stroke is pressed.
+        int mBrutalLastSpearJab{ 0 }; // Keep the jab variation across a return to idle.
         bool mBrutalNeutralAttack{ false }; // Stationary charged swing: its own source clip.
         bool mBrutalGuardPress{ false }; // Attack pressed while the guard is up.
         std::uint64_t mBrutalWallSwing = 0;
@@ -218,11 +293,15 @@ namespace MWMechanics
         bool mBrutalGuardCharge = false;
         bool mBrutalUseButton = false;
         float mBrutalUseHeld = 0.f;
+        bool mBrutalAttackCancelled = false; // Wait for Use up after a block cancellation.
+        bool mBrutalCancelBlockHeld = false;
         std::uint64_t mBrutalAcceptedStrikes = 0;
         float mBrutalFallPeakZ{ 0.f };
         bool mBrutalFallReleased{ false }; // A short tap still finishes the minimum raise.
+        bool mBrutalFallPreview = false; // Airborne preparation before the quick/heavy decision.
         float mBrutalSlideAge{ 0.f };
         float mBrutalSlideExitAge{ 0.f };
+        float mBrutalSlideExitBlend{ 1.f };
         float mBrutalSlideTravelTime{ 0.f };
         bool mBrutalSlideStopped{ false };
         osg::Vec3f mBrutalSlideTravelStart;
@@ -236,6 +315,11 @@ namespace MWMechanics
 
         int mWeaponType{ ESM::Weapon::None };
         std::string mCurrentWeapon;
+        ESM::RefNum mBrutalWipeWeapon;
+        bool mBrutalWipeManual = false;
+        double mBrutalBowRepeatUntil = -1.;
+        bool mBrutalBowRepeatQueued = false;
+        bool mBrutalBowFastDraw = false;
 
         float mAttackStrength{ -1.f };
         bool mReadyToHit{ false };
@@ -256,6 +340,8 @@ namespace MWMechanics
         float mTurnAnimationThreshold{
             0.f
         }; // how long to continue playing turning animation after actor stopped turning
+        float mBrutalNpcMovementStopAge{ 0.f };
+        bool mBrutalNpcStrafePose{ false };
 
         std::string mAttackType; // slash, chop or thrust
 
@@ -279,8 +365,11 @@ namespace MWMechanics
 
         void refreshCurrentAnims(CharacterState idle, CharacterState movement, JumpingState jump, bool force = false);
         void refreshHitRecoilAnims();
+        bool collapseIntoRagdoll(bool swimming);
+        void finishPlayerKnockdownRecovery();
         void refreshJumpAnims(JumpingState jump, bool force = false);
         void refreshMovementAnims(CharacterState movement, bool force = false);
+        bool usesBrutalNpcMeleeMovement() const;
         void refreshIdleAnims(CharacterState idle, bool force = false);
 
         bool updateWeaponState();
@@ -327,7 +416,29 @@ namespace MWMechanics
         std::string_view getDesiredAttackType() const;
 
         void prepareHit();
-        void resolveMeleeHit();
+        void resolveMeleeHit(std::vector<MeleeFollowThrough>* followThrough = nullptr);
+        void applyMeleeImpact(int attackType);
+        bool canPlayGroundFinisher() const;
+        std::optional<osg::Vec3f> groundFinisherContact(
+            const MWWorld::Ptr& target, bool lockedTarget, int attackType) const;
+        bool startGroundFinisher();
+        bool updateGroundFinisher();
+        bool updateGroundFinisherVictim();
+        void releaseGroundFinisherVictim(const MWWorld::Ptr& victim);
+        void cancelGroundFinisher();
+        void hitGroundFinisher();
+        void onGroundFinisherPullOut();
+        bool canPlayBackstab(bool executing = false) const;
+        bool isValidBackstabTarget(const MWWorld::Ptr& target, bool maintain) const;
+        MWWorld::Ptr findBackstabTarget(bool maintain) const;
+        void enterBackstabStance(const MWWorld::Ptr& target);
+        bool startBackstabExecution(const MWWorld::Ptr& victim);
+        bool updateBackstab();
+        void cancelBackstab(bool playCancelAnim = false);
+        void onBackstabStab(int step);
+        void onBackstabRelease();
+        bool updateBackstabVictim(float duration);
+        void releaseBackstabVictim(const MWWorld::Ptr& victim);
 
         void unpersistAnimationState();
 
@@ -384,7 +495,31 @@ namespace MWMechanics
 
         void forceStateUpdate();
         // Full-body recovery; group is a preferred reaction clip (falls back to brutal_hit).
-        bool stagger(std::string_view group = {});
+        bool stagger(std::string_view group = {}, float maximumDuration = 0.f);
+        // Dark Messiah's ACT_GRAB_WEAPON: the NPC crouches and, at the clip's "pickup contact",
+        // takes this loose weapon or shield straight into its hand without drawing it.
+        bool canBrutalPickup() const;
+        bool hasClearBrutalPickupReach(const MWWorld::Ptr& item) const;
+        bool startBrutalPickup(const MWWorld::Ptr& item);
+        // The pickup clip is playing, including the rise after the item was taken.
+        bool isBrutalPickingUp() const;
+        bool isBrutalSprinting() const { return mBrutalSprinting; }
+        bool startBrutalBowKick(const MWWorld::Ptr& target);
+        bool isBrutalBowKicking() const;
+        bool hasBrutalNpcAction(BrutalNpcAction action) const;
+        BrutalNpcCombat::Group getBrutalNpcGroup(const MWWorld::Ptr& target) const;
+        bool startBrutalNpcAction(BrutalNpcAction action, const MWWorld::Ptr& target,
+            BrutalNpcCombat::Intent intent = BrutalNpcCombat::Intent::Ordinary,
+            const BrutalNpcCombat::Group* attackers = nullptr);
+        bool readyToDodgeBrutalKick() const;
+        void cancelBrutalNpcAction();
+        bool isBrutalNpcActionActive() const { return mBrutalNpcAction != BrutalNpcAction::None; }
+        bool isBrutalNpcDodging() const;
+        bool isBrutalNpcDodgeEscapePhase() const;
+        bool isBrutalNpcActionOffensive() const;
+        BrutalNpcAction getBrutalNpcAction() const { return mBrutalNpcAction; }
+        bool isBrutalPlayerKicking() const;
+        bool isBrutalPlayerChargingAttack() const;
         bool canSwordClinch() const;
         bool hasPhysicalDeath() const;
         void playSwordClinch(std::string_view group, float speed = 1.f);
@@ -392,19 +527,41 @@ namespace MWMechanics
         bool updateSwordClinch(float duration);
 
         void cancelAttackForKick();
+        void cancelBrutalActionsForFormChange();
+        void hitBrutalBowKick();
+        void updateBrutalNpcAction();
+        void handleBrutalNpcActionKey(std::string_view action);
+        void hitBrutalNpcGuardBreaker(bool isBash);
+        void hitBrutalNpcActionStrike(float strength, float extraPush);
+        void updateBrutalWounded();
+        void updateBrutalPickup();
+        bool takeBrutalPickup(const MWWorld::Ptr& item);
         void updateBrutalShieldBlock();
+        void updateBrutalNpcGuard();
+        void updateBrutalNpcGuardTarget(bool enabled, bool shield);
         void updateBrutalPlayerSteps(float duration, CharacterState movestate, bool grounded);
-        bool updateBrutalCombo();
+        ESM::RefNum getWeaponWipeItem(bool manual) const;
+        bool updateBrutalWeaponWipe(int requestKind);
+        void cancelBrutalWeaponWipe();
+        bool updateBrutalCombo(bool freshPress);
+        void prepareBrutalCombo();
+        bool startBrutalRush();
+        void updateBrutalRushMotion(float from, float to);
         void updateBrutalSlide(float duration);
         void cancelBrutalSlide();
         void cancelBrutalCombo();
+        bool brutalChargedAvailable() const;
+        void cancelBrutalAttackForBlock();
         bool brutalFastAvailable() const;
         void chooseBrutalChargedAttack();
         bool brutalActiveKey(const std::string& key) const;
         bool isBrutalDaggerSet() const;
         bool isBrutalChainStaff() const;
+        bool usesBrutalPairedWeapon() const;
+        bool isBrutalWallWeapon() const;
         void startBrutalFastClip(const std::string& key, BrutalFast phase);
         void startBrutalFastNext();
+        int getBrutalSpearStrafe() const;
         void resetBrutalFastContinuation();
         bool startBrutalChargedHold();
         void updateBrutalFast(bool& animPlaying, float& complete);
@@ -412,7 +569,7 @@ namespace MWMechanics
         bool brutalBounce();
         void updateBrutalWallSweep();
         void brutalGuardAttack();
-        void brutalComboHit(float ratio, float push, bool falling);
+        void brutalComboHit(float ratio, float push, bool falling, bool slashRight = false);
         bool isBrutalComboActive() const { return mBrutalCombo != BrutalCombo::None; }
         bool isBrutalShieldBlocking() const { return mBrutalBlock != BrutalBlock::None; }
 
@@ -422,20 +579,29 @@ namespace MWMechanics
         bool isKnockedDown() const;
         bool isKnockedOut() const;
         bool isRecovery() const;
+        bool isFullBodyRecovery() const { return isRecovery() && !isUpperBodyRecovery(); }
         bool isSneaking() const;
         bool isRunning() const;
         bool isTurning() const;
         bool isAttackingOrSpell() const;
+        bool isMissileAttackActive() const;
 
         void setVisibility(float visibility) const;
+        void setDetachedVisibility(
+            float torsoVisibility, const MWWorld::DetachedFragmentValues& fragmentVisibilities) const;
         void castSpell(const ESM::RefId& spellId, bool scriptedSpell = false);
         void setAIAttackType(std::string_view attackType);
         static std::string_view getRandomAttackType();
 
         bool readyToPrepareAttack() const;
         bool readyToStartAttack() const;
+        bool isBrutalMeleeAttackActive() const;
+        // Adaptive defence may replace a small upper-body flinch, never a full stagger.
+        bool readyToStartBrutalGuard() const;
 
         float calculateWindUp() const;
+        /// Longest full melee swing of the currently selected animation set, in seconds.
+        float getAIMeleeTimeToHit() const;
 
         float getAttackStrength() const;
 

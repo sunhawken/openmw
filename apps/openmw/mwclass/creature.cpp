@@ -20,6 +20,7 @@
 #include "../mwmechanics/disease.hpp"
 #include "../mwmechanics/inventory.hpp"
 #include "../mwmechanics/magiceffects.hpp"
+#include "../mwmechanics/meleeocclusion.hpp"
 #include "../mwmechanics/movement.hpp"
 #include "../mwmechanics/npcstats.hpp"
 #include "../mwmechanics/setbaseaisetting.hpp"
@@ -225,7 +226,7 @@ namespace MWClass
     }
 
     bool Creature::evaluateHit(const MWWorld::Ptr& ptr, MWWorld::Ptr& victim, osg::Vec3f& hitPosition, int* contactPart,
-        std::string_view swing) const
+        std::string_view swing, std::vector<MWMechanics::MeleeFollowThrough>*) const
     {
         victim = MWWorld::Ptr();
         hitPosition = osg::Vec3f();
@@ -246,6 +247,8 @@ namespace MWClass
         const std::pair<MWWorld::Ptr, osg::Vec3f> result = MWMechanics::getHitContact(ptr, dist, contactPart, swing);
         if (result.first.isEmpty()) // Didn't hit anything
             return true;
+        if (Settings::game().mBrutalMeleeGeometry && MWMechanics::isNpcMeleeOccluded(ptr, result.first, result.second))
+            return true;
 
         // Note that earlier we returned true in spite of an apparent failure to hit anything alive.
         // This is because hitting nothing is not a "miss" and should be handled as such character controller-side.
@@ -259,7 +262,7 @@ namespace MWClass
     }
 
     void Creature::hit(const MWWorld::Ptr& ptr, float attackStrength, int type, const MWWorld::Ptr& victim,
-        const osg::Vec3f& hitPosition, bool success, int contactPart) const
+        const osg::Vec3f& hitPosition, bool success, int contactPart, bool, const MWWorld::Ptr*) const
     {
         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
 
@@ -278,15 +281,17 @@ namespace MWClass
         MWMechanics::applyFatigueLoss(ptr, weapon, attackStrength);
 
         // Apply melee hit to dynamic objects (Oblivion/Skyrim style physics)
-        MWBase::World* world = MWBase::Environment::get().getWorld();
-        const ESM::Position& posdata = ptr.getRefData().getPosition();
-        osg::Vec3f origin = posdata.asVec3();
-        origin.z() += world->getHalfExtents(ptr, true).z();  // Raise to chest level
-        osg::Vec3f direction = osg::Quat(posdata.rot[2], osg::Vec3(0, 0, -1)) * osg::Vec3f(0, 1, 0);
-        float reach = MWMechanics::getMeleeWeaponReach(ptr, weapon);
-        world->applyMeleeHitToDynamicObjects(origin, direction, reach, attackStrength);
+        {
+            MWBase::World* world = MWBase::Environment::get().getWorld();
+            const ESM::Position& posdata = ptr.getRefData().getPosition();
+            osg::Vec3f origin = posdata.asVec3();
+            origin.z() += world->getHalfExtents(ptr, true).z(); // Raise to chest level
+            osg::Vec3f direction = osg::Quat(posdata.rot[2], osg::Vec3(0, 0, -1)) * osg::Vec3f(0, 1, 0);
+            world->applyMeleeHitToDynamicObjects(
+                origin, direction, MWMechanics::getMeleeWeaponReach(ptr, weapon), attackStrength);
+        }
 
-        if (victim.isEmpty())
+        if (victim.isEmpty() || MWMechanics::isBrutalClinchProtected(victim))
             return; // Didn't hit anything (actor)
 
         const MWWorld::Class& othercls = victim.getClass();
@@ -294,11 +299,15 @@ namespace MWClass
         if (otherstats.isDead()) // Can't hit dead actors
             return;
 
-        if (!MWMechanics::isInMeleeReach(ptr, victim, MWMechanics::getMeleeWeaponReach(ptr, weapon)))
+        const float reach = MWMechanics::getMeleeWeaponReach(ptr, weapon);
+        const bool bodyInReach = MWMechanics::isInMeleeReach(ptr, victim, reach);
+        if (!bodyInReach && !MWMechanics::hasReachableNpcGuardContact(ptr, victim, reach, hitPosition, contactPart))
             return;
 
         if (Settings::game().mMeleeContactAlwaysHits
             && !MWBase::Environment::get().getWorld()->getLOS(ptr, victim))
+            return;
+        if (MWMechanics::isNpcMeleeOccluded(ptr, victim, hitPosition))
             return;
 
         if (!success)
@@ -347,13 +356,26 @@ namespace MWClass
                 MWMechanics::resistNormalWeapon(victim, ptr, weapon, damage);
             }
 
-            // Apply "On hit" enchanted weapons
-            MWMechanics::applyOnStrikeEnchantment(ptr, victim, weapon, hitPosition);
         }
         else if (isBipedal(ptr))
         {
             MWMechanics::getHandToHandDamage(ptr, victim, damage, healthdmg, attackStrength);
         }
+
+        if (!bodyInReach)
+        {
+            const bool blocked = MWMechanics::blockMeleeAttack(
+                ptr, victim, weapon, damage, attackStrength, hitPosition, contactPart);
+            MWBase::Environment::get().getLuaManager()->onHit(ptr, victim, weapon, MWWorld::Ptr(), type,
+                attackStrength, 0.f, healthdmg, hitPosition, true, MWMechanics::DamageSourceType::Melee,
+                0, false, blocked, contactPart);
+            return;
+        }
+
+        // Apply "On hit" enchanted weapons only when the body is also in reach.
+        bool appliedOnStrikeMagic = false;
+        if (!weapon.isEmpty())
+            appliedOnStrikeMagic = MWMechanics::applyOnStrikeEnchantment(ptr, victim, weapon, hitPosition, false, true);
 
         MWMechanics::applyElementalShields(ptr, victim);
 
@@ -364,13 +386,15 @@ namespace MWClass
         MWMechanics::diseaseContact(victim, ptr);
 
         MWBase::Environment::get().getLuaManager()->onHit(ptr, victim, weapon, MWWorld::Ptr(), type, attackStrength,
-            damage, healthdmg, hitPosition, true, MWMechanics::DamageSourceType::Melee, 0, false, brutalBlocked, contactPart);
+            damage, healthdmg, hitPosition, true, MWMechanics::DamageSourceType::Melee, 0, false, brutalBlocked, contactPart,
+            false, nullptr, false, appliedOnStrikeMagic);
     }
 
     void Creature::onHit(const MWWorld::Ptr& ptr, const std::map<std::string, float>& damages, ESM::RefId object,
-        const MWWorld::Ptr& attacker, bool successful, const MWMechanics::DamageSourceType sourceType) const
+        const MWWorld::Ptr& attacker, bool successful, MWMechanics::DamageSourceType sourceType, bool, bool weak, bool) const
     {
         MWMechanics::CreatureStats& stats = getCreatureStats(ptr);
+        const bool wasDead = stats.isDead();
 
         // Self defense
         bool setOnPcHitMe = true;
@@ -442,6 +466,8 @@ namespace MWClass
             }
             else if (stat == "fatigue")
             {
+                if (weak)
+                    continue;
                 MWMechanics::DynamicStat<float> fatigue(getCreatureStats(ptr).getFatigue());
                 fatigue.setCurrent(fatigue.getCurrent() - damage, true);
                 stats.setFatigue(fatigue);
@@ -454,7 +480,7 @@ namespace MWClass
             }
         }
 
-        if (hasDamage)
+        if (hasDamage && !weak)
         {
             if (!attacker.isEmpty())
             {
@@ -471,6 +497,9 @@ namespace MWClass
                     stats.setHitRecovery(true); // Is this supposed to always occur?
             }
         }
+
+        if (!wasDead && stats.isDead())
+            MWBase::Environment::get().getMechanicsManager()->actorKilled(ptr, attacker);
     }
 
     std::unique_ptr<MWWorld::Action> Creature::activate(const MWWorld::Ptr& ptr, const MWWorld::Ptr& actor) const

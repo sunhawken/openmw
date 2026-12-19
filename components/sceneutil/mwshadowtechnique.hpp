@@ -272,6 +272,7 @@ namespace SceneUtil {
         virtual osg::StateSet* prepareStateSetForRenderingShadow(ViewDependentData& vdd, unsigned int traversalNumber) const;
 
         void setWorldMask(unsigned int worldMask) { _worldMask = worldMask; }
+        void setShadowOnlyMask(unsigned int shadowOnlyMask) { _shadowOnlyMask = shadowOnlyMask; }
 
         void setShadowUpdateInterval(unsigned int interval) { _shadowUpdateInterval = interval; }
 
@@ -314,6 +315,7 @@ namespace SceneUtil {
         float                                   _shadowFadeStart = 0.0f;
 
         unsigned int                            _worldMask = ~0u;
+        unsigned int                            _shadowOnlyMask = 0u;
 
         unsigned int                            _shadowUpdateInterval = 1;
 

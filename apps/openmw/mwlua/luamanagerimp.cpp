@@ -19,8 +19,10 @@
 #include <components/esm/luascripts.hpp>
 #include <components/esm3/esmreader.hpp>
 #include <components/esm3/esmwriter.hpp>
+#include <components/esm3/loadskil.hpp>
 #include <components/esm3/loadweap.hpp>
 #include <components/esm3/loadarmo.hpp>
+#include <components/esm3/loadcrea.hpp>
 
 #include <components/settings/values.hpp>
 
@@ -33,8 +35,10 @@
 #include "../mwbase/world.hpp"
 
 #include "../mwrender/bonegroup.hpp"
+#include "../mwrender/actoranimation.hpp"
 #include "../mwrender/animation.hpp"
 #include "../mwrender/npcanimation.hpp"
+#include "../mwphysics/creaturerig.hpp"
 #include "../mwrender/postprocessor.hpp"
 #include "../mwmechanics/brutaloptions.hpp"
 #include "../mwmechanics/weapontype.hpp"
@@ -58,6 +62,39 @@ namespace MWLua
 {
     namespace
     {
+        std::string_view rangedHitZone(int part)
+        {
+            switch (part)
+            {
+                case ESM::PRT_Head:
+                case ESM::PRT_Neck:
+                    return "head";
+                case ESM::PRT_Skirt:
+                case ESM::PRT_RHand:
+                case ESM::PRT_LHand:
+                case ESM::PRT_RWrist:
+                case ESM::PRT_LWrist:
+                case ESM::PRT_RForearm:
+                case ESM::PRT_LForearm:
+                case ESM::PRT_RUpperarm:
+                case ESM::PRT_LUpperarm:
+                case ESM::PRT_RFoot:
+                case ESM::PRT_LFoot:
+                case ESM::PRT_RAnkle:
+                case ESM::PRT_LAnkle:
+                case ESM::PRT_RKnee:
+                case ESM::PRT_LKnee:
+                case ESM::PRT_RLeg:
+                case ESM::PRT_LLeg:
+                case ESM::PRT_RPauldron:
+                case ESM::PRT_LPauldron:
+                case ESM::PRT_Tail:
+                    return "limb";
+                default:
+                    return "body";
+            }
+        }
+
         struct BoolScopeGuard
         {
             bool& mValue;
@@ -94,7 +131,7 @@ namespace MWLua
 
         struct MeleeLimbContact
         {
-            bool legHit = false, legsAllowed = false;
+            bool legHit = false, legsAllowed = false, armHit = false;
             unsigned closestArm = 0;
         };
 
@@ -103,24 +140,84 @@ namespace MWLua
         {
             MeleeLimbContact result;
             const auto world = MWBase::Environment::get().getWorld();
-            if (attacker != world->getPlayerPtr() || victim.isEmpty() || !victim.getClass().isNpc()
+            if (attacker != world->getPlayerPtr() || victim.isEmpty() || !victim.getClass().isActor()
                 || victim == attacker) return result;
-            const auto* animation = dynamic_cast<const MWRender::NpcAnimation*>(world->getAnimation(victim));
+            const auto* animation = dynamic_cast<const MWRender::ActorAnimation*>(world->getAnimation(victim));
             if (!animation) return result;
-            result.legsAllowed = animation->canSeverLegs();
+            const auto caps = MWPhysics::classifyHumanoidDismemberment(victim, animation);
+            if (!caps.allowed) return result;
+            result.legsAllowed = caps.canSeverLegs;
             const auto bone = [animation](const char* name) -> std::optional<osg::Vec3f> {
-                if (const auto m = animation->getBoneWorldMatrix(name)) return osg::Vec3f(m->getTrans());
+                const std::string resolved = MWPhysics::resolveHumanoidBoneName(*animation, name);
+                if (resolved.empty()) return {};
+                if (const auto m = animation->getBoneWorldMatrix(resolved)) return osg::Vec3f(m->getTrans());
                 return {};
             };
             const auto pelvis = bone("Bip01 Pelvis"), neck = bone("Bip01 Neck");
             const auto leftFoot = bone("Bip01 L Foot"), rightFoot = bone("Bip01 R Foot");
-            if (pelvis && neck && leftFoot && rightFoot)
+            if (caps.canSeverLegs && pelvis && neck && leftFoot && rightFoot)
                 if (const auto region = LimbContact::legs(*pelvis, *neck, *leftFoot, *rightFoot))
                     result.legHit = region->contains(hitPosition, contactPart);
-            const auto ls = bone("Bip01 L UpperArm"), le = bone("Bip01 L Forearm"), lh = bone("Bip01 L Hand");
-            const auto rs = bone("Bip01 R UpperArm"), re = bone("Bip01 R Forearm"), rh = bone("Bip01 R Hand");
-            if (ls && le && lh && rs && re && rh)
-                result.closestArm = LimbContact::closestArm(hitPosition, *ls, *le, *lh, *rs, *re, *rh);
+            if (caps.canSeverArms)
+            {
+                const auto ls = bone("Bip01 L UpperArm"), le = bone("Bip01 L Forearm"), lh = bone("Bip01 L Hand");
+                const auto rs = bone("Bip01 R UpperArm"), re = bone("Bip01 R Forearm"), rh = bone("Bip01 R Hand");
+                if (ls && le && lh && rs && re && rh)
+                {
+                    result.closestArm = LimbContact::closestArm(hitPosition, *ls, *le, *lh, *rs, *re, *rh);
+                    const bool explicitLeftArm = contactPart == ESM::PRT_LUpperarm || contactPart == ESM::PRT_LForearm
+                        || contactPart == ESM::PRT_LWrist || contactPart == ESM::PRT_LHand;
+                    const bool explicitRightArm = contactPart == ESM::PRT_RUpperarm || contactPart == ESM::PRT_RForearm
+                        || contactPart == ESM::PRT_RWrist || contactPart == ESM::PRT_RHand;
+                    const bool headOrNeck = contactPart == ESM::PRT_Head || contactPart == ESM::PRT_Hair
+                        || contactPart == ESM::PRT_Neck;
+                    if (!headOrNeck)
+                    {
+                        if (explicitLeftArm)
+                        {
+                            result.armHit = true;
+                            result.closestArm = 4u;
+                        }
+                        else if (explicitRightArm)
+                        {
+                            result.armHit = true;
+                            result.closestArm = 8u;
+                        }
+                        else if (!result.legHit && pelvis && neck && LimbContact::finite(hitPosition))
+                        {
+                            osg::Vec3f axis = *neck - *pelvis;
+                            const float span = axis.normalize();
+                            const bool belowNeck = std::isfinite(span) && span >= 1.f
+                                && (hitPosition - *neck) * axis < -3.f * caps.torsoScale;
+                            if (belowNeck)
+                            {
+                                if (contactPart == ESM::PRT_LPauldron)
+                                {
+                                    result.armHit = true;
+                                    result.closestArm = 4u;
+                                }
+                                else if (contactPart == ESM::PRT_RPauldron)
+                                {
+                                    result.armHit = true;
+                                    result.closestArm = 8u;
+                                }
+                                else
+                                {
+                                    const float leftDist2 = std::min(LimbContact::segmentDistance2(hitPosition, *ls, *le),
+                                        LimbContact::segmentDistance2(hitPosition, *le, *lh));
+                                    const float rightDist2 = std::min(LimbContact::segmentDistance2(hitPosition, *rs, *re),
+                                        LimbContact::segmentDistance2(hitPosition, *re, *rh));
+                                    const float armDist2 = std::min(leftDist2, rightDist2);
+                                    const float torsoDist2 = LimbContact::segmentDistance2(hitPosition, *pelvis, *neck);
+                                    const float armRadius = 14.f * caps.torsoScale;
+                                    if (armDist2 < torsoDist2 && armDist2 <= armRadius * armRadius)
+                                        result.armHit = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return result;
         }
 
@@ -129,13 +226,19 @@ namespace MWLua
         {
             MeleeWaistContact result;
             auto world = MWBase::Environment::get().getWorld();
-            if (attacker != world->getPlayerPtr() || victim.isEmpty() || !victim.getClass().isNpc()
+            if (attacker != world->getPlayerPtr() || victim.isEmpty() || !victim.getClass().isActor()
                 || victim == attacker) return result;
             const auto* animation = world->getAnimation(victim);
             if (!animation) return result;
-            const auto pelvis = animation->getBoneWorldMatrix("Bip01 Pelvis");
-            const auto waist = animation->getBoneWorldMatrix("Bip01 Spine1");
-            const auto neck = animation->getBoneWorldMatrix("Bip01 Neck");
+            const auto caps = MWPhysics::classifyHumanoidDismemberment(victim, animation);
+            if (!caps.allowed || !caps.canBisect) return result;
+            const std::string pName = MWPhysics::resolveHumanoidBoneName(*animation, "Bip01 Pelvis");
+            const std::string wName = MWPhysics::resolveHumanoidBoneName(*animation, "Bip01 Spine1");
+            const std::string nName = MWPhysics::resolveHumanoidBoneName(*animation, "Bip01 Neck");
+            if (pName.empty() || wName.empty() || nName.empty()) return result;
+            const auto pelvis = animation->getBoneWorldMatrix(pName);
+            const auto waist = animation->getBoneWorldMatrix(wName);
+            const auto neck = animation->getBoneWorldMatrix(nName);
             if (!pelvis || !waist || !neck) return result;
             const auto region = WaistContact::make(pelvis->getTrans(), waist->getTrans(), neck->getTrans());
             if (!region) return result;
@@ -162,7 +265,7 @@ namespace MWLua
         {
             MeleeHeadContact result;
             auto world = MWBase::Environment::get().getWorld();
-            if (attacker != world->getPlayerPtr() || victim.isEmpty() || !victim.getClass().isNpc()
+            if (attacker != world->getPlayerPtr() || victim.isEmpty() || !victim.getClass().isActor()
                 || victim == attacker)
                 return result;
             const auto [origin,direction]=MWMechanics::getMeleeAim(attacker);
@@ -170,8 +273,13 @@ namespace MWLua
             result.direction=direction;
             const auto* targetAnimation=world->getAnimation(victim);
             if(!targetAnimation)return result;
-            const auto head=targetAnimation->getBoneWorldMatrix("Bip01 Head");
-            const auto neck=targetAnimation->getBoneWorldMatrix("Bip01 Neck");
+            const auto caps = MWPhysics::classifyHumanoidDismemberment(victim, targetAnimation);
+            if (!caps.allowed || !caps.canDecapitate) return result;
+            const std::string hName = MWPhysics::resolveHumanoidBoneName(*targetAnimation, "Bip01 Head");
+            const std::string nName = MWPhysics::resolveHumanoidBoneName(*targetAnimation, "Bip01 Neck");
+            if (hName.empty() || nName.empty()) return result;
+            const auto head=targetAnimation->getBoneWorldMatrix(hName);
+            const auto neck=targetAnimation->getBoneWorldMatrix(nName);
             if(!head || !neck)return result;
             result.head=head->getTrans();result.neck=neck->getTrans();
             result.axis=result.head-result.neck;
@@ -182,7 +290,8 @@ namespace MWLua
             // Any blow into the neck or head counts: a head, hair or neck mesh, a contact at or
             // above the base of the neck (collars and pauldrons), or an aim line passing close
             // to the neck-to-skull segment. A chest-high blow stays below all three.
-            constexpr float neckMargin=3.f, aimTolerance=12.f;
+            const float neckMargin = 3.f * caps.torsoScale;
+            const float aimTolerance = 12.f * caps.torsoScale;
             if(contactPart==ESM::PRT_Head || contactPart==ESM::PRT_Hair || contactPart==ESM::PRT_Neck
                 || (hitPosition-result.neck)*result.axis>=-neckMargin)
             {
@@ -774,9 +883,24 @@ namespace MWLua
 
     void LuaManager::onHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& weapon,
         const MWWorld::Ptr& ammo, int attackType, float attackStrength, float damage, bool isHealth,
-        const osg::Vec3f& hitPos, bool successful, MWMechanics::DamageSourceType sourceType,
-        uint64_t brutalAttackId, bool brutalPowered, bool brutalBlocked, int contactPart)
+        const osg::Vec3f& hitPos, bool successful, MWMechanics::DamageSourceType sourceType, uint64_t brutalAttackId,
+        bool brutalPowered, bool brutalBlocked, int contactPart, bool brutalGroundFinisher,
+        const osg::Vec3f* contactNormal, bool brutalCharged, bool brutalOnStrikeMagic, bool brutalNativeImpactSound)
     {
+        const bool redBloodVictim = !victim.isEmpty()
+            && ((victim.getClass().isNpc() && victim.get<ESM::NPC>()->mBase->mBloodType == 0)
+                || (victim.getType() == ESM::Creature::sRecordId && victim.get<ESM::Creature>()->mBase->mBloodType == 0));
+        const bool rangedContact
+            = sourceType == MWMechanics::DamageSourceType::Ranged && contactNormal && redBloodVictim;
+        if (rangedContact && Settings::game().mBrutalEnabled && Settings::game().mNpcBloodDecals
+            && successful && !brutalBlocked)
+        {
+            // Anchor to the pose that was hit, before damage or the next animation step moves the surface.
+            if (auto* anim
+                = dynamic_cast<MWRender::ActorAnimation*>(MWBase::Environment::get().getWorld()->getAnimation(victim)))
+                if (anim->addBloodDecal(hitPos, *contactNormal, "projectile", false, contactPart))
+                    storeNpcBloodDecals(victim, anim->getBloodDecalData());
+        }
         mLua.protectedCall([&](LuaUtil::LuaView& view) {
             sol::table damageTable = view.newTable();
             if (isHealth)
@@ -798,17 +922,43 @@ namespace MWLua
             data["successful"] = successful;
             data["brutalAttackId"] = brutalAttackId;
             data["brutalPowered"] = brutalPowered;
+            data["brutalGroundFinisher"] = brutalGroundFinisher;
+            data["brutalCharged"] = brutalCharged;
+            data["brutalOnStrikeMagic"] = brutalOnStrikeMagic;
+            data["brutalWeak"] = sourceType == MWMechanics::DamageSourceType::Melee
+                && !attacker.isEmpty() && MWMechanics::isBrutalWeakMeleeStrike(attacker);
+            const auto& game = Settings::game();
+            if (successful && isHealth && damage > 0.f && !brutalBlocked && !brutalPowered && !brutalGroundFinisher
+                && game.mBrutalEnabled && !attacker.isEmpty() && attacker == MWMechanics::getPlayer())
+            {
+                ESM::RefId skill;
+                if (sourceType == MWMechanics::DamageSourceType::Melee && game.mMeleeContactAlwaysHits
+                    && !weapon.isEmpty() && weapon.getType() == ESM::Weapon::sRecordId)
+                    skill = weapon.getClass().getEquipmentSkill(weapon);
+                else if (sourceType == MWMechanics::DamageSourceType::Ranged && MWMechanics::physicalProjectiles()
+                    && MWMechanics::isMissileItem(ammo))
+                    skill = ESM::Skill::Marksman;
+                if (!skill.empty())
+                    data["brutalWeaponDamageSkill"] = attacker.getClass().getSkill(attacker, skill);
+            }
             data["brutalFast"] = !attacker.isEmpty() && attacker.getClass().isActor()
                 && attacker.getClass().getCreatureStats(attacker).mBrutalFastStrike;
             data["brutalShieldRush"] = !attacker.isEmpty() && attacker.getClass().isActor()
                 && attacker.getClass().getCreatureStats(attacker).mBrutalShieldRush;
+            data["brutalRushStrike"] = !attacker.isEmpty() && attacker.getClass().isActor()
+                && attacker.getClass().getCreatureStats(attacker).mBrutalRushStrike;
+            data["brutalFallStrike"] = !attacker.isEmpty() && attacker.getClass().isActor()
+                && attacker.getClass().getCreatureStats(attacker).mBrutalFallStrike;
             data["brutalSlashRight"] = !attacker.isEmpty() && attacker.getClass().isActor()
                 && attacker.getClass().getCreatureStats(attacker).mBrutalSlashRight;
             data["brutalSlideAttack"] = sourceType == MWMechanics::DamageSourceType::Melee
                 && attackType == ESM::Weapon::AT_Slash && !attacker.isEmpty()
                 && attacker == MWMechanics::getPlayer()
                 && attacker.getClass().getCreatureStats(attacker).mBrutalSlideAttack;
+            data["brutalNativeImpactSound"] = brutalNativeImpactSound;
             data["brutalBlocked"] = brutalBlocked;
+            data["brutalPerfectBlock"] = brutalBlocked && victim.getClass().isActor()
+                && victim.getClass().getCreatureStats(victim).mBrutalPerfectShieldBlock;
             data["brutalAttackType"] = sourceType != MWMechanics::DamageSourceType::Melee ? ""
                 : attackType == ESM::Weapon::AT_Slash ? "slash"
                 : attackType == ESM::Weapon::AT_Chop ? "chop"
@@ -822,10 +972,16 @@ namespace MWLua
             if (classifyAnatomy)
                 headContact = classifyMeleeHeadContact(attacker, victim, hitPos, contactPart);
             data["brutalContactPart"] = contactPart;
+            if (rangedContact)
+            {
+                data["brutalContactNormal"] = *contactNormal;
+                data["brutalRangedZone"] = rangedHitZone(contactPart);
+            }
             // Attack receipts also exist for original bounds-based targeting;
             // those random blood points are not rendered surface contacts.
-            data["brutalContactExact"] = sourceType == MWMechanics::DamageSourceType::Melee
-                && brutalAttackId != 0 && Settings::game().mBrutalMeleeGeometry;
+            data["brutalContactExact"] = rangedContact
+                || (sourceType == MWMechanics::DamageSourceType::Melee && brutalAttackId != 0
+                    && Settings::game().mBrutalMeleeGeometry);
             MeleeWaistContact waistContact;
             if (classifyAnatomy)
                 waistContact = classifyMeleeWaistContact(attacker, victim, hitPos, contactPart);
@@ -841,6 +997,7 @@ namespace MWLua
             }
             data["brutalLegHit"] = limbContact.legHit;
             data["brutalLegsAllowed"] = limbContact.legsAllowed;
+            data["brutalArmHit"] = limbContact.armHit;
             data["brutalClosestArm"] = limbContact.closestArm;
             // A near-waist stroke outranks the generous head AIM-line
             // fallback. Real head/hair/neck contacts are excluded above.
@@ -879,9 +1036,13 @@ namespace MWLua
                     // is (0,-1,0): actor-yaw RIGHT, independent of aim pitch.
                     // Keep the aimed contact ray separate from the force direction.
                     const float yaw = attacker.getRefData().getPosition().rot[2];
-                    // A staff's lateral swing sweeps right to left in the Dark Messiah set.
-                    const bool leftward = attacker.getClass().getCreatureStats(attacker).mBrutalSlashRight
-                        || (MWMechanics::brutalStaffWeapon(type) && MWMechanics::brutalDmFirstPerson());
+                    // Only the staff's ordinary heavy _L section has its own
+                    // fixed right-to-left arc. Fast/rush strikes and the adapted
+                    // spear sections already snapshot their authored hit side.
+                    const auto& stats = attacker.getClass().getCreatureStats(attacker);
+                    const bool staffHeavy = type == ESM::Weapon::BluntTwoWide && MWMechanics::brutalDmFirstPerson()
+                        && !stats.mBrutalFastStrike && !stats.mBrutalRushStrike;
+                    const bool leftward = stats.mBrutalSlashRight || staffHeavy;
                     const float sign = leftward ? -1.f : 1.f;
                     data["brutalImpactDirection"] = osg::Vec3f(std::cos(yaw), -std::sin(yaw), 0.f) * sign;
                 }
@@ -903,6 +1064,16 @@ namespace MWLua
             }
 
             sendLocalEvent(victim, "Hit", data);
+        });
+    }
+
+    void LuaManager::storeNpcBloodDecals(const MWWorld::Ptr& actor, const std::string& data)
+    {
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table receipt = view.newTable();
+            receipt["data"] = data;
+            receipt["restored"] = true;
+            sendLocalEvent(actor, "BrutalBloodDecalsStored", receipt);
         });
     }
 
@@ -961,6 +1132,157 @@ namespace MWLua
             sol::table data = view.newTable();
             data["target"] = LObject(target);
             sendLocalEvent(attacker, "BrutalKickRagdoll", data);
+        });
+    }
+
+    void LuaManager::corpseMeleeHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& corpse,
+        const MWWorld::Ptr& weapon, std::string_view attackType, bool charged, bool weak,
+        std::string_view zone, bool legsAllowed, const osg::Vec3f& hitPos, const osg::Vec3f& direction)
+    {
+        if (corpse.isEmpty())
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            if (!attacker.isEmpty())
+                data["attacker"] = LObject(attacker);
+            if (!weapon.isEmpty())
+                data["weapon"] = LObject(weapon);
+            data["attackType"] = std::string(attackType);
+            data["charged"] = charged;
+            data["weak"] = weak;
+            data["zone"] = std::string(zone);
+            data["legsAllowed"] = legsAllowed;
+            data["hitPos"] = hitPos;
+            data["direction"] = direction;
+            sendLocalEvent(corpse, "BrutalCorpseMeleeHit", data);
+        });
+    }
+
+    void LuaManager::playerAdrenalineKill(const MWWorld::Ptr& target, bool groundFinisher)
+    {
+        if (mPlayer.isEmpty() || target.isEmpty())
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            data["target"] = LObject(target);
+            data["groundFinisher"] = groundFinisher;
+            sendLocalEvent(mPlayer, "BrutalAdrenalineKill", data);
+        });
+    }
+
+    void LuaManager::thrownObjectHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& item,
+        const MWWorld::Ptr& victim, const osg::Vec3f& hitPos, const osg::Vec3f& normal,
+        const osg::Vec3f& velocity, float mass, bool adrenaline, bool headHit, bool knockedDown,
+        std::string_view reaction, float damage)
+    {
+        if (attacker.isEmpty())
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            if (!item.isEmpty())
+                data["item"] = LObject(item);
+            if (!victim.isEmpty())
+                data["target"] = LObject(victim);
+            data["hitPos"] = hitPos;
+            data["normal"] = normal;
+            data["velocity"] = velocity;
+            data["mass"] = mass;
+            data["adrenaline"] = adrenaline;
+            data["headHit"] = headHit;
+            data["knockedDown"] = knockedDown;
+            data["reaction"] = std::string(reaction);
+            data["damage"] = damage;
+            sendLocalEvent(attacker, "BrutalThrownObjectHit", data);
+        });
+    }
+
+    void LuaManager::missileLanded(const MWWorld::Ptr& caster, const MWWorld::Ptr& target, const MWWorld::Ptr& item,
+        const ESM::RefId& missile, std::string_view outcome, std::string_view material, const osg::Vec3f& position)
+    {
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            if (!caster.isEmpty())
+                data["attacker"] = LObject(caster);
+            if (!target.isEmpty())
+                data["target"] = LObject(target);
+            if (!item.isEmpty())
+                data["item"] = LObject(item);
+            data["recordId"] = missile.serializeText();
+            data["outcome"] = std::string(outcome);
+            data["material"] = std::string(material);
+            data["position"] = position;
+            data["timeScale"] = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTimeScale();
+            if (!caster.isEmpty() && caster.getClass().isActor())
+                sendLocalEvent(caster, "BrutalMissileLanded", data);
+            if (!target.isEmpty() && target != caster && target.getClass().isActor())
+                sendLocalEvent(target, "BrutalMissileLanded", data);
+        });
+    }
+
+    void LuaManager::projectileFinisher(const MWWorld::Ptr& player, const MWWorld::Ptr& target, std::uint64_t attackId,
+        std::string_view phase, std::string_view token)
+    {
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            data["target"] = LObject(target);
+            data["attackId"] = attackId;
+            data["phase"] = std::string(phase);
+            if (!token.empty())
+                data["token"] = std::string(token);
+            sendLocalEvent(player, "BrutalProjectileFinisher", data);
+        });
+    }
+
+    void LuaManager::objectGripLost(const MWWorld::Ptr& player, const MWWorld::Ptr& item)
+    {
+        if (player.isEmpty())
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            if (!item.isEmpty())
+                data["object"] = GObject(item);
+            sendLocalEvent(player, "BrutalObjectGripLost", data);
+        });
+    }
+
+    void LuaManager::perfectShieldBlock(
+        const MWWorld::Ptr& defender, const MWWorld::Ptr& attacker, std::uint64_t attackId)
+    {
+        if (defender.isEmpty())
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            data["attackId"] = attackId;
+            if (!attacker.isEmpty())
+                data["attacker"] = LObject(attacker);
+            sendLocalEvent(defender, "BrutalPerfectShieldBlock", data);
+        });
+    }
+
+    void LuaManager::objectThrowResolved(const MWWorld::Ptr& player, std::uint64_t throwId, bool released)
+    {
+        if (player.isEmpty() || throwId == 0)
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            data["throwId"] = throwId;
+            data["released"] = released;
+            sendLocalEvent(player, "BrutalObjectThrowResolved", data);
+        });
+    }
+
+    void LuaManager::dynamicObjectImpact(const MWWorld::Ptr& player, const MWWorld::Ptr& item,
+        const osg::Vec3f& position, const osg::Vec3f& normal, float speed)
+    {
+        if (player.isEmpty() || item.isEmpty())
+            return;
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table data = view.newTable();
+            data["item"] = LObject(item);
+            data["position"] = position;
+            data["normal"] = normal;
+            data["speed"] = speed;
+            sendLocalEvent(player, "BrutalDynamicObjectImpact", data);
         });
     }
 
@@ -1075,6 +1397,8 @@ namespace MWLua
         mGlobalScripts.save(globalScripts);
         globalScripts.save(writer);
         mLuaEvents.save(writer);
+        if (const auto lastAttackId = MWMechanics::getLastCombatAttackId(); lastAttackId != 0)
+            writer.writeHNT("BAID", lastAttackId);
 
         writer.endRecord(ESM::REC_LUAM);
     }
@@ -1103,6 +1427,9 @@ namespace MWLua
         mLua.protectedCall([&](LuaUtil::LuaView& view) {
             mLuaEvents.load(view.sol(), reader, mContentFileMapping, mGlobalLoader.get());
         });
+        std::uint64_t lastAttackId = 0;
+        reader.getHNOT(lastAttackId, "BAID");
+        MWMechanics::restoreCombatAttackId(lastAttackId);
 
         mGlobalScripts.setSavedDataDeserializer(mGlobalLoader.get());
         mGlobalScripts.load(globalScripts);
@@ -1170,6 +1497,8 @@ namespace MWLua
             localData[id] = std::move(data);
         }
 
+        if (!mPlayer.isEmpty())
+            MWBase::Environment::get().getWorld()->releaseHeldObject(mPlayer, {}, {}, 0.f, false);
         initConfiguration(true);
 
         mMenuScripts.removeAllScripts();

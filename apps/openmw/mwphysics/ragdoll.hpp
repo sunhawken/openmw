@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "../mwworld/detachedfragment.hpp"
+
 namespace MWPhysics
 {
     class PhysicsTaskScheduler;
@@ -38,6 +40,14 @@ namespace MWPhysics
             LowTrip
         };
         static const std::vector<std::string>& getRequiredBones();
+        // Save/restore any actor's bone pose relative to its scene root ("RGB1"; byte-compatible with Bru 0.5).
+        static std::string encodeBonePose(const MWWorld::Ptr& actor, const std::vector<std::string>& boneNames,
+            const BoneMatrices& bones);
+        static bool decodeBonePose(const MWWorld::Ptr& actor, const std::vector<std::string>& boneNames,
+            std::string_view savedPose, BoneMatrices& bones);
+        // Fragment ids shared with the world and render code: severed limbs use their mask bit (1, 2, 4, 8)
+        static constexpr unsigned HeadFragment = 16;
+        static constexpr unsigned BisectionFragment = 32;
         static BoneMotion sampleAnimationMotion(const BoneMatrices& previous, const BoneMatrices& current,
             const osg::Vec3f& actorTranslation, float duration);
         Ragdoll(const MWWorld::Ptr& actor, const BoneMatrices& bones, const osg::Vec3f& velocity,
@@ -76,9 +86,36 @@ namespace MWPhysics
         float speed() const { return mMaxSpeed; }
         float angularSpeed() const { return mMaxAngularSpeed; }
         // Zero cut velocity restores a saved severed state without relaunching.
-        bool detachHead(const osg::Vec3f& cutVelocity, const osg::Vec3f& headAngularImpulse);
-        bool detachTorso(
-            const osg::Vec3f& cutVelocity, const osg::Vec3f& upperSeparation, const std::string& savedPose = {});
+        // corpseCut: the actor was already a corpse (a cut through a lying body)
+        bool detachHead(const osg::Vec3f& cutVelocity, const osg::Vec3f& headAngularImpulse, bool corpseCut = false);
+        bool detachTorso(const osg::Vec3f& cutVelocity, const osg::Vec3f& upperSeparation,
+            const std::string& savedPose = {}, bool corpseCut = false);
+        // Deactivate every body (a restored corpse lies still until touched)
+        void sleep();
+        bool isHeadDetached() const { return mHeadDetached; }
+        bool hasDetachedFragments() const { return mHeadDetached || mTorsoDetached || mSeveredLimbsMask != 0; }
+        // Fragment id of a part (0 = still on the body)
+        unsigned fragmentIndex(std::size_t part) const;
+        float minDetachedFragmentDistance(const osg::Vec3f& from) const;
+        MWWorld::DetachedFragmentValues detachedFragmentDistances(const osg::Vec3f& from) const;
+        std::vector<JPH::BodyID> detachedBodies(unsigned fragment) const;
+        std::vector<std::size_t> detachedParts(unsigned fragment) const;
+        unsigned detachedFragment(JPH::BodyID body) const;
+        bool canGrabDetachedFragment(unsigned fragment, float* outMass = nullptr, float* outMaxExtent = nullptr) const;
+        // Model-space matrix of the render bone relative to the head body (head grip orientation)
+        osg::Matrixf getHeadBoneFromBody() const;
+        bool isCreature() const { return mCreature; }
+        void setLivingRagdoll(bool living) { mLivingRagdoll = living; }
+        bool isLivingRagdoll() const { return mLivingRagdoll; }
+        // Downward stab (or the blade pulled out) at a point on the body: jolts the nearest part's fragment
+        bool applyGroundFinisherImpulse(const osg::Vec3f& point, float strength, bool pullOut);
+        // Body zone a cut through a lying corpse lands in ("head", "leftArm", "waist", ...; empty for none)
+        std::string_view classifyCorpseHitZone(std::size_t part, const osg::Vec3f& hitPoint) const;
+        // A blow on a corpse: localDeltaV for the struck part, carryDeltaV for the rest of its fragment
+        bool applyCorpseImpulse(std::size_t part, const osg::Vec3f& point, const osg::Vec3f& localDeltaV,
+            const osg::Vec3f& carryDeltaV, bool isMelee);
+        bool applyCorpseImpulseAtPoint(const osg::Vec3f& point, const osg::Vec3f& localDeltaV,
+            const osg::Vec3f& carryDeltaV, bool isMelee, unsigned ignoredFragmentMask = 0);
         std::string getBisectionPoseData() const;
         bool detachLimbs(unsigned mask, const osg::Vec3f& cutVelocity, const std::string& savedPose = {});
         std::string getLimbSeveringPoseData() const;
@@ -147,7 +184,7 @@ namespace MWPhysics
         mutable float mMaxSpeed = 0, mMaxAngularSpeed = 0;
         float mInitialPoseError = 0, mInitialRotationError = 0, mInitialMatrixError = 0;
         float mLandingCount = 0, mLastFallHeight = 0, mLastFallDamage = 0;
-        bool mHeadDetached = false, mTorsoDetached = false, mCreature = false;
+        bool mHeadDetached = false, mTorsoDetached = false, mCreature = false, mLivingRagdoll = false;
         unsigned mSeveredLimbsMask = 0;
         float mKickScale = 1, mWaterHeight = 0, mAge = 0;
         bool mWaterEnabled = false, mPoseRestored = false, mPoseRejected = false;
