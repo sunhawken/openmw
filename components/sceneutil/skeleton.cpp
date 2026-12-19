@@ -1,4 +1,5 @@
 #include "skeleton.hpp"
+#include "riggeometry.hpp"
 
 #include <osg/MatrixTransform>
 
@@ -232,4 +233,54 @@ namespace SceneUtil
             child->update(&mMatrixInSkeletonSpace);
     }
 
+
+    void Skeleton::addContactCollider(RigGeometry* rig)
+    {
+        for (const auto& c : mContactColliders)
+            if (c.get() == rig)
+                return;
+        mContactColliders.emplace_back(rig);
+    }
+
+    std::vector<RigGeometry*> Skeleton::getContactColliders()
+    {
+        std::vector<RigGeometry*> out;
+        auto it = mContactColliders.begin();
+        while (it != mContactColliders.end())
+        {
+            if (RigGeometry* r = it->get())
+            {
+                out.push_back(r);
+                ++it;
+            }
+            else
+                it = mContactColliders.erase(it);
+        }
+        return out;
+    }
+
+    void Skeleton::addContactReceiver(RigGeometry* rig)
+    {
+        for (const auto& c : mContactReceivers)
+            if (c.get() == rig)
+                return;
+        mContactReceivers.emplace_back(rig);
+    }
+
+    std::vector<RigGeometry*> Skeleton::getContactReceivers()
+    {
+        std::vector<RigGeometry*> out;
+        auto it = mContactReceivers.begin();
+        while (it != mContactReceivers.end())
+        {
+            if (RigGeometry* r = it->get())
+            {
+                out.push_back(r);
+                ++it;
+            }
+            else
+                it = mContactReceivers.erase(it);
+        }
+        return out;
+    }
 }
